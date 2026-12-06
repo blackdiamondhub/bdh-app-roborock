@@ -53,7 +53,7 @@ def robot_record():
     return {"home_id": 1234,
             "device": {"duid": CANARY["duid"], "name": "Test robot", "local_key": CANARY["local_key"],
                        "product_id": "p1", "pv": "1.0", "fv": "02.00.00"},
-            "product": {"id": "p1", "name": "Saros 10R", "model": "roborock.vacuum.test", "category": "robot.vacuum.cleaner"},
+            "product": {"id": "p1", "name": "Saros 10R", "model": "roborock.vacuum.a144", "category": "robot.vacuum.cleaner"},
             "rooms": dict(ROOM_NAMES)}
 
 
@@ -112,7 +112,7 @@ def room_byte(seg):
     return (seg << 3) | 7
 
 
-def ten_r_like(width=120, height=60, removed=None, index=HEADER_ID, version=(1, 1), robot=(12, 48)):
+def ten_r_like(width=120, height=60, removed=None, index=HEADER_ID, version=(1, 0), robot=(12, 48)):
     """A landscape 10R-shaped plan: a wall frame and five rooms (16..20).
 
     Layout in view pixels (x right, y down), inside a one-pixel wall frame:
@@ -170,16 +170,35 @@ class FakeRobot:
                        "map_status": (MAP_INDEX << 2) | 3, "clean_time": 0, "clean_area": 0}
         self.mapping = [list(m) for m in MAPPING]
         self.map_bytes = map_bytes if map_bytes is not None else ten_r_like()
-        # method -> "ok" | "drop" | "silent" | "refuse" | "slow"
+        self.floors = 1
+        self.cloud_down = False  # every MQTT/cloud request fails (a blocked or dead cloud)
+        self.delay = {}          # method -> seconds the robot takes to answer (blocks the loop)
+        # method -> "ok" | "drop" | "silent" | "refuse" | "reply:<json>" (a raw dps 102 body)
         self.behaviour = {}
         self.writes = []
+        self.reads = []
         self.on_map = None      # called while a map is being fetched (e.g. to switch floors)
+        self.on_mapping = None  # called while the room mapping is read (e.g. to switch floors)
 
     def answer(self, method, params):
+        from bdh_roborock import guard
+
+        if method in guard.READS:
+            self.reads.append(method)
         if method == "get_status":
             return [dict(self.status)]
         if method == "get_room_mapping":
+            if self.on_mapping:
+                self.on_mapping()
             return [list(m) for m in self.mapping]
+        if method == "get_multi_maps_list":
+            flag = self.status["map_status"] >> 2
+            return [{"max_multi_map": 4, "max_bak_map": 1, "multi_map_count": self.floors,
+                     "map_info": [{"mapFlag": flag if n == 0 else n + 7, "add_time": 1_700_000_000,
+                                   "length": 9, "name": "", "bak_maps": [], "rooms": [], "furnitures": []}
+                                  for n in range(self.floors)]}]
+        if method in guard.READS:
+            return []
         self.writes.append((method, params))
         return ["ok"]
 
@@ -215,6 +234,8 @@ class FakeLocal:
         inner = json.loads(json.loads(message.payload)["dps"]["101"])
         method, request_id, params = inner["method"], inner["id"], inner.get("params")
         self.sent.append(method)
+        if method in self.robot.delay:
+            time.sleep(self.robot.delay[method])
         mode = self.robot.behaviour.get(method, "ok")
         if mode == "drop":
             # The frame reached the robot (it acts on it), then the socket died.
@@ -226,6 +247,15 @@ class FakeLocal:
             return
         if mode == "refuse":
             reply = _reply(request_id, error={"code": -10007, "message": "invalid status"})
+        elif mode.startswith("reply:"):
+            # The robot acted, then answered with something malformed.
+            self.robot.answer(method, params)
+            inner = json.loads(mode[6:])
+            inner.setdefault("id", request_id)
+            from roborock.roborock_message import RoborockMessage, RoborockMessageProtocol
+
+            reply = RoborockMessage(protocol=RoborockMessageProtocol.GENERAL_RESPONSE, payload=json.dumps(
+                {"dps": {"102": json.dumps(inner)}, "t": int(time.time())}).encode())
         else:
             reply = _reply(request_id, self.robot.answer(method, params))
         loop = asyncio.get_running_loop()
@@ -241,6 +271,8 @@ class _CloudRpc:
     async def send_command(self, method, params=None, **_kw):
         name = getattr(method, "value", method)
         self.log.append(name)
+        if self.robot.cloud_down:
+            raise OSError("cloud unreachable")
         if name == "get_map_v1":
             if self.robot.on_map:
                 self.robot.on_map()
@@ -313,23 +345,29 @@ def wait_for(predicate, timeout=5.0, what="condition"):
 def ready(conn):
     """Start ``conn`` and wait until status, mapping and map are in."""
     assert conn.ensure_started()
-    wait_for(lambda: conn.status is not None and conn.mapping and conn.map_raw is not None,
-             what="first status, mapping and map")
+    wait_for(lambda: conn.status is not None and conn.mapping and conn.map_raw is not None
+             and (conn.binding is not None or not conn._channel or not conn._channel.is_local_connected),
+             what="first status, binding and map")
     return conn
 
 
 class StaticConnection(connection.Connection):
     """A connection that never starts a loop: tests set its fields directly."""
 
-    def __init__(self, **fields):
+    def __init__(self, bound=True, **fields):
         super().__init__()
         self.commands = []
         self.reply = {"result": "ok", "reason": None}
         self.started = time.time() - 60
+        self.robot = robot_record()
         for key, value in fields.items():
             setattr(self, key, value)
+        flag = connection.current_map(self.status)
+        if bound and "binding" not in fields and self.mapping and flag is not None:
+            self.binding = connection.Binding(flag=flag, mapping=dict(self.mapping), floors=1,
+                                              at=time.time())
 
-    def ensure_started(self):
+    def ensure_started(self, check_identity=False):
         return True
 
     def touch(self):

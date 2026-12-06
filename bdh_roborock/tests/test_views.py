@@ -3,6 +3,7 @@
 import json
 import time
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from bdh_sdk.testing import assert_plugin_importable
 from django.http import Http404
@@ -77,16 +78,66 @@ class PageTests(fakes.Base, SimpleTestCase):
             no_secrets(self, text)
         self.assertNotIn("192.0.2", json.dumps(state))
 
-    def test_unverified_map_disables_rooms_but_not_whole_home(self):
+    def test_unverified_binding_disables_rooms_but_not_whole_home(self):
+        fakes.seed_account()
+        conn = fakes.fake_connection()
+        connection.set_manager(conn)
+        fakes.ready(conn)
+        conn._unbind("unverified")
+        state = ui.build(conn, False)
+        self.assertFalse(state["rooms_ok"])
+        self.assertEqual(state["rooms_off"], "unverified")
+        self.assertIsNone(state["rev"])
+        self.assertTrue(state["rooms"], "the list stays visible")
+        mp = json.loads(self.get("map_data").content)
+        self.assertFalse(any(r["tap"] for r in mp["rooms"]))
+        self.assertEqual(conn.command("whole")["result"], "ok")
+
+    def test_stale_drawing_does_not_block_rooms(self):
         fakes.seed_account()
         conn = fakes.fake_connection()
         connection.set_manager(conn)
         fakes.ready(conn)
         conn.map_at = time.time() - connection.MAP_FRESH - 1
         state = ui.build(conn, False)
-        self.assertFalse(state["rooms_ok"])
-        self.assertIsNone(state["rev"])
-        self.assertEqual(conn.command("whole")["result"], "ok")
+        self.assertTrue(state["rooms_ok"])
+        self.assertTrue(state["map"]["stale"])
+
+    def test_untested_robot_layout_draws_but_is_not_tappable(self):
+        fakes.seed_account()
+        record = fakes.robot_record()
+        record["product"]["model"] = "roborock.vacuum.zz99"
+        store.save_home_data(record)
+        conn = fakes.fake_connection()
+        connection.set_manager(conn)
+        fakes.ready(conn)
+        mp = json.loads(self.get("map_data").content)
+        self.assertNotIn("off", mp)
+        self.assertIsNone(mp["rev"])
+        self.assertFalse(any(r["tap"] for r in mp["rooms"]))
+        self.assertTrue(ui.build(conn, False)["rooms_ok"], "rooms are chosen from the list")
+
+    def test_unsupported_map_falls_back_to_the_list(self):
+        fakes.seed_account()
+        robot = fakes.FakeRobot(map_bytes=fakes.ten_r_like(version=(9, 9)))
+        conn = fakes.fake_connection(robot)
+        connection.set_manager(conn)
+        fakes.ready(conn)
+        self.assertEqual(json.loads(self.get("map_data").content)["off"], "unsupported")
+        state = ui.build(conn, False)
+        self.assertTrue(state["rooms_ok"])
+        self.assertEqual(conn.command("rooms", [16], state["rev"])["result"], "ok")
+
+    def test_docked_robot_offers_no_resume_or_pause(self):
+        conn = fakes.StaticConnection(status={"state": 8, "battery": 100, "in_cleaning": 1, "map_status": 15},
+                                      status_at=time.time(), status_via="local", mapping={16: "9001"})
+        fakes.seed_account()
+        r = ui.build(conn, False)["robot"]
+        self.assertEqual(r["ctl"], [])
+        self.assertTrue(r["docked"])
+        paused = fakes.StaticConnection(status={"state": 10, "in_cleaning": 0, "map_status": 15},
+                                        status_at=time.time(), status_via="local", mapping={16: "9001"})
+        self.assertEqual(ui.build(paused, False)["robot"]["ctl"], ["home"])
 
     def test_settings_are_admin_only(self):
         for name in ("settings_page", "settings_state"):
@@ -147,7 +198,7 @@ class PageTests(fakes.Base, SimpleTestCase):
         self.assertEqual(json.loads(self.get("settings_state", user=ADMIN).content)["step"], "reauth")
         state = json.loads(self.get("state").content)
         self.assertTrue(state["reauth"])
-        self.assertEqual(conn.command("pause")["result"], "ok")
+        self.assertEqual(conn.command("whole")["result"], "ok")
 
     def test_command_validation(self):
         fakes.seed_account()
@@ -178,3 +229,20 @@ class NotReadyTests(fakes.Base, SimpleTestCase):
         self.assertEqual(json.loads(response.content), {"result": "not_sent", "reason": "notready"})
         self.assertEqual(conn.fake_channels, [], "never connected")
         self.assertIn("Not ready", homepage.status().text)
+
+    def test_no_lan_grant_blocks_sign_in_without_calling_roborock(self):
+        from bdh_roborock import signin
+
+        with patch.object(signin, "send_code", side_effect=AssertionError("called")), \
+                patch.object(signin, "verify", side_effect=AssertionError("called")):
+            for name, body in (("signin_send", {"email": "a@example.invalid"}),
+                               ("signin_verify", {"code": "123456"}), ("signin_choose", {"robot": 0})):
+                request = RequestFactory().post("/", json.dumps(body), content_type="application/json")
+                request.user = ADMIN
+                request._dont_enforce_csrf_checks = True
+                response = getattr(views, name)(request)
+                self.assertEqual((response.status_code, json.loads(response.content)),
+                                 (400, {"error": "notready"}), name)
+        request = RequestFactory().get("/")
+        request.user = ADMIN
+        self.assertEqual(json.loads(views.settings_state(request).content)["step"], "notready")

@@ -193,6 +193,27 @@ class SignInTests(fakes.Base, SimpleTestCase):
         for robot in out["robots"]:
             self.assertNotIn("duid", json.dumps(robot))
 
+    def test_relink_to_another_account_never_keeps_the_old_robot(self):
+        # The old robot (and its local key) must not survive next to the new account's tokens.
+        for devices, expect in (([], None), ([device("duid-a"), device("duid-b")], None),
+                                ([device("duid-c")], "duid-c")):
+            with self.subTest(robots=len(devices)):
+                fakes.seed_account()
+                account = store.account()
+                account["duid"] = "duid-old"
+                store.save_account(account)
+                self.api.home = home(devices)
+                signin.send_code(fakes.CANARY["email"], now=NOW)
+                try:
+                    signin.verify(fakes.CANARY["code"], now=NOW + 1)
+                except signin.SignInError:
+                    pass
+                stored = store.home_data()
+                self.assertEqual(stored and stored["device"]["duid"], expect)
+                self.assertNotIn(fakes.CANARY["local_key"], json.dumps(self.secrets()))
+                signin.sign_out()
+                throttle.reset()
+
     def test_unsupported_robots_say_so(self):
         from roborock.data import RoborockCategory
 

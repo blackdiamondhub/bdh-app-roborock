@@ -177,6 +177,11 @@ def verify(code, now=None):
     if previous:
         # Signing in again (after Roborock signed the hub out) keeps the same robot.
         robots = [r for r in robots if r["device"]["duid"] == previous] or robots
+    if len(robots) != 1:
+        # No robot chosen yet: the old robot and its key go before the new
+        # account's tokens are stored, so the two never mix.
+        store.clear_home_data()
+        store.clear_pending_robots()
     store.save_user_data(user_data.as_dict())
     account = {"email": challenge["email"], "base_url": challenge["base_url"],
                "since": int(now), "revoked": None, "checking": None, "duid": None}

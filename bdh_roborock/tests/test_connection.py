@@ -1,18 +1,23 @@
-"""The connection layer: local-only writes, the allowlist, map checks, LAN gate."""
+"""The connection layer: local-only writes, the room binding, the allowlist, the LAN gate."""
 
+import asyncio
+import dataclasses
 import json
 import os
+import threading
 import time
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from django.test import SimpleTestCase, override_settings
 
-from bdh_roborock import connection, guard, store
+from bdh_roborock import connection, guard, store, ui
 
 from . import fakes
 
+class LiveBase(fakes.Base):
+    """A real Connection on a fake robot, started and bound."""
 
-class WriteTests(fakes.Base, SimpleTestCase):
     def setUp(self):
         super().setUp()
         fakes.seed_account()
@@ -24,20 +29,34 @@ class WriteTests(fakes.Base, SimpleTestCase):
         self.local = self.channel._local_channel
 
     def rev(self):
-        return connection.topology(connection.current_map(self.conn.status), self.conn.mapping)
+        return self.conn.binding.rev
 
     def sends(self, method):
         return self.local.sent.count(method)
 
+    def cleaning(self, **extra):
+        self.robot.status.update(dict(state=5, in_cleaning=3), **extra)
+
+    def poll(self):
+        self.assertTrue(self.conn.call(self.conn.refresh_status(), 5))
+
+    def build(self):
+        """The page state, without waking the poll loop (which would re-read the binding)."""
+        with patch.object(self.conn, "touch", lambda: None):
+            return ui.build(self.conn, False)
+
+
+class WriteTests(LiveBase, SimpleTestCase):
     def test_room_clean_sends_once_over_local_only(self):
         out = self.conn.command("rooms", [16, 18], self.rev())
         self.assertEqual(out, {"result": "ok", "reason": None})
         self.assertEqual(self.sends("app_segment_clean"), 1)
         self.assertEqual(self.robot.writes, [("app_segment_clean", [{"segments": [16, 18]}])])
         self.assertEqual(self.channel.mqtt_writes(), [])
-        # Liveness (get_status) and the mapping re-read came first, on the same session.
+        # Liveness, then the binding (status, floors, mapping, status) on the same local session.
         before = self.local.sent[:self.local.sent.index("app_segment_clean")]
-        self.assertEqual(before[-2:], ["get_status", "get_room_mapping"])
+        self.assertEqual(before[-5:], ["get_status", "get_status", "get_multi_maps_list",
+                                       "get_room_mapping", "get_status"])
 
     def test_params_never_carry_suction_or_mop_settings(self):
         self.conn.command("rooms", [17], self.rev())
@@ -45,27 +64,32 @@ class WriteTests(fakes.Base, SimpleTestCase):
         self.assertEqual(params, [{"segments": [17]}])
         for key in ("fan_power", "water_box_mode", "mop_mode", "clean_order_mode", "repeat"):
             self.assertNotIn(key, json.dumps(params))
-        self.assertNotIn("set_custom_mode", self.local.sent)
-        self.assertNotIn("set_customize_clean_mode", self.local.sent)
+        for method in ("set_custom_mode", "set_customize_clean_mode", "set_water_box_custom_mode", "set_mop_mode"):
+            self.assertNotIn(method, self.local.sent)
+            self.assertNotIn(method, self.channel.mqtt)
 
     def test_drop_after_delivery_is_not_confirmed_and_never_replayed(self):
+        rev = self.rev()
         self.robot.behaviour["app_segment_clean"] = "drop"
-        out = self.conn.command("rooms", [16], self.rev())
+        out = self.conn.command("rooms", [16], rev)
         self.assertEqual(out["result"], "maybe")
         self.assertEqual(self.sends("app_segment_clean"), 1)
         self.assertEqual(len(self.robot.writes), 1)
         self.assertEqual(self.channel.mqtt_writes(), [])
         # The local session is gone: the poll loop keeps reading over MQTT but never writes.
         self.conn.touch()
-        time.sleep(1.0)
+        fakes.wait_for(lambda: self.conn.status_via == "cloud", what="cloud status")
+        self.assertIsNone(self.conn.binding)
+        self.assertFalse(self.conn.binding_ok())
         self.assertEqual(self.sends("app_segment_clean"), 1)
         self.assertEqual(self.channel.mqtt_writes(), [])
-        again = self.conn.command("rooms", [16], self.rev())
+        again = self.conn.command("rooms", [16], rev)
         self.assertEqual(again, {"result": "not_sent", "reason": "no_local"})
         self.assertEqual(self.sends("app_segment_clean"), 1)
         self.assertEqual(self.channel.mqtt_writes(), [])
 
     def test_lost_reply_is_not_confirmed(self):
+        self.cleaning()
         self.robot.behaviour["app_charge"] = "silent"
         with patch.object(connection, "WRITE_DEADLINE", 2.0):
             out = self.conn.command("home")
@@ -73,39 +97,143 @@ class WriteTests(fakes.Base, SimpleTestCase):
         self.assertEqual(self.sends("app_charge"), 1)
         self.assertEqual(self.channel.mqtt_writes(), [])
 
+    def test_reply_to_another_request_is_not_confirmation(self):
+        self.robot.behaviour["app_start"] = 'reply:{"id": 1, "result": "ok"}'
+        with patch.object(connection, "WRITE_DEADLINE", 2.0):
+            out = self.conn.command("whole")
+        self.assertEqual(out, {"result": "maybe", "reason": "no_reply"})
+        self.assertEqual(self.sends("app_start"), 1)
+
+    def test_malformed_replies_are_not_confirmed_and_never_resent(self):
+        for body, reason in (('{"result": {}}', "unexpected_reply"),
+                             ('{"result": "okay"}', "unexpected_reply"),
+                             ('{"result": ["ok", "ok"]}', "unexpected_reply"),
+                             ('{"nothing": 1}', "bad_reply"),
+                             ('{"error": "x"}', "bad_reply"),
+                             ('{"error": {"code": true}}', "bad_reply"),
+                             ('{"result": "ok", "error": {"code": -1}}', "bad_reply")):
+            self.robot.behaviour["app_start"] = "reply:" + body
+            before = self.sends("app_start")
+            out = self.conn.command("whole")
+            self.assertEqual(out, {"result": "maybe", "reason": reason}, body)
+            self.assertEqual(self.sends("app_start") - before, 1, body)
+        self.assertEqual(self.channel.mqtt_writes(), [])
+
+    def test_unknown_method_reply_is_not_sent(self):
+        self.robot.behaviour["app_start"] = 'reply:{"result": "unknown_method"}'
+        self.assertEqual(self.conn.command("whole"), {"result": "not_sent", "reason": "unsupported"})
+
+    def test_deadline_spent_before_dispatch_sends_nothing(self):
+        rev = self.rev()
+        self.robot.on_mapping = lambda: time.sleep(1.3)
+        with patch.object(connection, "WRITE_DEADLINE", 1.6):
+            out = self.conn.command("rooms", [16], rev)
+        self.assertEqual(out, {"result": "not_sent", "reason": "timeout"})
+        self.assertEqual(self.sends("app_segment_clean"), 0)
+        self.assertEqual(self.robot.writes, [])
+
+    def test_slow_liveness_read_that_spends_the_deadline_sends_nothing(self):
+        self.cleaning()
+        self.robot.delay["get_status"] = 1.3
+        with patch.object(connection, "WRITE_DEADLINE", 1.6):
+            out = self.conn.command("pause")
+        self.assertEqual(out, {"result": "not_sent", "reason": "timeout"})
+        self.assertEqual(self.sends("app_pause"), 0)
+        self.assertEqual(self.robot.writes, [])
+
     def test_no_local_session_sends_nothing(self):
+        rev = self.rev()
         self.local.is_connected = False
-        for action, args in (("pause", ()), ("home", ()), ("whole", ()), ("rooms", ([16], self.rev()))):
+        for action, args in (("pause", ()), ("home", ()), ("whole", ()), ("resume", ()), ("rooms", ([16], rev))):
             out = self.conn.command(action, *args)
             self.assertEqual(out, {"result": "not_sent", "reason": "no_local"}, action)
         self.assertEqual(self.robot.writes, [])
         self.assertEqual(self.channel.mqtt_writes(), [])
 
     def test_liveness_failure_sends_nothing(self):
+        self.cleaning()
         self.robot.behaviour["get_status"] = "silent"
         with patch.object(connection, "WRITE_DEADLINE", 2.0), patch.object(connection, "READ_TIMEOUT", 0.5):
             out = self.conn.command("pause")
-        self.assertEqual(out["result"], "not_sent")
+        self.assertEqual(out, {"result": "not_sent", "reason": "no_reply"})
         self.assertEqual(self.sends("app_pause"), 0)
 
+    def test_liveness_error_reply_sends_nothing(self):
+        self.robot.behaviour["get_status"] = "refuse"
+        self.assertEqual(self.conn.command("whole"), {"result": "not_sent", "reason": "no_status"})
+        self.assertEqual(self.robot.writes, [])
+
     def test_robot_refusal_is_not_sent(self):
+        self.cleaning()
         self.robot.behaviour["app_pause"] = "refuse"
         self.assertEqual(self.conn.command("pause"), {"result": "not_sent", "reason": "robot_refused"})
 
     def test_pause_resume_home(self):
+        self.cleaning()
         self.assertEqual(self.conn.command("pause")["result"], "ok")
-        self.assertEqual(self.conn.command("home")["result"], "ok")
-        self.robot.status.update(in_cleaning=3, state=10)
-        self.conn.call(self.conn.refresh_status(), 5)
+        self.robot.status.update(state=10, in_cleaning=3)
         self.assertEqual(self.conn.command("resume")["result"], "ok")
-        self.assertEqual([w[0] for w in self.robot.writes], ["app_pause", "app_charge", "resume_segment_clean"])
+        self.assertEqual(self.conn.command("home")["result"], "ok")
+        self.assertEqual([w[0] for w in self.robot.writes], ["app_pause", "resume_segment_clean", "app_charge"])
+
+    def test_resume_follows_the_paused_job(self):
+        for in_cleaning, method in ((1, "app_start"), (2, "resume_zoned_clean"), (3, "resume_segment_clean")):
+            self.robot.writes.clear()
+            self.robot.status.update(state=10, in_cleaning=in_cleaning)
+            self.assertEqual(self.conn.command("resume")["result"], "ok")
+            self.assertEqual([w[0] for w in self.robot.writes], [method])
+
+    def test_docked_resume_is_refused(self):
+        # On the dock, app_start would begin a new whole-home clean.
+        for status in (dict(state=8, in_cleaning=0), dict(state=8, in_cleaning=1), dict(state=100, in_cleaning=3),
+                       dict(state=10, in_cleaning=0), dict(state=10, in_cleaning=3, in_returning=1)):
+            self.robot.status.update(status)
+            self.assertEqual(self.conn.command("resume"), {"result": "not_sent", "reason": "not_paused"}, status)
+            self.robot.status.pop("in_returning", None)
+        self.robot.status.update(state=10, in_cleaning=3, error_code=8)
+        self.assertEqual(self.conn.command("resume")["reason"], "robot_error")
+        self.assertEqual(self.robot.writes, [])
+
+    def test_pause_needs_a_running_job(self):
+        for state in (8, 100, 10, 22, 33):
+            self.robot.status.update(state=state)
+            self.assertEqual(self.conn.command("pause"), {"result": "not_sent", "reason": "not_running"}, state)
+        for state in (5, 6, 11, 18, 34):
+            self.robot.writes.clear()
+            self.robot.status.update(state=state, in_cleaning=1)
+            self.assertEqual(self.conn.command("pause")["result"], "ok", state)
+
+    def test_send_home_when_already_home(self):
+        for state in (8, 100, 6, 15, 22, 33):
+            self.robot.status.update(state=state, in_cleaning=0)
+            self.assertEqual(self.conn.command("home"), {"result": "not_sent", "reason": "already_home"}, state)
+        self.assertEqual(self.robot.writes, [])
+        self.robot.status.update(state=8, in_cleaning=1)  # charging mid-clean: home ends the job
+        self.assertEqual(self.conn.command("home")["result"], "ok")
 
     def test_whole_home(self):
         self.assertEqual(self.conn.command("whole")["result"], "ok")
         self.assertEqual(self.robot.writes, [("app_start", [])])
 
-    def test_whole_home_refused_while_cleaning(self):
-        self.robot.status.update(in_cleaning=1, state=5)
+    def test_new_cleans_only_from_rest(self):
+        rev = self.rev()
+        for status, reason in ((dict(state=5, in_cleaning=1), "busy_robot"),
+                               (dict(state=10, in_cleaning=3), "busy_robot"),
+                               (dict(state=22, in_cleaning=0), "busy_robot"),
+                               (dict(state=33, in_cleaning=0), "busy_robot"),
+                               (dict(state=6, in_cleaning=0), "busy_robot"),
+                               (dict(state=8, in_cleaning=0, error_code=3), "robot_error"),
+                               (dict(state=12, in_cleaning=0), "robot_error"),
+                               (dict(state="8", in_cleaning=0), "no_status")):
+            self.robot.status.update(error_code=0)
+            self.robot.status.update(status)
+            self.assertEqual(self.conn.command("whole"), {"result": "not_sent", "reason": reason}, status)
+            self.assertEqual(self.conn.command("rooms", [16], rev), {"result": "not_sent", "reason": reason}, status)
+        self.assertEqual(self.robot.writes, [])
+
+    def test_choice_uses_fresh_status_not_the_cached_one(self):
+        # The page saw "docked"; the robot has since started cleaning.
+        self.robot.status.update(state=5, in_cleaning=1)
         self.assertEqual(self.conn.command("whole"), {"result": "not_sent", "reason": "busy_robot"})
         self.assertEqual(self.robot.writes, [])
 
@@ -117,22 +245,18 @@ class WriteTests(fakes.Base, SimpleTestCase):
 
     def test_unknown_segment_refuses(self):
         self.assertEqual(self.conn.command("rooms", [33], self.rev()), {"result": "not_sent", "reason": "map_changed"})
+        self.assertEqual(self.conn.command("rooms", [16], "not-a-rev"), {"result": "not_sent", "reason": "map_changed"})
         self.assertEqual(self.robot.writes, [])
 
     def test_switched_map_refuses(self):
         rev = self.rev()
         self.robot.status["map_status"] = (1 << 2) | 3
         out = self.conn.command("rooms", [16], rev)
-        self.assertEqual(out, {"result": "not_sent", "reason": "map_unverified"})
-        self.assertEqual(self.robot.writes, [])
-
-    def test_stale_map_refuses(self):
-        self.conn.map_at = time.time() - connection.MAP_FRESH - 5
-        self.assertEqual(self.conn.command("rooms", [16], self.rev())["reason"], "map_unverified")
+        self.assertEqual(out, {"result": "not_sent", "reason": "map_changed"})
         self.assertEqual(self.robot.writes, [])
 
     def test_bad_segments_refuse(self):
-        for segs in (None, [], [0], [64], ["16"], [True], list(range(1, 40))):
+        for segs in (None, [], [0], [64], ["16"], [True], 16, list(range(1, 40))):
             out = self.conn.command("rooms", segs, self.rev())
             self.assertEqual(out["result"], "not_sent", segs)
         self.assertEqual(self.robot.writes, [])
@@ -141,13 +265,13 @@ class WriteTests(fakes.Base, SimpleTestCase):
         self.assertEqual(self.conn.command("rooms", [16], self.rev(), passes=2), {"result": "not_sent", "reason": "passes"})
         with override_settings(ROBOROCK_PASSES=True):
             self.assertEqual(self.conn.command("rooms", [16], self.rev(), passes=2)["result"], "ok")
-            self.assertEqual(self.conn.command("rooms", [16], self.rev(), passes=4)["reason"], "passes")
+            for bad in (4, 0, "2", True):
+                self.assertEqual(self.conn.command("rooms", [16], self.rev(), passes=bad)["reason"], "passes", bad)
         self.assertEqual(self.robot.writes, [("app_segment_clean", [{"segments": [16], "repeat": 2}])])
 
     def test_one_write_at_a_time(self):
+        self.cleaning()
         self.robot.behaviour["app_pause"] = "silent"
-        import threading
-
         results = []
         with patch.object(connection, "WRITE_DEADLINE", 2.0):
             t = threading.Thread(target=lambda: results.append(self.conn.command("pause")))
@@ -156,27 +280,130 @@ class WriteTests(fakes.Base, SimpleTestCase):
             second = self.conn.command("home")
             t.join()
         self.assertEqual(second, {"result": "not_sent", "reason": "busy"})
+        self.assertEqual(results, [{"result": "maybe", "reason": "no_reply"}])
         self.assertEqual(self.sends("app_charge"), 0)
 
+    def test_status_and_mapping_cache_is_scrubbed(self):
+        text = (store.data_dir() / store.CACHE_FILE).read_text()
+        for value in fakes.CANARY.values():
+            self.assertNotIn(value, text)
+        data = json.loads(text)
+        self.assertEqual(data["v"], store.CACHE_VERSION)
+        self.assertEqual(data["robot"], store.duid_hash(fakes.CANARY["duid"]))
+
+
+class BindingTests(LiveBase, SimpleTestCase):
+    def test_binding_comes_from_the_robot_over_local(self):
+        b = self.conn.binding
+        self.assertEqual((b.flag, b.floors), (fakes.MAP_INDEX, 1))
+        self.assertEqual(b.mapping, {16: "9001", 17: "9002", 18: "9003", 19: "9004", 20: "9999"})
+        self.assertTrue(self.conn.binding_ok())
+        self.assertIn("get_multi_maps_list", self.local.sent)
+        self.assertNotIn("get_multi_maps_list", self.channel.mqtt)
+
+    def test_switch_during_the_mapping_read_refuses_even_with_shared_ids(self):
+        # Both maps use segment ids 16-20: only the status flag around the read tells them apart.
+        rev = self.rev()
+
+        def switch():
+            self.robot.status["map_status"] = (1 << 2) | 3
+            self.robot.on_mapping = None
+        self.robot.on_mapping = switch
+        self.assertEqual(self.conn.command("rooms", [16], rev), {"result": "not_sent", "reason": "map_changed"})
+        self.assertEqual(self.robot.writes, [])
+        self.assertIsNone(self.conn.binding)
+
+    def test_a_b_a_needs_a_fresh_local_read(self):
+        rev = self.rev()
+        self.robot.status["map_status"] = (1 << 2) | 3
+        self.poll()
+        self.assertIsNone(self.conn.binding)
+        self.assertFalse(self.conn.binding_ok())
+        self.robot.status["map_status"] = (fakes.MAP_INDEX << 2) | 3
+        self.poll()
+        self.assertIsNone(self.conn.binding, "a status read alone never re-binds")
+        self.assertFalse(self.conn.binding_ok())
+        self.assertTrue(self.conn.call(self.conn.refresh_binding(), 5))
+        self.assertEqual(self.rev(), rev)
+        self.assertTrue(self.build()["rooms_ok"])
+
+    def test_drawing_of_another_floor_is_not_tappable(self):
+        self.assertIsNotNone(ui.interactive(self.conn, self.conn.map_view()))
+        self.conn.map_index = 1          # a cloud map fetched while the robot was on another map
+        self.assertIsNone(ui.interactive(self.conn, self.conn.map_view()))
+        data = ui.map_json(self.conn)
+        self.assertIsNone(data["rev"])
+        self.assertFalse(any(r["tap"] for r in data["rooms"]))
+        self.assertTrue(self.build()["rooms_ok"], "the room list still works")
+
+    def test_two_floors_disable_rooms_but_not_whole_home(self):
+        self.robot.floors = 2
+        self.assertFalse(self.conn.call(self.conn.refresh_binding(), 5))
+        self.assertEqual(self.conn.binding_error, "floors")
+        state = self.build()
+        self.assertFalse(state["rooms_ok"])
+        self.assertEqual(state["rooms_off"], "floors")
+        self.assertIsNone(state["rev"])
+        self.assertEqual(self.conn.command("rooms", [16], "x" * 12), {"result": "not_sent", "reason": "floors"})
+        self.assertEqual(self.robot.writes, [])
+        self.assertEqual(self.conn.command("whole")["result"], "ok")
+
+    def test_malformed_floor_list_fails_closed(self):
+        for body in ('{"result": [{"multi_map_count": 1, "map_info": [{"mapFlag": 9}]}]}',
+                     '{"result": [{"multi_map_count": 2, "map_info": [{"mapFlag": 3}]}]}',
+                     '{"result": [{"multi_map_count": "1", "map_info": [{"mapFlag": 3}]}]}',
+                     '{"result": []}', '{"result": "ok"}', '{"error": {"code": -1}}'):
+            self.robot.behaviour["get_multi_maps_list"] = "reply:" + body
+            self.assertFalse(self.conn.call(self.conn.refresh_binding(), 5), body)
+            self.assertEqual(self.conn.binding_error, "unverified", body)
+            state = self.build()
+            self.assertFalse(state["rooms_ok"])
+            self.assertEqual(state["rooms_off"], "unverified")
+        self.assertEqual(self.conn.command("rooms", [16], "x" * 12),
+                         {"result": "not_sent", "reason": "map_unverified"})
+        self.assertEqual(self.robot.writes, [])
+
+    def test_malformed_mapping_fails_closed(self):
+        self.robot.behaviour["get_room_mapping"] = 'reply:{"result": [[16]]}'
+        self.assertFalse(self.conn.call(self.conn.refresh_binding(), 5))
+        self.assertFalse(self.build()["rooms_ok"])
+
+    def test_old_binding_stops_offering_rooms(self):
+        self.conn.binding = dataclasses.replace(self.conn.binding, at=time.time() - connection.BINDING_TTL - 1)
+        self.assertFalse(self.conn.binding_ok())
+        self.assertFalse(self.build()["rooms_ok"])
+
+    def test_cloud_status_never_offers_rooms(self):
+        self.local.is_connected = False
+        self.conn.touch()
+        fakes.wait_for(lambda: self.conn.status_via == "cloud", what="cloud status")
+        state = self.build()
+        self.assertFalse(state["rooms_ok"])
+        self.assertTrue(state["rooms"], "the list still shows, read-only")
+
     def test_map_is_bound_to_the_status_flag_not_the_header(self):
-        # The file's header id is not the map flag; the binding comes from status.
         self.assertEqual(self.conn.map_index, fakes.MAP_INDEX)
         self.assertEqual(self.conn.map_view().map_index, fakes.HEADER_ID)
-        self.assertTrue(self.conn.map_verified())
-        self.assertEqual(self.conn.command("rooms", [16], self.rev())["result"], "ok")
+        self.assertIs(ui.interactive(self.conn, self.conn.map_view()), self.conn.binding)
 
     def test_map_fetched_across_a_floor_switch_is_discarded(self):
-        self.conn.map_raw = self.conn.map_index = self.conn.map_at = None
+        rev = self.rev()
 
         def switch():
             self.robot.status["map_status"] = (1 << 2) | 3
         self.robot.on_map = switch
         self.assertFalse(self.conn.call(self.conn.refresh_map(), 5))
         self.assertEqual(self.conn.map_error, "MapChanged")
-        self.assertIsNone(self.conn.map_raw)
-        self.assertFalse(self.conn.map_verified())
-        self.assertEqual(self.conn.command("rooms", [16], self.rev()), {"result": "not_sent", "reason": "map_unverified"})
+        self.assertIsNone(self.conn.map_raw, "the old drawing is dropped too")
+        self.assertIsNone(self.conn.binding)
+        self.assertEqual(self.conn.command("rooms", [16], rev), {"result": "not_sent", "reason": "map_changed"})
         self.assertEqual(self.robot.writes, [])
+
+    def test_failed_map_fetch_drops_the_old_drawing(self):
+        self.robot.map_bytes = b"not a map"
+        self.assertFalse(self.conn.call(self.conn.refresh_map(), 5))
+        self.assertIsNone(self.conn.map_raw)
+        self.assertEqual(ui.map_json(self.conn)["off"], "unavailable")
 
     def test_map_without_a_status_flag_is_not_fetched(self):
         self.conn.map_raw = self.conn.map_index = self.conn.map_at = None
@@ -186,13 +413,123 @@ class WriteTests(fakes.Base, SimpleTestCase):
         self.assertNotIn("get_map_v1", self.channel.mqtt[sent:])
         self.assertIsNone(self.conn.map_raw)
 
-    def test_status_and_mapping_cache_is_scrubbed(self):
+    def test_concurrent_map_views_parse_once(self):
+        from bdh_roborock import masks
+
+        self.conn._map_views = {}
+        calls = []
+        real = masks.parse
+
+        def slow(raw, **kw):
+            calls.append(1)
+            time.sleep(0.3)
+            return real(raw, **kw)
+        with patch.object(masks, "parse", slow):
+            threads = [threading.Thread(target=self.conn.map_view) for _ in range(4)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+        self.assertEqual(len(calls), 1)
+
+
+class AccountTests(LiveBase, SimpleTestCase):
+    def test_unlink_during_a_write_lets_it_finish_and_admits_nothing_new(self):
+        self.cleaning()
+        self.robot.behaviour["app_pause"] = "silent"
+        results, seen = [], []
+        with patch.object(connection, "WRITE_DEADLINE", 2.0):
+            first = threading.Thread(target=lambda: results.append(self.conn.command("pause")))
+            first.start()
+            fakes.wait_for(lambda: "app_pause" in self.local.sent, what="pause sent")
+            unlink = threading.Thread(target=connection.reset)
+            unlink.start()
+            fakes.wait_for(lambda: not connection._admitting and self.conn.closed, what="admission closed")
+            seen.append(connection.manager().command("home"))
+            seen.append(self.conn.command("home"))
+            first.join()
+            unlink.join()
+        self.assertEqual(results, [{"result": "maybe", "reason": "no_reply"}])
+        self.assertEqual(seen, [{"result": "not_sent", "reason": "signedout"}] * 2)
+        self.assertEqual(self.sends("app_charge"), 0)
+        self.assertTrue(self.conn.closed)
+        self.assertIsNot(connection.manager(), self.conn)
+
+    def test_a_connection_never_acts_for_a_new_account(self):
+        store.save_user_data(dict(fakes.user_data(), token="another-token"))
+        self.assertEqual(self.conn.command("whole"), {"result": "not_sent", "reason": "signedout"})
+        record = fakes.robot_record()
+        record["device"]["duid"] = "another-robot"
+        store.save_user_data(fakes.user_data())
+        store.save_home_data(record)
+        self.assertEqual(self.conn.command("whole"), {"result": "not_sent", "reason": "signedout"})
+        self.assertEqual(self.robot.writes, [])
+
+    def test_closed_connection_drops_late_results(self):
+        connection.reset()
+        self.assertTrue(self.conn.closed)
+        self.conn._bind(connection.Binding(flag=3, mapping={16: "1"}, floors=1, at=time.time()))
+        self.assertIsNone(self.conn.binding)
+        self.assertFalse(self.conn.ensure_started())
+
+
+class StartupTests(fakes.Base, SimpleTestCase):
+    def test_subscribe_failure_closes_and_recovers(self):
+        fakes.seed_account()
+        robot = fakes.FakeRobot()
+        attempts, closed = [], []
+
+        async def factory(_robot, _user_data, _hook):
+            channel = fakes.FakeChannel(robot)
+            attempts.append(channel)
+            if len(attempts) == 1:
+                async def boom(_callback):
+                    raise OSError("subscribe failed")
+                channel.subscribe = boom
+
+            async def closer():
+                closed.append(channel)
+            return channel, closer
+
+        async def rooms(_robot, _user_data):
+            return {}
+
+        conn = connection.Connection(channel_factory=factory, rooms_factory=rooms)
+        connection.set_manager(conn)
+        self.assertTrue(conn.ensure_started())
+        fakes.wait_for(lambda: conn.binding is not None, what="recovered binding")
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(closed, [attempts[0]], "the failed session was closed")
+        self.assertIs(conn._channel, attempts[1])
+
+    def test_cold_start_with_the_cloud_blocked_uses_local(self):
+        fakes.seed_account()
+        robot = fakes.FakeRobot()
+        robot.cloud_down = True
+        conn = fakes.fake_connection(robot)
+        connection.set_manager(conn)
+        self.assertTrue(conn.ensure_started())
+        fakes.wait_for(lambda: conn.binding is not None, what="local binding")
+        self.assertIsNone(conn.map_raw)
+        state = ui.build(conn, False)
+        self.assertEqual(state["link"], "live")
+        self.assertTrue(state["rooms_ok"])
+        self.assertFalse(state["map"]["available"])
+        self.assertEqual([r["name"] for r in state["rooms"]][:2], ["Atrium", "Gallery"], "names from the stored home")
+        self.assertEqual(conn.command("rooms", [16], state["rev"])["result"], "ok")
+        self.assertEqual(conn.fake_channels[0].mqtt_writes(), [])
+
+    def test_cache_seeds_the_robot_address(self):
+        robot_hash = store.duid_hash(fakes.CANARY["duid"])
+        store.update_cache(robot_hash, ip="192.0.2.7")
+        cache = connection._Cache(fakes.CANARY["duid"], robot_hash)
+        data = asyncio.run(cache.get())
+        self.assertEqual(data.device_info[fakes.CANARY["duid"]].network_info.ip, "192.0.2.7")
+        data.device_info[fakes.CANARY["duid"]].network_info.ip = "192.0.2.8"
+        asyncio.run(cache.set(data))
+        self.assertEqual(store.read_cache(robot_hash)["ip"], "192.0.2.8")
         text = (store.data_dir() / store.CACHE_FILE).read_text()
-        for value in fakes.CANARY.values():
-            self.assertNotIn(value, text)
-        data = json.loads(text)
-        self.assertEqual(data["v"], store.CACHE_VERSION)
-        self.assertEqual(data["robot"], store.duid_hash(fakes.CANARY["duid"]))
+        self.assertNotIn(fakes.CANARY["duid"], text)
 
 
 class GuardTests(SimpleTestCase):
@@ -299,3 +636,35 @@ class MappingTests(SimpleTestCase):
         self.assertEqual(connection.current_map({"map_status": (3 << 2) | 3}), 3)
         self.assertIsNone(connection.current_map({"map_status": (63 << 2) | 3}))
         self.assertIsNone(connection.current_map({}))
+
+    def test_parse_floors(self):
+        one = {"multi_map_count": 1, "map_info": [{"mapFlag": 0}]}
+        two = {"multi_map_count": 2, "map_info": [{"mapFlag": 0}, {"mapFlag": 1}]}
+        self.assertEqual(connection.parse_floors([one], 0), 1)
+        self.assertEqual(connection.parse_floors(one, 0), 1)
+        self.assertEqual(connection.parse_floors([two], 1), 2)
+        for bad in (None, [], [one, one], "ok", {}, {"multi_map_count": 0, "map_info": []},
+                    {"multi_map_count": True, "map_info": [{"mapFlag": 0}]},
+                    {"multi_map_count": 2, "map_info": [{"mapFlag": 0}]},
+                    {"multi_map_count": 1, "map_info": [{"mapFlag": 1}]},
+                    {"multi_map_count": 1, "map_info": ["x"]}):
+            self.assertIsNone(connection.parse_floors(bad, 0), bad)
+
+    def test_parse_reply(self):
+        def msg(inner, raw=None):
+            if raw is not None:
+                return SimpleNamespace(payload=raw)
+            return SimpleNamespace(payload=json.dumps({"dps": {"102": json.dumps(inner)}}).encode())
+
+        self.assertEqual(connection.parse_reply(msg({"id": 5, "result": "ok"})), (5, "result", "ok"))
+        self.assertEqual(connection.parse_reply(msg({"id": 5, "result": ["ok"]})), (5, "result", ["ok"]))
+        self.assertEqual(connection.parse_reply(msg({"id": 5, "error": {"code": -10007}})), (5, "error", -10007))
+        self.assertEqual(connection.parse_reply(msg({"id": 5})), (5, "bad", None))
+        self.assertEqual(connection.parse_reply(msg({"id": 5, "error": "no"})), (5, "bad", None))
+        for bad in (msg(None, b""), msg(None, b"not json"), msg(None, b'{"dps": {}}'),
+                    msg({"id": "5", "result": "ok"}), msg({"id": True, "result": "ok"}), msg([1, 2])):
+            self.assertIsNone(connection.parse_reply(bad))
+        self.assertTrue(connection.is_ack("ok"))
+        self.assertTrue(connection.is_ack(["ok"]))
+        for no in ({}, [], "OK", ["ok", "ok"], None, 0):
+            self.assertFalse(connection.is_ack(no), no)

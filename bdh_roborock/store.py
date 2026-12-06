@@ -156,6 +156,22 @@ def clear_pending_robots():
     secrets.delete(S_PENDING, app=APP_ID)
 
 
+def clear_home_data():
+    """Forget the selected robot (its local key) and its cached facts.
+
+    Used when a sign-in hasn't settled on a robot yet: nothing from the old
+    account may stay usable meanwhile.
+    """
+    with _lock:
+        secrets.delete(S_HOME, app=APP_ID)
+        try:
+            (data_dir() / CACHE_FILE).unlink()
+        except FileNotFoundError:
+            pass
+        except OSError:
+            write_cache({})
+
+
 def wipe_all():
     """Sign-out / unlink: forget every credential, key and cached fact."""
     with _lock:

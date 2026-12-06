@@ -42,6 +42,11 @@ LIMITS = {
 # live 10R check. Anything else is "map unsupported" (room list only).
 TESTED_VERSIONS = frozenset({(1, 0), (1, 1)})
 
+# (model, header version) pairs whose room pixels were checked against the
+# robot's own room list. Only these get tappable room shapes; any other robot
+# draws the map and chooses rooms from the list.
+TESTED_LAYOUTS = frozenset({("roborock.vacuum.a144", (1, 0))})
+
 MM_PER_PIXEL = 50
 IMAGE_BLOCK = 2
 CHARGER_BLOCK = 1
@@ -127,7 +132,9 @@ class Room:
     box: tuple = (0, 0, 0, 0)  # x0, y0, x1, y1 (exclusive)
 
     def label_point(self):
-        x, y, w, h = max(self.rects, key=lambda r: r[2] * r[3])
+        # The fattest rectangle (largest short side), then the biggest: a long
+        # thin strip along a wall wins on area but puts the label on the wall.
+        x, y, w, h = max(self.rects, key=lambda r: (min(r[2], r[3]), r[2] * r[3]))
         return (x + w / 2, y + h / 2)
 
 

@@ -54,14 +54,26 @@
   if (!window.bdh.embedded) window.bdh.toast = toast;
 
   /* ── state ── */
-  var S = null, MAP = null, mapRev = null, mapLoading = false;
-  var sel = {}, whole = false, passes = 1, holding = false;
+  var S = null, MAP = null, mapKey = null, mapSeq = 0, mapWant = null;
+  // selRev: the room binding the current selection was made on. If the server's
+  // binding changes, the selection is dropped rather than sent against new ids.
+  var sel = {}, selRev = null, whole = false, passes = 1, holding = false;
   var signature = '';
 
+  /* ── night theme (the hub's rule: 18:00-06:00 local) ── */
+  function theme() { var h = new Date().getHours(); document.body.classList.toggle('theme-night', h >= 18 || h < 6); }
+  theme(); setInterval(theme, 60000);
+
+  // A write's reply. Anything but a well-formed JSON answer means the request
+  // may have reached the robot: "Not confirmed", never "Not sent".
   function post(url, body) {
     return fetch(url, {method: 'POST', credentials: 'same-origin',
       headers: {'Content-Type': 'application/json', 'X-CSRFToken': CSRF}, body: JSON.stringify(body)})
-      .then(function (r) { return r.json().catch(function () { return {result: 'not_sent', reason: 'bad_reply'}; }); });
+      .then(function (r) {
+        return r.json().then(function (j) {
+          return j && typeof j.result === 'string' ? j : {result: 'maybe', reason: 'bad_reply'};
+        }, function () { return {result: 'maybe', reason: 'bad_reply'}; });
+      }, function () { return {result: 'maybe', reason: 'network'}; });
   }
 
   function byName() { var o = {}; (S.rooms || []).forEach(function (r) { o[r.seg] = r; }); return o; }
@@ -69,12 +81,17 @@
   function roomsLocked() { return locked() || !S.rooms_ok; }
   function selIds() { return (S.rooms || []).filter(function (r) { return sel[r.seg]; }).map(function (r) { return r.seg; }); }
   function names(ids) { var b = byName(); return ids.map(function (id) { return b[id] ? b[id].name : 'Room'; }); }
+  function clearSel() { sel = {}; selRev = null; }
   function pruneSel() {
     var b = byName();
     Object.keys(sel).forEach(function (k) { if (!b[k]) delete sel[k]; });
-    if (roomsLocked()) sel = {};
+    if (roomsLocked()) clearSel();
+    if (!Object.keys(sel).length) selRev = null;
     if (locked()) whole = false;
   }
+  // Map shapes are tappable only while the drawing belongs to the same room
+  // binding as the list.
+  function mapTappable() { return !!(MAP && !MAP.off && MAP.rev && S.rooms_ok && MAP.rev === S.rev); }
 
   /* ── map ── */
   function mapSvg() {
@@ -85,6 +102,7 @@
     // Markers and labels are drawn for a map about 316 units wide; scale them to this one.
     var k = Math.max(M.w, M.h * 316 / 455) / 316;
     function n(v) { return Math.round(v * k * 100) / 100; }
+    var tap = mapTappable();
     var h = '<svg class="rr-map' + (anySel && !job ? ' has-sel' : '') + (lockedMap ? ' locked' : '') + '" viewBox="0 0 ' + M.w + ' ' + M.h + '" style="--k:' + n(1) + '" role="group" aria-label="Map">';
     if (M.floor) h += '<path class="floor" d="' + M.floor + '"/>';
     if (M.grey) h += '<path class="grey" d="' + M.grey + '"/>';
@@ -92,7 +110,7 @@
       var cls = 'room' + (M.boxes ? ' box' : '');
       if (job) { if (tags[room.seg] === 'done') cls += ' done'; else if (tags[room.seg] === 'now') cls += ' now'; }
       else if (sel[room.seg] || whole) cls += ' sel';
-      h += '<path class="' + cls + '" data-seg="' + room.seg + '"' + (room.tap ? ' data-tap="1"' : '') + ' fill="' + esc(room.color) + '" d="' + room.d + '"><title>' + esc(room.name) + '</title></path>';
+      h += '<path class="' + cls + '" data-seg="' + room.seg + '"' + (room.tap && tap && !M.boxes ? ' data-tap="1"' : '') + ' fill="' + esc(room.color) + '" d="' + room.d + '"><title>' + esc(room.name) + '</title></path>';
     });
     if (M.walls) h += '<path class="walls" d="' + M.walls + '" pointer-events="none"/>';
     M.rooms.forEach(function (room) {
@@ -100,19 +118,29 @@
       h += '<text class="' + (/^Unnamed room/.test(room.name) ? 'un' : '') + '" x="' + room.lx + '" y="' + (room.ly + n(4)) + '" style="font-size:calc(var(--lfs) * ' + n(1) + ')">' + esc(room.name) + '</text>';
     });
     if (M.dock) h += '<g pointer-events="none"><rect x="' + (M.dock[0] - n(6)) + '" y="' + (M.dock[1] - n(3)) + '" width="' + n(12) + '" height="' + n(6) + '" rx="' + n(2) + '" fill="#0B0D10" stroke="#fff" stroke-width="' + n(1.2) + '"/></g>';
-    if (M.robot) {
-      h += '<g class="robot" transform="translate(' + M.robot[0] + ' ' + M.robot[1] + ') scale(' + n(1) + ')">' +
+    // On the dock the robot is drawn on the dock: its last map position is
+    // wherever it stopped before it docked.
+    var at = r.docked && M.dock ? M.dock : M.robot;
+    if (at) {
+      h += '<g class="robot" transform="translate(' + at[0] + ' ' + at[1] + ') scale(' + n(1) + ')">' +
         (r.tone === 'bad' ? '<circle r="13" fill="#b91c1c" opacity=".35"/>' : '') +
         '<circle r="7.5" fill="#fff" stroke="#0B0D10" stroke-width="1.5"/><circle r="2.6" cy="-2" fill="none" stroke="#0B0D10" stroke-width="1.3"/></g>';
     }
     return h + '</svg>';
   }
+  // Fetch the drawing when its key changes. Replies are numbered: one that
+  // arrives after a newer request, or for a key that's no longer current,
+  // is dropped.
   function loadMap() {
-    if (!S.map || !S.map.available || S.map.rev === mapRev || mapLoading) return;
-    mapLoading = true;
+    if (!S.map || !S.map.available) { if (MAP && !MAP.off) { MAP = null; mapKey = null; } return; }
+    if (S.map.rev === mapKey || S.map.rev === mapWant) return;
+    var seq = ++mapSeq; mapWant = S.map.rev;
     fetch(URLS.map, {credentials: 'same-origin'}).then(function (r) { return r.json(); }).then(function (m) {
-      MAP = m.off ? {off: m.off} : m; mapRev = S.map.rev; render(true);
-    }).catch(function () {}).then(function () { mapLoading = false; });
+      if (seq !== mapSeq) return;
+      mapWant = null;
+      if (m.key !== S.map.rev) return;   // the map moved on while this was in flight; the next poll asks again
+      MAP = m.off ? {off: m.off} : m; mapKey = m.key; render(true);
+    }).catch(function () { if (seq === mapSeq) mapWant = null; });
   }
 
   /* ── status strip ── */
@@ -143,10 +171,13 @@
     var h = '', r = S.robot || {};
     if (S.link === 'unreachable') h += '<div class="rr-note">' + IC.info + '<div>Can\'t reach the robot on the home network. Check that it\'s switched on and in Wi-Fi range. This page keeps trying by itself.</div></div>';
     if (S.link === 'stale') h += '<div class="rr-note small">' + IC.clock + '<div>No update from the robot for a minute. Still trying; the buttons work if it answers.</div></div>';
-    if (S.reauth) h += '<div class="rr-note warn">' + IC.warn + '<div>Roborock signed the hub out. Cleaning still works over the home network, but the map won\'t update until ' +
-      (ADMIN ? 'you sign in again. <a class="lnk" href="' + esc(URLS.settings) + '" data-bdh-nav="hub_settings_app" data-bdh-args=\'["roborock"]\'>Sign in again ›</a>' : 'an admin signs in again in Settings.') + '</div></div>';
+    if (S.reauth) h += '<div class="rr-note warn">' + IC.warn + '<div>' + (ADMIN
+      ? 'Roborock signed the hub out. Cleaning still works over the home network, but the map won\'t update until you sign in again. <a class="lnk" href="' + esc(URLS.settings) + '" data-bdh-nav="hub_settings_app" data-bdh-args=\'["roborock"]\'>Sign in again ›</a>'
+      : 'An admin needs to sign in to Roborock again. Cleaning still works; the map won\'t update until then.') + '</div></div>';
     if (S.checking && ADMIN) h += '<div class="rr-note small">' + IC.spin + '<div>Checking the Roborock sign-in… Cleaning works meanwhile.</div></div>';
-    if (!S.rooms_ok && S.link !== 'unreachable' && !r.dockbusy && !r.disabled) h += '<div class="rr-note">' + IC.mapoff + '<div>The hub can\'t check the robot\'s map right now. Choosing rooms is off until it can; ' + (S.job ? 'Pause and Send home still work.' : '“Whole home”, Pause and Send home still work.') + '</div></div>';
+    if (!S.rooms_ok && S.link !== 'unreachable' && !r.dockbusy && !r.disabled && !S.job) h += '<div class="rr-note">' + IC.mapoff + '<div>' +
+      (S.rooms_off === 'floors' ? 'This robot has more than one saved floor, so choosing rooms is off. “Whole home” still works.'
+                                : 'The hub can\'t check the robot\'s rooms right now. Choosing rooms is off until it can; “Whole home” still works.') + '</div></div>';
     if (S.state === 'error') h += '<div class="rr-note bad">' + IC.warn + '<div>Once the robot is free, press its power button to carry on, or tap Send home.</div></div>';
     return h;
   }
@@ -169,9 +200,9 @@
     if (r.dockbusy) return {dis: 'Dock busy · try in a minute'};
     var px = passes > 1 ? ' · ' + passes + ' passes' : '';
     if (whole) return {lbl: 'Clean whole home', sub: 'Every room, including unnamed ones'};
-    if (!S.rooms_ok) return {dis: 'Rooms unavailable', sub: 'The map can\'t be checked right now'};
+    if (!S.rooms_ok) return {dis: 'Rooms unavailable', sub: S.rooms_off === 'floors' ? 'More than one saved floor' : 'The robot\'s rooms can\'t be checked right now'};
     var ids = selIds(), n = ids.length;
-    if (!n) return {dis: 'Choose rooms to clean'};
+    if (!n) return {dis: 'Choose rooms first'};
     var nm = names(ids), joined = nm.join(' + '), max = phoneMQ.matches ? 24 : 44;
     if (n <= 3 && joined.length <= max) return {lbl: 'Clean ' + joined + px};
     return {lbl: 'Clean ' + n + ' rooms' + px, sub: nm.length > 4 ? nm.slice(0, 3).join(', ') + ' and ' + (nm.length - 3) + ' more' : nm.join(', ')};
@@ -181,8 +212,7 @@
     if (job) {
       h = '<section class="rr-card rr-core" id="rooms"><div class="rr-h"><h2>This clean</h2></div>';
       if (job.rooms && job.rooms.length) h += '<div class="rr-rooms job">' + job.rooms.map(jobChip).join('') + '</div>';
-      else h += '<div class="rr-note small" style="margin-top:12px">' + IC.info + '<div>' + (job.whole ? 'Cleaning the whole home.' : 'This clean was started outside the hub.') + '</div></div>';
-      h += '<div class="rr-note small" style="margin-top:18px">' + IC.info + '<div>' +
+      h += '<div class="rr-note small" style="margin-top:' + (job.rooms && job.rooms.length ? 18 : 12) + 'px">' + IC.info + '<div>' +
         (job.returning ? 'The rest of this clean was cancelled.' : 'To clean other rooms, send the robot home first.') + '</div></div></section>';
       return h;
     }
@@ -203,13 +233,16 @@
     return h + '</section>';
   }
   function mapCard() {
-    var r = S.robot || {}, quiet = S.job || r.disabled || r.dockbusy || !S.rooms_ok;
+    var r = S.robot || {}, quiet = S.job || r.disabled || r.dockbusy || !mapTappable();
     var h = '<section class="rr-card rr-mapcard"><div class="rr-maphd"><span class="floor">Map</span><span class="grow"></span>' +
-      (quiet || !MAP || MAP.off ? '' : '<span class="hint">Tap rooms on the map too</span>') + '</div>';
+      (quiet ? '' : '<span class="hint">Tap rooms on the map too</span>') + '</div>';
     if (!S.map || !S.map.available || !MAP || MAP.off) {
       var loading = S.map && S.map.available && !MAP;
+      var off = MAP && MAP.off === 'unsupported'
+        ? '<b>This map can\'t be drawn here</b><span>Choose rooms from the list.</span>'
+        : '<b>Map unavailable</b><span>It comes back when Roborock\'s cloud answers.</span>';
       return h + '<div class="rr-mapwrap">' + (loading ? '<div class="rr-skel rr-skmap"></div>' :
-        '<div class="rr-mapoff">' + IC.mapoff + '<b>Map unavailable</b><span>It comes back when Roborock\'s cloud answers.</span></div>') + '</div></section>';
+        '<div class="rr-mapoff">' + IC.mapoff + off + '</div>') + '</div></section>';
     }
     var stale = S.map.stale || r.stale;
     h += '<div class="rr-mapwrap">' + mapSvg() +
@@ -251,7 +284,7 @@
   function render(force) {
     if (!S) return;
     pruneSel();
-    var sig = JSON.stringify([S, mapRev, !!MAP, phoneMQ.matches]);
+    var sig = JSON.stringify([S, mapKey, !!MAP, phoneMQ.matches]);
     if (!force && sig === signature) return;
     // Never rebuild under a finger: replacing the button would cancel the hold.
     if (holding || document.querySelector('.bdh-hold[data-hold="holding"],.bdh-hold[data-hold="pending"]')) return;
@@ -265,11 +298,12 @@
   function toggle(seg) {
     if (roomsLocked()) {
       var r = S.robot || {};
-      toast(S.job ? 'Send the robot home first to choose other rooms.' : !S.rooms_ok && !locked() ? 'Rooms unavailable - the map can\'t be checked right now.' : (r.disabled || 'The dock is busy.'), 'info');
+      toast(S.job ? 'Send the robot home first to choose other rooms.' : !S.rooms_ok && !locked() ? 'Rooms unavailable - the robot\'s rooms can\'t be checked right now.' : (r.disabled || 'The dock is busy.'), 'info');
       return;
     }
     if (whole) { whole = false; (S.rooms || []).forEach(function (r) { sel[r.seg] = 1; }); }
     if (sel[seg]) delete sel[seg]; else sel[seg] = 1;
+    selRev = Object.keys(sel).length ? (selRev || S.rev) : null;
     refreshSel();
   }
   function refreshSel() {
@@ -297,6 +331,13 @@
     busy_robot: 'The robot is already cleaning.',
     robot_error: 'The robot needs help first.',
     robot_refused: 'The robot said no. Check the robot.',
+    floors: 'This robot has more than one floor. Use Whole home.',
+    not_running: 'The robot isn\'t cleaning.',
+    not_paused: 'There\'s nothing to resume.',
+    already_home: 'The robot is already home.',
+    timeout: 'The robot took too long to answer. Try again.',
+    unsupported: 'This robot doesn\'t support that.',
+    signedout: 'The Roborock account changed. Reload the page.',
     notready: 'The app isn\'t ready yet.'
   };
   function outcome(res, okSub) {
@@ -309,9 +350,9 @@
     document.querySelectorAll('.rr-core .rr-room:not(.job)').forEach(function (b) { b.addEventListener('click', function () { toggle(+b.dataset.seg); }); });
     document.querySelectorAll('.rr-map .room[data-tap]').forEach(function (p) { p.addEventListener('click', function () { if (!S.job) toggle(+p.dataset.seg); }); });
     var w = document.querySelector('[data-whole]');
-    if (w) w.addEventListener('click', function () { whole = !whole; sel = {}; refreshSel(); });
+    if (w) w.addEventListener('click', function () { whole = !whole; clearSel(); refreshSel(); });
     var c = document.querySelector('[data-clear]');
-    if (c) c.addEventListener('click', function () { whole = false; sel = {}; refreshSel(); });
+    if (c) c.addEventListener('click', function () { whole = false; clearSel(); refreshSel(); });
     document.querySelectorAll('[data-pass]').forEach(function (b) {
       b.addEventListener('click', function () { passes = +b.dataset.pass; document.querySelectorAll('[data-pass]').forEach(function (x) { x.classList.toggle('on', x === b); x.setAttribute('aria-checked', x === b); }); refreshSel(); });
     });
@@ -323,8 +364,7 @@
           var o = outcome(res, '');
           var done = {pause: 'Paused', resume: 'Resumed', home: 'Going home'}[a];
           toast(o.state === 'ok' ? done : o.toast, o.state === 'ok' ? 'success' : o.state === 'maybe' ? 'warning' : 'error');
-        }).catch(function () { toast('Not confirmed - check the robot.', 'warning'); })
-          .then(function () { b.disabled = false; poll(true); });
+        }).then(function () { b.disabled = false; poll(true); });
       });
     });
     var hb = document.getElementById('clean-hold');
@@ -333,12 +373,11 @@
       window.bdh.hold(hb, function () {
         holding = true;
         var ids = selIds(), what = whole ? 'Whole home' : names(ids).join(' + ');
-        var body = whole ? {action: 'whole'} : {action: 'rooms', segments: ids, rev: S.rev, passes: passes};
+        var body = whole ? {action: 'whole'} : {action: 'rooms', segments: ids, rev: selRev, passes: passes};
         return post(URLS.command, body).then(function (res) {
-          if (res.result === 'ok') { sel = {}; whole = false; passes = 1; }
+          if (res.result === 'ok') { clearSel(); whole = false; passes = 1; }
           return outcome(res, what);
-        }, function () { return {state: 'maybe', label: 'Not confirmed', sub: 'Check the robot', toast: 'Not confirmed - check the robot.'}; })
-          .then(function (o) { setTimeout(function () { holding = false; poll(true); }, 2500); return o; });
+        }).then(function (o) { setTimeout(function () { holding = false; poll(true); }, 2500); return o; });
       });
     }
   }
@@ -348,7 +387,15 @@
   function poll(now) {
     clearTimeout(timer);
     fetch(URLS.state, {credentials: 'same-origin'}).then(function (r) { return r.json(); }).then(function (s) {
-      S = s; render(false); loadMap();
+      S = s;
+      if (selRev && S.rev !== selRev && !holding) {
+        // The room ids changed under the selection: never send it.
+        if (window.bdh.hold && window.bdh.hold.cancel) window.bdh.hold.cancel();
+        clearSel(); holding = false;
+        toast('The rooms changed. Choose again.', 'info');
+        render(true);
+      } else render(false);
+      loadMap();
     }).catch(function () {}).then(function () {
       timer = setTimeout(poll, document.hidden ? POLL * 10 : POLL);
     });

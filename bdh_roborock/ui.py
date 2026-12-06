@@ -6,19 +6,19 @@ it server-side keeps the rules in one tested place.
 """
 
 import datetime
-import hashlib
 import time
 
-from . import connection, store
+from . import connection, masks, store
 
 COLORS = {1: "#f0b27a", 2: "#85c1e9", 3: "#d98880", 4: "#3498db", 5: "#cd6155", 6: "#f39c12",
           7: "#58d68d", 8: "#f5b041", 9: "#fcd451", 10: "#48c9b0", 11: "#5499c7", 12: "#c39bd3"}
 
-CLEANING = {5, 11, 17, 18, 26, 6301, 6302, 6303, 6304, 6305, 6306, 6307, 6308, 6309}
+CLEANING = {5, 11, 17, 18, 26, 34, 6301, 6302, 6303, 6304, 6305, 6306, 6307, 6308, 6309}
 RETURNING = {6, 15, 6310}
 DOCK_BUSY = {22: ("Emptying the bin", "The dock is emptying the robot · about a minute", "bin"),
              23: ("Washing the mop", "A few minutes", "drop"),
-             25: ("Washing the mop", "A few minutes", "drop")}
+             25: ("Washing the mop", "A few minutes", "drop"),
+             33: ("Washing the mop", "A few minutes", "drop")}
 CHARGED = {100}
 CHARGING = {8}
 ERROR = {12, 9}
@@ -31,6 +31,19 @@ ERRORS = {
     14: "Battery problem", 18: "Fan problem", 20: "Robot tilted", 22: "Dust bin full",
     24: "No-go zone", 26: "Wall sensor dirty", 27: "Clean the vibrarise", 32: "Dock blocked",
 }
+
+# What to do about it: the sub-line under "Needs help" (the pill names the error).
+HINTS = {
+    1: "Wipe the laser cover on top of the robot", 2: "Tap the bumper to free it",
+    3: "Put the robot back on the floor", 4: "Wipe the sensors under the robot",
+    5: "Clear hair or string from the main brush", 6: "Clear the side brush",
+    7: "Check the wheels for anything caught", 8: "Move the robot somewhere clear",
+    9: "Put the dust bin back", 10: "Clean or replace the filter", 12: "Put the robot on its dock",
+    13: "Check the dock's charging contacts", 18: "Check the robot in the Roborock app",
+    20: "Put the robot on a flat floor", 22: "Empty the dust bin", 24: "Move it out of the no-go zone",
+    26: "Wipe the wall sensor on the side", 32: "Clear the space in front of the dock",
+}
+HINT_DEFAULT = "Check the robot, then press its power button"
 
 
 def colour(seg):
@@ -119,13 +132,16 @@ def build(conn, admin, now=None):
     names = {r["seg"]: r["name"] for r in room_list}
     out["rooms"] = room_list
     index = connection.current_map(status)
-    verified = conn.map_verified(index) and link != "unreachable"
-    out["rooms_ok"] = verified
-    out["rev"] = connection.topology(index, conn.mapping) if verified else None
+    # Rooms may be chosen only on a fresh room binding read from the robot
+    # over local TCP. The map image is not needed: the list is the primary
+    # way to choose rooms.
+    bound = conn.binding_ok(now) and link != "unreachable"
+    out["rooms_ok"] = bound
+    out["rooms_off"] = None if bound else (conn.binding_error if conn.binding_error == "floors" else "unverified")
+    out["rev"] = conn.binding.rev if bound else None
     out["map"] = {
         "available": conn.map_raw is not None and conn.map_index == index,
-        "rev": (hashlib.sha256(conn.map_raw).hexdigest()[:12] + "-" + connection.topology(index, conn.mapping)
-                + "-" + str(len(room_list))) if conn.map_raw else None,
+        "rev": conn.map_key(),
         "at": fmt_time(conn.map_at),
         "stale": bool(conn.map_at and now - conn.map_at > connection.MAP_FRESH) or out["reauth"],
     }
@@ -163,25 +179,25 @@ def strip(status, link, conn, names, now):
             bits.append("Whole home")
         if paused:
             bits.append("paused")
+        elif not job:
+            return "Started outside the hub"
         elif started():
             bits.append(f"started {started()}")
-        if not job:
-            bits.append("started outside the hub")
         return " · ".join(bits) or "Cleaning"
 
     def facts():
-        minutes = status.get("clean_time")
+        seconds = status.get("clean_time")
         area = fmt_area(status.get("clean_area"))
         parts = []
-        if isinstance(minutes, int):
-            parts.append(f"{round(minutes / 60)} min")
+        if isinstance(seconds, int) and not isinstance(seconds, bool):
+            parts.append("just started" if seconds < 60 else f"{round(seconds / 60)} min")
         if area:
             parts.append(area + " so far")
         return " · ".join(parts) or None
 
     now_room = names.get(job.get("now")) if job else None
     if error or state in ERROR:
-        r.update(ui="error", t="Needs help", sub=ERRORS.get(error, "The robot stopped and needs help."),
+        r.update(ui="error", t="Needs help", sub=HINTS.get(error, HINT_DEFAULT),
                  ico="warn", tone="bad", pill=["bad", "warn", ERRORS.get(error, "Error")],
                  disabled="Robot needs help first", ctl=["home"])
     elif state in RETURNING:
@@ -192,25 +208,32 @@ def strip(status, link, conn, names, now):
                  ico="clean", tone="busy", ctl=["pause", "home"], facts2=facts(),
                  prog=status.get("clean_percent") if isinstance(status.get("clean_percent"), int) else None)
     elif state == 10:
+        resumable = not status.get("in_returning") and in_cleaning in connection.RESUME
         r.update(ui="paused", t=f"Paused in {now_room}" if now_room else "Paused", sub=cleaning_sub(True),
-                 ico="pause", tone="busy", ctl=["resume", "home"], facts2=facts())
+                 ico="pause", tone="busy", ctl=["resume", "home"] if resumable else ["home"], facts2=facts())
     elif state in DOCK_BUSY:
         t, sub, ico = DOCK_BUSY[state]
         r.update(ui="dockbusy", t=t, sub=sub, ico=ico, tone="busy", dockbusy=True)
     elif status.get("dry_status") == 1 and not in_cleaning:
         r.update(ui="drying", t="Drying the mop", sub="Cleaning again stops drying", ico="sun", tone="busy")
+    elif state in CHARGING and in_cleaning:
+        # Recharging part-way through a job: the robot carries on by itself.
+        r.update(ui="charging", t="Charging", sub="Charging to finish the clean", tone="busy")
     elif state in CHARGING and battery is not None and battery < 100:
         r.update(ui="charging", t="Charging", sub="Ready to clean", tone="busy")
     elif state in CHARGING | CHARGED:
         r.update(ui="docked", t="Docked", sub="Charged and ready")
     elif in_cleaning:
+        # A job is open but the robot isn't paused (e.g. charging mid-clean):
+        # Resume would start a new clean, so only Send home is offered.
         r.update(ui="paused", t="Stopped mid-clean", sub=cleaning_sub(True), ico="pause", tone="busy",
-                 ctl=["resume", "home"])
+                 ctl=["home"])
     else:
         r.update(ui="idle", t="Ready", sub="Off the dock", ctl=["home"])
 
     if link == "stale":
         r["sub"] = f"Last update {fmt_time(conn.status_at)} · checking"
+    r["docked"] = r["ui"] in ("docked", "charging", "dockbusy", "drying")
     if link == "unreachable":
         r.update(ico="wifioff", tone="slate", disabled="Can't reach the robot", ctlOff=True, prog=None,
                  sub=f"Last heard from {fmt_time(conn.status_at)}" if conn.status_at else "No answer yet")
@@ -244,17 +267,46 @@ def job_view(status, link, conn, names):
     return {"rooms": chips, "returning": returning}
 
 
+def interactive(conn, view):
+    """The binding whose room shapes may be tapped on this drawing, or ``None``.
+
+    Only when the drawing is of the bound map, comes from a layout checked
+    against a real robot, has real masks (not boxes) and contains every
+    bound segment.
+    """
+    binding = conn.binding
+    if view is None or view.boxes_only or binding is None or not conn.binding_ok():
+        return None
+    model = ((conn.robot or {}).get("product") or {}).get("model")
+    if (model, tuple(view.version)) not in masks.TESTED_LAYOUTS:
+        return None
+    if conn.map_index != binding.flag or not all(seg in view.rooms for seg in binding.mapping):
+        return None
+    return binding
+
+
 def map_json(conn):
-    """The map drawing for the page, or ``{"off": reason}``."""
+    """The map drawing for the page, or ``{"off": reason}``.
+
+    ``key`` names this drawing (the page drops replies for an older one);
+    ``rev`` is the room binding the tappable shapes belong to, or ``None``.
+    """
+    key = conn.map_key()
     view = conn.map_view()
     if conn.map_raw is None:
-        return {"off": "unavailable"}
+        return {"off": "unavailable", "key": key}
     if view is None:
-        return {"off": "unsupported"}
-    data = view.as_json(commandable=set(conn.mapping))
+        return {"off": "unsupported", "key": key}
+    bound = interactive(conn, view)
+    try:
+        data = view.as_json(commandable=set(bound.mapping) if bound else set())
+    except masks.Unsupported:
+        return {"off": "unsupported", "key": key}
     names = {r["seg"]: r["name"] for r in rooms(conn)}
     for room in data["rooms"]:
         room["name"] = names.get(room["seg"], "")
         room["color"] = colour(room["seg"])
-        room["tap"] = room["tap"] and room["seg"] in names
+        room["tap"] = bool(bound) and room["tap"] and room["seg"] in names
+    data["key"] = key
+    data["rev"] = bound.rev if bound else None
     return data

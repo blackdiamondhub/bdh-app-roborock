@@ -9,12 +9,13 @@ import contextlib
 import os
 import pathlib
 import time
+from unittest.mock import patch
 
 from django.contrib.staticfiles.testing import StaticLiveServerTestCase
 from django.test import tag
 from django.urls import reverse
 
-from bdh_roborock import connection, store
+from bdh_roborock import connection, store, ui
 
 from . import fakes
 
@@ -220,15 +221,62 @@ class ScreenTests(StaticLiveServerTestCase):
         self.app("offline", scene(status_at=now - 600, map_at=now - 900), "reach")
         self.app("map-unavailable", scene(map_raw=None, map_index=None, map_at=None), "map unavailable")
         self.app("map-old", scene(map_at=now - connection.MAP_FRESH - 60), "docked")
-        self.app("map-unsupported", scene(map_raw=b"not a map"), "map unavailable")
+        self.app("map-unsupported", scene(map_raw=b"not a map"), "can't be drawn here")
+        self.app("stopped-midclean", scene(status=status(3, 60, in_cleaning=3), job=job([16, 17], seen=[16])),
+                 "stopped mid-clean")
+        self.app("charging-midclean", scene(status=status(8, 40, in_cleaning=3), job=job([16, 17], seen=[16])),
+                 "charging to finish")
+        self.app("rooms-off-floors", scene(binding=None, binding_error="floors"), "more than one saved floor")
+        self.app("rooms-off-unverified", scene(binding=None, binding_error="unverified"), "rooms unavailable")
+        fakes.seed_account(revoked=int(now))
+        self.app("reauth-guest", scene(), "an admin needs to sign in")
+        self.assertNotIn("sign in again", self.css("#rr").text.lower(), "guests get no sign-in link")
         self.assertNoProblems()
+
+    def night(self):
+        """Every page loaded from now on thinks it is 10 PM (the hub's night theme starts at 18:00)."""
+        added = self.driver.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {
+            "source": "Date.prototype.getHours = function () { return 22; };"})
+        self.addCleanup(self.driver.execute_cdp_cmd, "Page.removeScriptToEvaluateOnNewDocument",
+                        {"identifier": added["identifier"]})
+
+    def test_night_screens(self):
+        fakes.seed_account()
+        self.night()
+        dark = "return document.body.classList.contains('theme-night')"
+        drawn = dark + " && !!document.querySelector('svg.rr-map')"
+        self.app("night-docked", scene(), "docked", ready=drawn)
+        self.app("night-cleaning", scene(status=status(5, 81, in_cleaning=2, clean_time=780, clean_area=21_400_000),
+                                         job=job([16, 18, 19], seen=[16], now=18)), "cleaning", ready=drawn)
+        self.app("night-error", scene(status=status(12, 55, error_code=8, in_cleaning=2), job=job([19], now=19)),
+                 "needs help", ready=drawn)
+        self.app("night-map-unavailable", scene(map_raw=None, map_index=None, map_at=None), "map unavailable",
+                 ready=dark)
+        bg = self.driver.execute_script("return getComputedStyle(document.body).backgroundColor")
+        rgb = [int(x) for x in bg[bg.index("(") + 1:bg.index(")")].split(",")[:3]]
+        self.assertLess(sum(rgb), 150, f"night background should be dark, got {bg}")
+        self.assertNoProblems()
+
+    def test_docked_robot_is_drawn_on_the_dock(self):
+        fakes.seed_account()
+        connection.set_manager(scene())
+        self.size(1920, 1080)
+        self.driver.get(self.live_server_url + reverse("roborock_index"))
+        self.until(lambda d: d.execute_script("return !!document.querySelector('svg.rr-map .robot')"), "robot marker")
+        where = self.driver.execute_script("""
+            const dock = document.querySelector('svg.rr-map rect').getBBox();
+            const t = document.querySelector('svg.rr-map .robot').getAttribute('transform');
+            const m = /translate\\(([-\\d.]+) ([-\\d.]+)\\)/.exec(t);
+            return [dock.x + dock.width / 2, dock.y + dock.height / 2, +m[1], +m[2]];""")
+        self.assertAlmostEqual(where[0], where[2], delta=0.5)
+        self.assertAlmostEqual(where[1], where[3], delta=0.5)
 
     def test_choosing_rooms(self):
         from selenium.webdriver.common.by import By
 
         fakes.seed_account()
         conn = scene()
-        self.app("docked-select", conn, "docked", ready="return !!document.querySelector('svg.rr-map')")
+        connection.set_manager(conn)
         for width, height in SIZES:
             self.size(width, height)
             self.driver.get(self.live_server_url + reverse("roborock_index"))
@@ -252,11 +300,106 @@ class ScreenTests(StaticLiveServerTestCase):
             if small:
                 self.problems.append(f"selected @{width}: controls under 48 px: {small}")
             if SHOTS:
-                self.driver.save_screenshot(str(pathlib.Path(SHOTS) / f"rooms-selected-{width}.png"))
-                hold = self.css("#clean-hold")
-                self.driver.execute_script("arguments[0].scrollIntoView({block:'center'})", hold)
-                self.driver.save_screenshot(str(pathlib.Path(SHOTS) / f"rooms-selected-hold-{width}.png"))
+                self.driver.save_screenshot(str(pathlib.Path(SHOTS) / f"docked-select-{width}.png"))
         self.assertNoProblems()
+
+    def press(self, selector):
+        from selenium.webdriver.common.action_chains import ActionChains
+
+        el = self.css(selector)
+        self.driver.execute_script("arguments[0].scrollIntoView({block:'center'})", el)
+        ActionChains(self.driver).click_and_hold(el).perform()
+        return el
+
+    def release(self):
+        from selenium.webdriver.common.action_chains import ActionChains
+
+        ActionChains(self.driver).release().perform()
+
+    def choose(self, *segs):
+        self.until(lambda d: d.execute_script("return !!document.querySelector('svg.rr-map')"), "the map")
+        for seg in segs:
+            self.driver.execute_script("document.querySelector(arguments[0]).scrollIntoView({block:'center'})",
+                                       f'.rr-room[data-seg="{seg}"]')
+            self.tap(f'.rr-room[data-seg="{seg}"]')
+
+    def test_hold_results(self):
+        """The hold in progress, then each result: Started, Not confirmed (amber) and Not sent."""
+        fakes.seed_account()
+        for reply, word, name in (({"result": "ok", "reason": None}, "started", "hold-sent"),
+                                  ({"result": "maybe", "reason": "no_reply"}, "not confirmed", "hold-maybe"),
+                                  ({"result": "not_sent", "reason": "busy_robot"}, "not sent", "hold-notsent")):
+            for width, height in SIZES:
+                conn = scene()
+                conn.reply = reply
+                connection.set_manager(conn)
+                self.size(width, height)
+                self.driver.get(self.live_server_url + reverse("roborock_index"))
+                self.choose(16, 18)
+                self.press("#clean-hold")
+                time.sleep(1.4)
+                if name == "hold-sent" and SHOTS:
+                    self.driver.save_screenshot(str(pathlib.Path(SHOTS) / f"rooms-selected-hold-{width}.png"))
+                time.sleep(2.2)
+                self.release()
+                self.until(lambda d: word in self.css("#clean-hold").text.lower(), f"{word} on the hold")
+                time.sleep(0.3)
+                if word == "not confirmed":
+                    self.assertIn("check the robot", self.css("#clean-hold").text.lower())
+                    colour = self.driver.execute_script("""
+                        const b = document.querySelector('#clean-hold');
+                        return [getComputedStyle(b).backgroundColor, getComputedStyle(b).color, b.dataset.hold];""")
+                    for c in colour[:2]:
+                        r, g, b = [int(x) for x in c[c.index("(") + 1:c.index(")")].split(",")[:3]]
+                        self.assertFalse(g < r * 0.35 and b < r * 0.35, f"not confirmed must not be red: {colour}")
+                if SHOTS:
+                    self.driver.save_screenshot(str(pathlib.Path(SHOTS) / f"{name}-{width}.png"))
+                self.assertEqual(len(conn.commands), 1, name)
+                self.assertEqual((conn.commands[0][0], sorted(conn.commands[0][1])), ("rooms", [16, 18]))
+
+    def test_rooms_changing_during_a_hold_send_nothing(self):
+        fakes.seed_account()
+        conn = scene()
+        connection.set_manager(conn)
+        self.size(1920, 1080)
+        self.driver.get(self.live_server_url + reverse("roborock_index"))
+        self.choose(17)
+        self.press("#clean-hold")
+        time.sleep(0.5)
+        # The robot's rooms change (another map, a merge, a split): the binding moves on.
+        mapping = {**conn.mapping, 21: "9005"}
+        conn.mapping = mapping
+        conn.binding = connection.Binding(flag=fakes.MAP_INDEX, mapping=mapping, floors=1, at=time.time())
+        self.driver.execute_script("document.dispatchEvent(new Event('visibilitychange'))")
+        self.until(lambda d: "rooms changed" in self.css("#rr-toast").text.lower(), "rooms-changed toast")
+        time.sleep(3.2)
+        self.release()
+        time.sleep(0.5)
+        self.assertEqual(conn.commands, [])
+        pressed = self.driver.execute_script(
+            "return [...document.querySelectorAll('.rr-room[aria-pressed=\"true\"]')].length")
+        self.assertEqual(pressed, 0)
+        self.assertIn("choose rooms first", self.css("#clean-hold").text.lower())
+
+    def test_a_map_reply_for_an_older_drawing_is_dropped(self):
+        fakes.seed_account()
+        connection.set_manager(scene())
+        real, calls = ui.map_json, []
+
+        def first_one_is_old(conn):
+            data = real(conn)
+            calls.append(1)
+            if len(calls) == 1:
+                data = dict(data, key="an-older-drawing",
+                            rooms=[dict(r, name="STALE") for r in data["rooms"]])
+            return data
+
+        with patch.object(ui, "map_json", first_one_is_old):
+            self.size(1920, 1080)
+            self.driver.get(self.live_server_url + reverse("roborock_index"))
+            self.until(lambda d: d.execute_script("return !!document.querySelector('svg.rr-map')"), "the map")
+        self.assertGreaterEqual(len(calls), 2)
+        self.assertNotIn("STALE", self.css("#rr").get_attribute("innerHTML"))
 
     def test_hold_sends_the_chosen_rooms(self):
         from selenium.webdriver.common.action_chains import ActionChains
@@ -278,22 +421,34 @@ class ScreenTests(StaticLiveServerTestCase):
         self.until(lambda d: conn.commands, "a command")
         action, segments, rev, passes = conn.commands[0]
         self.assertEqual((action, segments, passes), ("rooms", [17], 1))
-        self.assertEqual(rev, connection.topology(fakes.MAP_INDEX, conn.mapping))
+        self.assertEqual(rev, conn.binding.rev)
         self.assertEqual(len(conn.commands), 1)
 
     def test_unconfirmed_write_says_check_the_robot(self):
         fakes.seed_account()
-        conn = scene(status=status(5, 81, in_cleaning=2), job=job([16], now=16))
-        conn.reply = {"result": "maybe", "reason": "no_reply"}
-        connection.set_manager(conn)
-        self.size(390, 844)
-        self.driver.get(self.live_server_url + reverse("roborock_index"))
-        self.until(lambda d: d.execute_script("return !!document.querySelector('svg.rr-map')"), "the map")
-        self.tap('[data-act="pause"]')
-        self.until(lambda d: "check the robot" in self.css("#rr-toast").text.lower(), "not-confirmed toast")
-        if SHOTS:
-            self.driver.save_screenshot(str(pathlib.Path(SHOTS) / "not-confirmed-390.png"))
-        self.assertEqual([c[0] for c in conn.commands], ["pause"])
+        for width, height in SIZES:
+            conn = scene(status=status(5, 81, in_cleaning=2), job=job([16], now=16))
+            conn.reply = {"result": "maybe", "reason": "no_reply"}
+            connection.set_manager(conn)
+            self.size(width, height)
+            self.driver.get(self.live_server_url + reverse("roborock_index"))
+            self.until(lambda d: d.execute_script("return !!document.querySelector('svg.rr-map')"), "the map")
+            self.tap('[data-act="pause"]')
+            self.until(lambda d: "check the robot" in self.css("#rr-toast").text.lower(), "not-confirmed toast")
+            seen = self.driver.execute_script("""
+                const t = document.querySelector('#rr-toast'), r = t.getBoundingClientRect();
+                t.style.pointerEvents = 'auto';  // elementFromPoint skips pointer-events:none
+                const top = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+                const c = getComputedStyle(t).backgroundColor;
+                return [r.top >= 0 && r.bottom <= innerHeight && r.left >= 0 && r.right <= innerWidth,
+                        !!top && t.contains(top), c, top && (top.tagName + '.' + top.className + '#' + top.id),
+                        [r.left, r.top, r.width, r.height]];""")
+            self.assertTrue(seen[0] and seen[1], f"the toast must be on screen and on top @{width}: {seen}")
+            r, g, b = [int(x) for x in seen[2][seen[2].index("(") + 1:seen[2].index(")")].split(",")[:3]]
+            self.assertFalse(g < r * 0.35 and b < r * 0.35, f"not confirmed must not be red: {seen[2]}")
+            if SHOTS:
+                self.driver.save_screenshot(str(pathlib.Path(SHOTS) / f"not-confirmed-{width}.png"))
+            self.assertEqual([c[0] for c in conn.commands], ["pause"])
 
     def test_admin_screens(self):
         self.login_admin()
@@ -316,6 +471,9 @@ class PassesScreenTests(ScreenTests):
 
     test_choosing_rooms = test_hold_sends_the_chosen_rooms = None
     test_unconfirmed_write_says_check_the_robot = test_admin_screens = None
+    test_night_screens = test_docked_robot_is_drawn_on_the_dock = test_hold_results = None
+    test_rooms_changing_during_a_hold_send_nothing = test_a_map_reply_for_an_older_drawing_is_dropped = None
+    test_sign_out_asks_first = None
 
 
 @tag("selenium")
@@ -335,6 +493,9 @@ class NotReadyScreenTests(ScreenTests):
 
     test_choosing_rooms = test_hold_sends_the_chosen_rooms = None
     test_unconfirmed_write_says_check_the_robot = None
+    test_night_screens = test_docked_robot_is_drawn_on_the_dock = test_hold_results = None
+    test_rooms_changing_during_a_hold_send_nothing = test_a_map_reply_for_an_older_drawing_is_dropped = None
+    test_sign_out_asks_first = None
 
 
 @tag("selenium")
@@ -364,5 +525,28 @@ class SettingsScreenTests(ScreenTests):
         self.settings("settings-reauth", "sign in again")
         self.assertNoProblems()
 
+    def test_sign_out_asks_first(self):
+        self.login_admin()
+        fakes.seed_account()
+        connection.set_manager(scene())
+        for width, height in SIZES:
+            self.size(width, height)
+            self.driver.get(self.live_server_url + reverse("roborock_settings"))
+            self.until(lambda d: d.find_elements("css selector", "#signout"), "sign out button")
+            self.tap("#signout")
+            self.until(lambda d: d.find_elements("css selector", ".bdh-sheet"), "the confirm sheet")
+            time.sleep(0.4)
+            if SHOTS:
+                self.driver.save_screenshot(str(pathlib.Path(SHOTS) / f"settings-signout-confirm-{width}.png"))
+            self.tap(".bdh-sheet-btns button:first-child")   # Cancel
+            time.sleep(0.5)
+            self.assertIsNotNone(store.user_data(), "Cancel keeps the sign-in")
+        self.tap("#signout")
+        self.until(lambda d: d.find_elements("css selector", ".bdh-sheet"), "the confirm sheet")
+        self.tap(".bdh-sheet-btns button:last-child")       # Sign out
+        self.until(lambda d: store.user_data() is None, "signed out")
+
     test_guest_screens = test_choosing_rooms = test_hold_sends_the_chosen_rooms = None
     test_unconfirmed_write_says_check_the_robot = None
+    test_night_screens = test_docked_robot_is_drawn_on_the_dock = test_hold_results = None
+    test_rooms_changing_during_a_hold_send_nothing = test_a_map_reply_for_an_older_drawing_is_dropped = None

@@ -67,6 +67,7 @@ network data.
 ## Plugin
 
 `network=lan`, `lifecycle=on_demand`, `memory_mb=192`. Pins
-`python-roborock==7.38.0`. Version `0.1.0b1` ships to the beta catalog
-first: after a release, run the catalog `build.yml` for `roborock`, install
-through hub Settings on Mercer Island, then promote the same entry.
+`python-roborock==7.38.0` and `vacuum-map-parser-roborock==0.1.5`. Version
+`0.1.0b1` ships to the beta catalog: after a release, run the catalog
+`build.yml` for `roborock` and install through hub Settings on Mercer Island.
+Promotion to stable is a separate decision, not part of this release.

@@ -21,8 +21,16 @@
 .hst-timer{font-variant-numeric:tabular-nums}
 .hst .bdh-hold[data-hold-variant="compact"],.bdh-hold[data-hold-variant="compact"]{min-width:260px;min-height:48px}
 .rrs-robot{display:flex;flex-direction:column;gap:10px;padding:8px 22px 16px}
-.rrs-robot button{min-height:56px;text-align:left;justify-content:flex-start}
-.rr-toast{position:fixed;left:50%;bottom:32px;transform:translateX(-50%);z-index:70;max-width:min(900px,calc(100% - 32px));background:#1f2937;color:#fff;border-radius:16px;padding:16px 24px;font-size:18px;box-shadow:0 14px 40px rgba(0,0,0,.5)}
+/* Robot rows read as tappable rows: full contrast and a chevron. */
+.rrs-pick{display:flex;align-items:center;gap:14px;min-height:64px;padding:10px 18px;border:0;border-radius:14px;background:rgba(255,255,255,.08);color:#eef3fa;text-align:left;cursor:pointer;font:inherit}
+.rrs-pick .nm{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px}
+.rrs-pick b{font-size:16px;font-weight:600}
+.rrs-pick small{font-size:14px;color:#c4d0e0}
+.rrs-pick .chev{font-size:28px;line-height:1;color:#7cc4ff}
+.rrs-pick:disabled{opacity:.55;cursor:default}
+.rrs-em{font-size:inherit;font-weight:600;color:inherit}
+.hst-btn.rrs-danger{background:rgba(185,28,28,.18);color:#ff9a9a;box-shadow:inset 0 0 0 2px rgba(255,154,154,.45)}
+.rr-toast{position:fixed;left:50%;bottom:32px;transform:translateX(-50%);z-index:1100;max-width:min(900px,calc(100% - 32px));background:#1f2937;color:#fff;border-radius:16px;padding:16px 24px;font-size:18px;box-shadow:0 14px 40px rgba(0,0,0,.5)}
 .rr-toast.success{background:#15803d}.rr-toast.warning{background:#b45309}.rr-toast.error{background:#b91c1c}
 @media (max-width:760px){
   .hst-in.txt{width:100%}

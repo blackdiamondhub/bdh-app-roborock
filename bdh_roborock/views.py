@@ -76,7 +76,9 @@ def _settings_state(now=None):
     pending = store.pending_robots()
     if account and robot:
         conn = connection.manager()
-        conn.ensure_started()
+        if out["lan"]:
+            # Without the LAN grant the app never connects (and never falls back to the cloud).
+            conn.ensure_started()
         link = "unknown"
         if conn.status_at is not None:
             age = now - conn.status_at
@@ -126,9 +128,15 @@ def _signin_error(err):
     return JsonResponse(body, status=400)
 
 
+def _notready():
+    return JsonResponse({"error": "notready"}, status=400)
+
+
 @require_POST
 def signin_send(request):
     _admin_or_404(request)
+    if not connection.lan_granted():
+        return _notready()
     data = _body(request) or {}
     try:
         signin.send_code(data.get("email"))
@@ -140,43 +148,49 @@ def signin_send(request):
 @require_POST
 def signin_verify(request):
     _admin_or_404(request)
+    if not connection.lan_granted():
+        return _notready()
     data = _body(request) or {}
     try:
-        signin.verify(data.get("code"))
+        # No command runs while the stored account changes; the next use
+        # reconnects with the new tokens.
+        with connection.account_change():
+            signin.verify(data.get("code"))
     except signin.SignInError as err:
         return _signin_error(err)
-    # New tokens: the next use reconnects with them.
-    connection.reset()
     return JsonResponse(_settings_state())
 
 
 @require_POST
 def signin_choose(request):
     _admin_or_404(request)
+    if not connection.lan_granted():
+        return _notready()
     data = _body(request) or {}
     try:
-        signin.choose(data.get("robot"))
+        with connection.account_change():
+            signin.choose(data.get("robot"))
     except signin.SignInError as err:
         return _signin_error(err)
-    connection.reset()
     return JsonResponse(_settings_state())
 
 
 @require_POST
 def signin_cancel(request):
     _admin_or_404(request)
-    signin.cancel()
-    if not store.home_data():
-        # Dropping the half-finished sign-in also drops the robot list.
-        store.clear_pending_robots()
-        if store.account() and not store.home_data():
-            signin.sign_out()
+    with connection.account_change():
+        signin.cancel()
+        if not store.home_data():
+            # Dropping the half-finished sign-in also drops the robot list.
+            store.clear_pending_robots()
+            if store.account() and not store.home_data():
+                signin.sign_out()
     return JsonResponse(_settings_state())
 
 
 @require_POST
 def signout(request):
     _admin_or_404(request)
-    connection.reset()
-    signin.sign_out()
+    with connection.account_change():
+        signin.sign_out()
     return JsonResponse(_settings_state())

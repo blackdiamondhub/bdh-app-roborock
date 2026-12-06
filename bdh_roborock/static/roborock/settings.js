@@ -60,22 +60,26 @@
     var wait = S.next_send && S.next_send * 1000 > Date.now();
     return '<div class="hst-row"><div class="lbl"><b>Roborock email</b><small>The email you use in the Roborock app. Roborock emails a one-time code; the hub never asks for your Roborock password.</small></div>' +
       '<div class="ctl"><input class="hst-in txt" type="email" id="em" autocomplete="email" inputmode="email" placeholder="name@example.com" aria-label="Roborock email" value="' + esc(prefill || '') + '"' + (disabled ? ' disabled' : '') + '>' +
-      '<button type="button" class="hst-btn" id="send"' + (disabled || wait ? ' disabled' : '') + '>' + (wait ? 'Send code at ' + esc(S.next_send_text) : 'Send code') + '</button></div></div>';
+      '<button type="button" class="hst-btn" id="send"' + (disabled || wait ? ' disabled' : '') + '>' + (S.step === 'notready' ? 'Allow local network first' : wait ? 'Send code at ' + esc(S.next_send_text) : 'Send code') + '</button></div></div>';
   }
   function codeRow() {
-    return '<div class="hst-row"><div class="lbl"><b>Code from the email</b><small>Sent to ' + esc(S.email) + '. It works until <b style="display:inline;font-weight:600">' + esc(S.expires_text) + '</b>.</small></div>' +
+    return '<div class="hst-row"><div class="lbl"><b>Code from the email</b><small>Sent to ' + esc(S.email) + '. It works until <span class="rrs-em">' + esc(S.expires_text) + '</span>.</small></div>' +
       '<div class="ctl"><input class="hst-in code" id="code" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="••••••" aria-label="Code from the email"><button type="button" class="hst-btn" id="signin" disabled>Sign in</button></div></div>' +
       '<div class="hst-row"><div class="ctl"><button type="button" class="hst-btn ghost" id="resend" disabled>Send a new code</button><button type="button" class="hst-btn ghost" id="other">Use a different email</button></div></div>';
   }
   function robotCard() {
     var link = {local: ['ok', '✓ Connected'], cloud: ['amb', '⚠ Only through Roborock\'s cloud'], unreachable: ['amb', '⚠ Can\'t reach the robot'], unknown: ['', 'Checking…']}[S.link] || ['', 'Checking…'];
-    var cloud = S.step === 'reauth' ? ['amb', '⚠ Needs sign-in (map)'] : S.step === 'checking' ? ['', 'Checking…'] : ['ok', '✓ Connected (map)'];
+    var cloud = S.step === 'reauth' ? ['amb', '⚠ Sign-in needed · map only'] : S.step === 'checking' ? ['', 'Checking…'] : ['ok', '✓ Connected · used for the map'];
     return '<section class="hst-card"><h3>Robot</h3><div class="hst-kv"><span>Robot</span><span>' + esc(S.robot) + (S.model && S.model !== S.robot ? ' · ' + esc(S.model) : '') + '</span>' +
       '<span>Map</span><span>' + (S.rooms ? S.rooms + ' rooms' : 'Not loaded yet') + (S.map_at ? ' · from ' + esc(S.map_at) : '') + '</span>' +
       '<span>Home network</span><span class="' + link[0] + '">' + link[1] + '</span>' +
       '<span>Roborock cloud</span><span class="' + cloud[0] + '">' + cloud[1] + '</span></div></section>' +
       '<section class="hst-card"><h3>Who can use it</h3><div class="hst-kv"><span>Everyone on this hub</span><span>See status and the map, clean rooms, pause, resume and send the robot home</span>' +
       '<span>Admins only</span><span>The Roborock sign-in, this page</span></div></section>';
+  }
+  function signOutRow() {
+    return '<div class="hst-row"><div class="lbl"><small style="margin:0">Signing out stops the map and controls here until someone signs in again. Nothing changes in the Roborock app or on the robot.</small></div>' +
+      '<div class="ctl"><button type="button" class="hst-btn rrs-danger" id="signout">Sign out of Roborock</button></div></div>';
   }
   function draw() {
     clearInterval(timer);
@@ -92,18 +96,17 @@
     } else if (step === 'choose') {
       b = '<section class="hst-card"><h3>Pick the robot</h3>' + note('', 'This Roborock account has more than one robot. Pick the one this hub should control; the others are never connected.') +
         '<div class="rrs-robot">' + S.robots.map(function (r) {
-          return '<button type="button" class="hst-btn ghost" data-robot="' + esc(r.id) + '">' + esc(r.name) + (r.model ? ' · ' + esc(r.model) : '') + '</button>';
+          return '<button type="button" class="rrs-pick" data-robot="' + esc(r.id) + '"><span class="nm"><b>' + esc(r.name) + '</b>' + (r.model ? '<small>' + esc(r.model) + '</small>' : '') + '</span><span class="chev" aria-hidden="true">›</span></button>';
         }).join('') + '</div><div class="hst-row"><div class="ctl"><button type="button" class="hst-btn ghost" id="other">Cancel</button></div></div></section>';
     } else {
       if (step === 'reauth') {
-        b = '<section class="hst-card"><h3>Roborock account</h3>' + (f || note('warn', 'Roborock signed the hub out. The robot still answers over the home network, but the map won\'t update until you sign in again.')) + emailRow(S.email, false) + '</section>';
+        b = '<section class="hst-card"><h3>Roborock account</h3>' + (f || note('warn', 'Roborock signed the hub out. The robot still answers over the home network, but the map won\'t update until you sign in again.')) + emailRow(S.email, false) + signOutRow() + '</section>';
       } else if (step === 'checking') {
         b = '<section class="hst-card"><h3>Roborock account</h3>' + note('', 'Checking the Roborock sign-in… Roborock didn\'t answer, so the hub is trying again. Cleaning from the hub still works meanwhile. If it keeps failing this will ask you to sign in again.') +
-          '<div class="hst-row"><div class="lbl"><b>Signed in as ' + esc(S.email) + '</b></div></div></section>';
+          '<div class="hst-row"><div class="lbl"><b>Signed in as ' + esc(S.email) + '</b></div></div>' + signOutRow() + '</section>';
       } else {
         b = '<section class="hst-card"><h3>Roborock account</h3>' + f + '<div class="hst-row"><div class="lbl"><b>Signed in as ' + esc(S.email) + '</b>' + (S.since_text ? '<small>Since ' + esc(S.since_text) + '</small>' : '') + '</div></div>' +
-          '<div class="hst-row"><div class="lbl"><small style="margin:0">Signing out stops the map and controls here until someone signs in again. Nothing changes in the Roborock app or on the robot.</small></div>' +
-          '<div class="ctl"><button type="button" class="bdh-hold" data-bdh-hold data-hold-variant="compact" data-hold-tone="danger" id="signout"><span class="lbl">Sign out of Roborock</span></button></div></div></section>';
+          signOutRow() + '</section>';
       }
       b += robotCard();
     }
@@ -161,12 +164,19 @@
       b.addEventListener('click', function () { b.disabled = true; post(U.chooseUrl, {robot: b.dataset.robot}).then(apply); });
     });
     var so = document.getElementById('signout');
-    if (so && window.bdh.hold) {
-      window.bdh.hold(so, function () {
-        return post(U.signoutUrl).then(function (j) {
-          if (!j._ok) return {state: 'err', label: 'Not signed out', toast: 'Not signed out. Try again.'};
-          setTimeout(function () { apply(j); }, 1500);
-          return {state: 'ok', label: 'Signed out', toast: 'Signed out of Roborock'};
+    if (so) {
+      so.addEventListener('click', function () {
+        var ask = window.bdh.confirm ? window.bdh.confirm(
+          'The hub forgets the Roborock sign-in and the robot\'s key. The map, status and cleaning from the hub stop until an admin signs in again. Nothing changes in the Roborock app or on the robot.',
+          {title: 'Sign out of Roborock?', ok: 'Sign out', danger: true}) : Promise.resolve(false);
+        ask.then(function (yes) {
+          if (!yes) return;
+          so.disabled = true;
+          post(U.signoutUrl).then(function (j) {
+            if (!j._ok) { so.disabled = false; toast('Not signed out. Try again.', 'error'); return; }
+            toast('Signed out of Roborock', 'success');
+            apply(j);
+          });
         });
       });
     }
