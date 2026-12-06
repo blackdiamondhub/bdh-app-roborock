@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bdh-app-roborock"
+version = "0.1.0b1"
+description = "BlackDiamondHub app: roborock"
+readme = "README.md"
+requires-python = ">=3.11"
+license = {text = "MIT"}
+dependencies = ["bdh-sdk>=0.60,<1"]
+
+[project.urls]
+Source = "https://github.com/blackdiamondhub/bdh-app-roborock"
+
+[project.entry-points."blackdiamondhub.plugins"]
+roborock = "bdh_roborock.plugin:spec"
+
+[tool.setuptools.packages.find]
+include = ["bdh_roborock", "bdh_roborock.*"]
+
+[tool.setuptools.package-data]
+bdh_roborock = ["templates/**/*", "static/**/*", "migrations/*.py"]

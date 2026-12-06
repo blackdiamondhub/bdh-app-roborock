@@ -1,0 +1,43 @@
+{% extends "base.html" %}
+{% load static %}
+{% block title %}Roborock{% endblock %}
+{% block body_class %}starter-page{% endblock %}
+{% block extra_head %}
+<script>
+  (() => {
+    const param = new URLSearchParams(window.location.search).get("clawpilotTheme");
+    const theme =
+      param || (window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+    document.documentElement.setAttribute("data-theme", theme);
+  })();
+</script>
+<link rel="stylesheet" href="{% static 'roborock/app.css' %}">
+{% endblock %}
+{% block content %}
+<main class="starter" data-state-url="{% url 'roborock_state' %}"
+      data-control-url="{% url 'roborock_control' %}">
+  <h1 class="visually-hidden">Roborock</h1>
+  <div class="starter-notice">Starter example &middot; No real equipment connected</div>
+  <div class="starter-error" role="alert" hidden></div>
+  <article class="starter-card" aria-busy="true">
+    <p class="starter-label">DEVICE</p>
+    <h2 id="device-name">Loading device...</h2>
+    <p class="starter-state" role="status">Connecting...</p>
+    <p class="starter-detail">Account and device configuration belong in the hub's admin settings.</p>
+    <button class="starter-button" id="device-control" disabled>Loading...</button>
+    <p class="starter-permission"></p>
+  </article>
+  <dialog aria-labelledby="confirm-title" id="action-dialog">
+    <form method="dialog">
+      <h2 id="confirm-title">Change example device?</h2>
+      <p class="starter-confirm-detail"></p>
+      <div class="starter-actions">
+        <button class="starter-button secondary" value="cancel">Cancel</button>
+        <button class="starter-button" id="action-confirm" value="confirm">Confirm</button>
+      </div>
+    </form>
+  </dialog>
+  <form hidden>{% csrf_token %}</form>
+</main>
+<script src="{% static 'roborock/app.js' %}" defer></script>
+{% endblock %}
