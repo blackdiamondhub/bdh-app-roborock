@@ -1,112 +1,72 @@
 # Roborock
 
-A BlackDiamondHub app generated from the SDK's tested starter. The switch
-is deliberately an **example**, not a connection to real equipment.
+A BlackDiamondHub app for a Roborock robot vacuum (built for a Saros 10R). It
+shows what the robot is doing, draws the map, and lets anyone at the lodge
+pause it, resume it, send it home or clean chosen rooms. An admin signs in to
+the Roborock account once in hub Settings. Design: issue #1.
+
+## How it works
+
+- **One robot, one connection.** The container keeps one lazy, shared
+  connection to the robot picked at sign-in (`connection.py`). It builds that
+  robot's channel directly instead of the library's device manager, which
+  would connect every device on the account.
+- **Commands go over the home network only.** Pause, resume, home and room
+  cleaning are sent over the local TCP session, after a liveness check, and
+  never through the cloud. They are sent once, never replayed. If the robot
+  doesn't answer, the page says "Not confirmed - check the robot".
+- **A fail-closed allowlist** (`guard.py`) sits under the library: every
+  frame it would publish is checked, and only known reads (status, room
+  mapping, map) and the five slice-1 writes pass, and the writes only on
+  the local channel. Cloud write APIs (scenes, routines, firmware) are blocked.
+- **Rooms come from the robot's map.** Segment ids are checked against the
+  active map just before sending. If the map can't be verified (old, a
+  different floor, or its rooms changed), choosing rooms is disabled and
+  Whole home still works. Saved per-room settings (suction, mop, passes) are
+  never written.
+- **The map is only an aid.** The upstream parser handles framing and
+  decompression; `masks.py` adds room outlines for tapping. Maps in an
+  untested format fall back to the room list.
+- **Passes 1/2/3** are hidden unless `ROBOROCK_PASSES` is on, until a live
+  check proves a one-off pass count doesn't change saved settings.
+
+## Data and secrets
+
+- The tokens, the chosen robot and the sign-in challenge live in the hub
+  secret store (`bdh_sdk.secrets`), never in files.
+- `/data/roborock-cache.json` is a small, versioned, schema-checked JSON
+  cache (no pickle) with no tokens, keys or ids. It is written atomically and
+  discarded if corrupt.
+- A log filter is installed before the library is first used. It redacts
+  tokens, keys, device ids, emails and codes, including in tracebacks.
+- Sign-in codes are throttled across processes: 3 an hour, 8 a day, 5 tries
+  per code. Signing out wipes everything. A revoked sign-in keeps working
+  locally and asks the admin to sign in again.
+
+## Not in this version
+
+Voice tools and shortcuts (slice 2), the maintenance and routines tabs
+(slice 3), the cleaning path overlay and night theme.
 
 ## Develop and test
 
-Use the shared Linux builder (or your project's CI), not a production hub.
-Install a released SDK wheel from GitHub first; it is not on PyPI:
+Use builder.mi, not a production hub. CI (`app-ci@v0`) runs the tests inside
+the real hub, plus a Selenium job. To run them by hand in a hub checkout:
 
 ```sh
-python -m pip install "bdh-sdk[runtime] @ https://github.com/blackdiamondhub/bdh-sdk/releases/download/v0.60.0/bdh_sdk-0.60.0-py3-none-any.whl"
-python -m pip install -e .
-python -m django test roborock --settings=tests_settings -v 2
-python -m bdh_sdk.lint .
-python -m build --wheel
+pip install -r requirements.txt bdh-sdk-wheel -e /path/to/bdh-app-roborock
+python manage.py test bdh_roborock --settings=BlackDiamondHub.settings_test --exclude-tag=selenium
+python manage.py test bdh_roborock --tag=selenium      # needs Chrome; RR_SHOTS=<dir> keeps screenshots
+python -m bdh_sdk.lint /path/to/bdh-app-roborock
 ```
 
-In an SDK checkout, install `-e /path/to/bdh-sdk[runtime]` instead. `build`
-is a development tool; install it if it is not already available.
-`tests_settings.py` is only a self-contained test harness, never production
-settings. Installed app CI also runs these tests inside the real hub.
+Tests use synthetic robots and maps (`tests/fakes.py`) and the public
+fixtures in `tests/fixtures`. Never commit real room names, maps, ids or
+network data.
 
-## What is wired up
+## Plugin
 
-- Hub `base.html`, namespaced assets, a homepage tile and live status.
-  The hub already draws branding and the page title; do not duplicate them.
-- Responsive touch controls, light/dark theme tokens, loading, read-only,
-  unavailable and uncertain-action states; no native JavaScript dialogs.
-- Server-side admin checks, CSRF, POST-only mutations and strict input types.
-  HTTP and voice use the same service and guest permission, off by default.
-- Read-only voice queries and a confirmed action through the standard SDK
-  tools hook. Respect the hub's assistant allowlist; offering tools needs no
-  `tools` permission (running an assistant session does).
-- Declarative admin settings and a `SECRET` field. Read secrets only through
-  `bdh_sdk.secrets.get("api_token", app="roborock")`; never return them in
-  page state, logs, status, voice answers or exceptions.
-- Durable per-app state, reusable hub/image CI, and beta-first releases.
-- Home/away/preparing: Intentionally not registered. Home/away must be a deliberate product decision, not a default side effect. Do not stop a pet's feeding schedule when people leave.
-
-## Before connecting real devices
-
-Replace the example operation in `service.py`; do not add a separate voice
-implementation. Status callbacks must return quickly from cached data, with
-freshness timestamps and explicit errors. Unknown state is not "off" or "OK".
-Keep account, region, device discovery/selection and permissions in the hub's
-admin settings, not a guest-accessible app tab. Add `Setting` declarations or
-an admin-checked `SettingsPage` for richer configuration.
-
-For irreversible/physical actions, add durable idempotency, limits and a
-single-attempt transport (including retries inside third-party clients).
-An HTTP success may mean **accepted**, not physically completed. On a
-timeout report uncertainty and reconcile; never silently retry feeding,
-unlocking, purchases or other non-idempotent actions.
-
-`confirm=True` asks the assistant for verbal confirmation; it is **not**
-proof of a screen tap. If an action needs a tap, offer a prepare tool that
-returns `ToolResult(show="/confirm/<draft>/")` and an admin/guest-checked
-POST confirmation page with a short-lived, single-use server-side draft.
-Use `touch=True` on a direct execution tool as well if one is exposed.
-
-## Home / away / preparing (opt-in)
-
-The `--occupancy` generator option registers both `occupancy` and
-`occupancy_status`, sets `occupancy_label` and uses `lifecycle="always"`.
-The example updates only its local switch. Real device integrations must
-durably accept requests, return promptly, do slow work in a background
-worker, and report `working`, `done`, `partial` or `failed` from stored
-results. Never report done merely because a cloud request was accepted.
-Handle replayed request ids without repeating effects, ensure a newer
-request supersedes older work, preserve timezone-aware arrival deadlines,
-and resume pending work after restart. The example's bounded replay history
-is not an exactly-once protocol for irreversible actions.
-
-Choose the policy explicitly: e.g. a fireplace may turn off while away.
-A pet feeder should generally **not participate**: pets still need meals.
-Do not confuse occupancy participation with reporting a `Stay`, a user's
-admin/guest role, or opting into the vacation app as an orchestrator.
-
-## Feature decisions / acceptance checklist
-
-- [ ] Replace the example UI and service with real behavior and regression tests.
-- [ ] Decide who may view/control; enforce the same policy for HTTP and voice.
-- [ ] Keep setup in admin settings and credentials in the hub secret store.
-- [ ] Verify device capabilities, units, command limits and discovery.
-- [ ] Test stale/offline/auth failures and uncertain action outcomes.
-- [ ] Test mobile/kiosk layout, keyboard access and actual iframe controls.
-- [ ] Decide whether actions need verbal confirmation or a physical screen tap.
-- [ ] Decide home/away/preparing policy, or document why it is omitted.
-- [ ] Review optional alerts, speakers, push, screensaver data and appliances
-      integration; declare only capabilities and grants actually needed.
-- [ ] Choose `network` (`none`, `outbound`, `lan`), lifecycle and measured memory
-      budget. No unnecessary permissions or background workers.
-- [ ] Keep the repo public under `blackdiamondhub/bdh-app-roborock` and use CI.
-- [ ] Publish a beta; verify release assets, central image build and catalog
-      beta entry, then install through hub Settings and validate on MI.
-- [ ] Promote the **same** catalog entry to stable only after beta validation.
-
-## Release path
-
-CI checks the wheel against the hub and builds/smoke-tests the container.
-The release workflow publishes wheel, dependency lock and build manifest;
-the **central catalog builder**, not this repo, publishes the GHCR image.
-Version `0.1.0b1` starts in beta. After the release succeeds:
-
-```sh
-gh workflow run build.yml -R blackdiamondhub/bdh-app-catalog -f apps=roborock
-```
-
-Watch the image build **and its catalog PR**, not just the app's merge.
-New installs and permission grants require admin review in hub Settings.
-Once tested, promote the existing entry using the catalog's `promote.yml`.
+`network=lan`, `lifecycle=on_demand`, `memory_mb=192`. Pins
+`python-roborock==7.38.0`. Version `0.1.0b1` ships to the beta catalog
+first: after a release, run the catalog `build.yml` for `roborock`, install
+through hub Settings on Mercer Island, then promote the same entry.

@@ -12,3 +12,4 @@ jobs:
       app_id: roborock
       # python-roborock owns the top-level 'roborock' package.
       package: bdh_roborock
+      selenium: true

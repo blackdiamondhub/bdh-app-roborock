@@ -1,27 +1,25 @@
-from bdh_sdk import ALL_MODES, PluginSpec, Setting, Tile
-from bdh_sdk.plugins import BOOL, SECRET, STR
+from bdh_sdk import PluginSpec, SettingsPage, Tile
+from bdh_sdk.plugins import LIFECYCLE_ON_DEMAND, NETWORK_LAN
 
 spec = PluginSpec(
     id="roborock",
     app="bdh_roborock",
     urls="bdh_roborock.urls",
     tiles=(
-        Tile("Roborock", "roborock_index", "roborock/hub/icon.svg",
-             section="lodge", modes=ALL_MODES, subtitle="Example device"),
+        Tile("Roborock", "roborock_index", "roborock/hub/icon.svg", section="lodge",
+             subtitle="Robot vacuum", order=60),
     ),
     status="bdh_roborock.homepage.status",
-    tools="bdh_roborock.assistant.tools",
-    run_tool="bdh_roborock.assistant.run_tool",
-    settings=(
-        Setting("device_name", "Device name", type=STR, default="Example switch"),
-        Setting("api_token", "Service token", type=SECRET,
-                help="Optional example secret. Read with bdh_sdk.secrets, never app_setting."),
-        Setting("guest_control", "Allow guest control", type=BOOL, default=False,
-                help="Applies equally to the page and voice tools."),
+    settings_pages=(
+        SettingsPage("Roborock account", "roborock_settings", icon="fas fa-robot",
+                     subtitle="Sign in and pick the robot"),
     ),
     api_version=2,
-    permissions=(),
-    network="none",
-    lifecycle="on_demand",
-    memory_mb=96,
+    # Commands go to the robot over the home network (local TCP 58867) only;
+    # the cloud is used for sign-in, the map and room names.
+    network=NETWORK_LAN,
+    lifecycle=LIFECYCLE_ON_DEMAND,
+    # Phase 0 peaked at 124 MB with the library's device manager; this app
+    # connects one robot directly. Measured in the sandbox: see the README.
+    memory_mb=192,
 )

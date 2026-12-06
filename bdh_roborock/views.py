@@ -1,48 +1,182 @@
 import json
 import logging
+import time
 
-from bdh_sdk import ADMIN, GUEST
-from bdh_sdk.auth import is_admin
-from django.http import JsonResponse
+from bdh_sdk import is_admin
+from django.http import Http404, JsonResponse
 from django.shortcuts import render
 from django.views.decorators.http import require_GET, require_POST
 
-from . import service
+from . import connection, signin, store, throttle, ui
 
-log = logging.getLogger(__name__)
+_LOGGER = logging.getLogger(__name__)
+
+ACTIONS = ("pause", "resume", "home", "whole", "rooms")
 
 
-def _mode(request):
-    return ADMIN if is_admin(request) else GUEST
+def _body(request):
+    try:
+        data = json.loads(request.body or b"{}")
+    except (ValueError, UnicodeDecodeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _admin_or_404(request):
+    if not is_admin(request):
+        raise Http404
 
 
 @require_GET
 def index(request):
-    return render(request, "roborock/index.html")
+    admin = is_admin(request)
+    return render(request, "roborock/index.html",
+                  {"admin": admin, "initial": ui.build(connection.manager(), admin)})
 
 
 @require_GET
 def state(request):
-    try:
-        return JsonResponse({**service.snapshot(), "can_control": service.can_control(_mode(request))})
-    except service.AppError as exc:
-        log.warning("Device status unavailable: %s", exc)
-        return JsonResponse({"error": str(exc)}, status=503)
+    return JsonResponse(ui.build(connection.manager(), is_admin(request)))
+
+
+@require_GET
+def map_data(request):
+    if not connection.lan_granted() or not store.home_data():
+        return JsonResponse({"off": "unavailable"})
+    conn = connection.manager()
+    conn.ensure_started()
+    return JsonResponse(ui.map_json(conn))
 
 
 @require_POST
-def control(request):
+def command(request):
+    data = _body(request)
+    if data is None or data.get("action") not in ACTIONS:
+        return JsonResponse({"result": "not_sent", "reason": "bad_request"}, status=400)
+    passes = data.get("passes", 1)
+    if not isinstance(passes, int) or isinstance(passes, bool):
+        return JsonResponse({"result": "not_sent", "reason": "passes"}, status=400)
+    rev = data.get("rev")
+    if rev is not None and not isinstance(rev, str):
+        return JsonResponse({"result": "not_sent", "reason": "bad_request"}, status=400)
+    result = connection.manager().command(data["action"], data.get("segments"), rev, passes)
+    _LOGGER.info("Roborock %s by %s: %s (%s)", data["action"], "admin" if is_admin(request) else "guest",
+                 result["result"], result["reason"])
+    return JsonResponse(result)
+
+
+# ---- settings (admin only) ------------------------------------------------------
+
+def _settings_state(now=None):
+    now = time.time() if now is None else now
+    out = {"lan": connection.lan_granted(), "next_send": throttle.next_send_at(now)}
+    account = store.account()
+    robot = store.home_data()
+    challenge = signin.pending()
+    pending = store.pending_robots()
+    if account and robot:
+        conn = connection.manager()
+        conn.ensure_started()
+        link = "unknown"
+        if conn.status_at is not None:
+            age = now - conn.status_at
+            link = ("local" if conn.status_via == "local" else "cloud") if age < connection.UNREACHABLE_AFTER \
+                else "unreachable"
+        out.update(step="reauth" if account.get("revoked") else "checking" if account.get("checking")
+                   else "signedin",
+                   email=account.get("email"), robot=robot["device"].get("name"),
+                   model=robot["product"].get("name"), link=link,
+                   rooms=len(conn.mapping) or None, map_at=ui.fmt_time(conn.map_at),
+                   map_ok=conn.map_view() is not None, last_heard=ui.fmt_time(conn.status_at),
+                   since_text=ui.fmt_day(account.get("since")))
+    elif account and pending:
+        out.update(step="choose", email=account.get("email"),
+                   robots=[signin._public(r) for r in pending])
+    elif challenge and not challenge["expired"]:
+        out.update(step="code", email=challenge["email"], expires=challenge["expires"],
+                   expires_text=ui.fmt_time(challenge["expires"]))
+    elif challenge:
+        out.update(step="expired", email=challenge["email"])
+    else:
+        out.update(step="signedout")
+    if not out["lan"] and out["step"] == "signedout":
+        out["step"] = "notready"
+    if out["next_send"]:
+        out["next_send_text"] = ui.fmt_time(out["next_send"])
+    return out
+
+
+@require_GET
+def settings_page(request):
+    _admin_or_404(request)
+    return render(request, "roborock/settings.html", {"initial": _settings_state()})
+
+
+@require_GET
+def settings_state(request):
+    _admin_or_404(request)
+    return JsonResponse(_settings_state())
+
+
+def _signin_error(err):
+    body = {"error": err.code}
+    if err.retry_at:
+        body["retry_at"] = err.retry_at
+        body["retry_text"] = ui.fmt_time(err.retry_at)
+    return JsonResponse(body, status=400)
+
+
+@require_POST
+def signin_send(request):
+    _admin_or_404(request)
+    data = _body(request) or {}
     try:
-        data = json.loads(request.body)
-    except (ValueError, UnicodeDecodeError):
-        return JsonResponse({"error": "Invalid JSON."}, status=400)
-    if not isinstance(data, dict) or set(data) != {"enabled"}:
-        return JsonResponse({"error": "Supply only enabled: true or false."}, status=400)
+        signin.send_code(data.get("email"))
+    except signin.SignInError as err:
+        return _signin_error(err)
+    return JsonResponse(_settings_state())
+
+
+@require_POST
+def signin_verify(request):
+    _admin_or_404(request)
+    data = _body(request) or {}
     try:
-        current = service.set_enabled(data["enabled"], _mode(request))
-    except service.PermissionDenied as exc:
-        return JsonResponse({"error": str(exc)}, status=403)
-    except service.AppError as exc:
-        log.warning("Device action refused: %s", exc)
-        return JsonResponse({"error": str(exc)}, status=400)
-    return JsonResponse({**current, "can_control": service.can_control(_mode(request))})
+        signin.verify(data.get("code"))
+    except signin.SignInError as err:
+        return _signin_error(err)
+    # New tokens: the next use reconnects with them.
+    connection.reset()
+    return JsonResponse(_settings_state())
+
+
+@require_POST
+def signin_choose(request):
+    _admin_or_404(request)
+    data = _body(request) or {}
+    try:
+        signin.choose(data.get("robot"))
+    except signin.SignInError as err:
+        return _signin_error(err)
+    connection.reset()
+    return JsonResponse(_settings_state())
+
+
+@require_POST
+def signin_cancel(request):
+    _admin_or_404(request)
+    signin.cancel()
+    if not store.home_data():
+        # Dropping the half-finished sign-in also drops the robot list.
+        store.clear_pending_robots()
+        if store.account() and not store.home_data():
+            signin.sign_out()
+    return JsonResponse(_settings_state())
+
+
+@require_POST
+def signout(request):
+    _admin_or_404(request)
+    connection.reset()
+    signin.sign_out()
+    return JsonResponse(_settings_state())
