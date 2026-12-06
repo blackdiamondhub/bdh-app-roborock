@@ -355,10 +355,10 @@ class Connection:
         """Fetch the active map over the cloud map channel (the only way to get it).
 
         ``get_map_v1`` always returns the active map, but the file doesn't say
-        which one: the header's u32 at 0x0C is not the status map flag (a Saros
-        10R reports 760 on flag 0). So the map is bound to the status flag read
-        just before and just after the fetch; if the robot switched floors in
-        between, or either read failed, the map is thrown away.
+        which one: the header's u32 at 0x0C is not the status map flag (on a
+        Saros 10R it is an unrelated number). So the map is bound to the status
+        flag read just before and just after the fetch; if the robot switched
+        floors in between, or either read failed, the map is thrown away.
         """
         async with self._map_lock:
             before = current_map(self.status) if await self.refresh_status() else None
