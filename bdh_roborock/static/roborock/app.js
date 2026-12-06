@@ -48,6 +48,9 @@
   function toast(msg, level) {
     if (window.bdh && window.bdh.embedded && window.bdh.toast) { window.bdh.toast(msg, level); return; }
     toastEl.className = 'rr-toast ' + (level || 'info'); toastEl.textContent = msg; toastEl.hidden = false;
+    // On phones the hold bar is pinned to the bottom; sit above it so the result on the bar stays readable.
+    var bar = document.getElementById('actbar');
+    toastEl.style.bottom = bar && getComputedStyle(bar).position === 'fixed' ? bar.getBoundingClientRect().height + 'px' : '';
     clearTimeout(toastEl._h); toastEl._h = setTimeout(function () { toastEl.hidden = true; }, 4000);
   }
   window.bdh = window.bdh || {};
@@ -213,7 +216,7 @@
       h = '<section class="rr-card rr-core" id="rooms"><div class="rr-h"><h2>This clean</h2></div>';
       if (job.rooms && job.rooms.length) h += '<div class="rr-rooms job">' + job.rooms.map(jobChip).join('') + '</div>';
       h += '<div class="rr-note small" style="margin-top:' + (job.rooms && job.rooms.length ? 18 : 12) + 'px">' + IC.info + '<div>' +
-        (job.returning ? 'The rest of this clean was cancelled.' : 'To clean other rooms, send the robot home first.') + '</div></div></section>';
+        (job.returning ? 'The rest of this clean was cancelled.' : S.state === 'charging' ? 'It carries on by itself once charged.' : 'To clean other rooms, send the robot home first.') + '</div></div></section>';
       return h;
     }
     var dis = locked();
@@ -222,10 +225,8 @@
     h += '<div class="rr-picker"><button type="button" class="rr-home' + (whole ? ' on' : '') + '" data-whole aria-pressed="' + whole + '"' + (dis ? ' disabled' : '') + '>' + IC.house + 'Whole home</button></div>';
     h += '<div class="rr-rooms">' + (S.rooms || []).map(roomChip).join('') + '</div>';
     h += '<div class="rr-opts">';
-    if (S.passes) {
-      h += '<span class="lbl">Passes</span><div class="rr-seg" role="radiogroup" aria-label="Passes">' +
-        [1, 2, 3].map(function (n) { return '<button type="button" role="radio" aria-checked="' + (passes === n) + '" class="' + (passes === n ? 'on' : '') + '" data-pass="' + n + '"' + (dis || whole ? ' disabled' : '') + '>' + n + '</button>'; }).join('') + '</div>';
-    }
+    h += '<span class="lbl">Passes</span><div class="rr-seg" role="radiogroup" aria-label="Passes">' +
+      [1, 2, 3].map(function (n) { return '<button type="button" role="radio" aria-checked="' + (passes === n) + '" class="' + (passes === n ? 'on' : '') + '" data-pass="' + n + '"' + (dis || whole ? ' disabled' : '') + '>' + n + '</button>'; }).join('') + '</div>';
     h += '<span class="rr-optnote">' + IC.info + 'Each room uses its own saved suction and mop settings.</span></div>';
     var hl = holdLabel();
     h += '<div class="rr-actbar dock" id="actbar"><button type="button" class="bdh-hold" data-bdh-hold id="clean-hold" data-hold-pending="Starting"' + (hl.dis ? ' disabled' : '') + '>' +
@@ -328,7 +329,7 @@
     map_changed: 'The map changed. Choose the rooms again.',
     map_unverified: 'The map can\'t be checked. Try again.',
     busy: 'Another command is running. Try again.',
-    busy_robot: 'The robot is already cleaning.',
+    busy_robot: 'The robot is busy right now.',
     robot_error: 'The robot needs help first.',
     robot_refused: 'The robot said no. Check the robot.',
     floors: 'This robot has more than one floor. Use Whole home.',

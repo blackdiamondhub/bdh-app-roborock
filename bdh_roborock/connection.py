@@ -108,12 +108,6 @@ def lan_granted():
     return os.environ.get("BDH_HOST", "127.0.0.1") in ("127.0.0.1", "localhost")
 
 
-def passes_enabled():
-    from django.conf import settings
-
-    return bool(getattr(settings, "ROBOROCK_PASSES", False)) or os.environ.get("ROBOROCK_PASSES") == "1"
-
-
 def current_map(status):
     value = status.get("map_status") if status else None
     if not isinstance(value, int):
@@ -843,7 +837,7 @@ def _validate(action, segments, rev, passes):
     request = {"action": action, "segments": None, "rev": rev, "passes": 1}
     if action == "rooms":
         request["segments"] = validate_segments(segments)
-        if isinstance(passes, bool) or passes not in (1, 2, 3) or (passes != 1 and not passes_enabled()):
+        if isinstance(passes, bool) or passes not in (1, 2, 3):
             raise Refused("passes")
         if not isinstance(rev, str) or not rev:
             raise Refused("map_changed")

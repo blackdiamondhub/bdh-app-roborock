@@ -96,7 +96,6 @@ class ScreenTests(StaticLiveServerTestCase):
         super().tearDownClass()
 
     lan = True
-    passes = False
 
     def setUp(self):
         from bdh_sdk.testing import FakeBroker
@@ -108,11 +107,12 @@ class ScreenTests(StaticLiveServerTestCase):
         self.addCleanup(self.broker.stop)
         stack = contextlib.ExitStack()
         self.addCleanup(stack.close)
-        stack.enter_context(fakes.environment(lan=self.lan, passes=self.passes))
+        stack.enter_context(fakes.environment(lan=self.lan))
         self.wait = WebDriverWait(self.driver, 10)
         if self.driver.current_url.startswith("http"):
             self.driver.delete_all_cookies()
         self.problems = []
+        self.clock(12)  # day theme unless a test says otherwise; the builder's own clock varies
 
     # ---- helpers -------------------------------------------------------------
 
@@ -170,6 +170,9 @@ class ScreenTests(StaticLiveServerTestCase):
             if ready:
                 self.until(lambda d: d.execute_script(ready), f"{ready} on {name}")
             time.sleep(0.4)  # let transitions settle before measuring and shooting
+            if self.driver.execute_script("return !!window.bdhRoborock || !!document.getElementById('rr')"):
+                night = self.driver.execute_script("return document.body.classList.contains('theme-night')")
+                self.assertEqual(night, name.startswith("night-"), f"{name}: wrong theme (night={night})")
             self.assertEqual(self.driver.execute_script("return [innerWidth, innerHeight]"), [width, height])
             small = self.driver.execute_script(SMALL, root)
             if small:
@@ -225,7 +228,7 @@ class ScreenTests(StaticLiveServerTestCase):
         self.app("stopped-midclean", scene(status=status(3, 60, in_cleaning=3), job=job([16, 17], seen=[16])),
                  "stopped mid-clean")
         self.app("charging-midclean", scene(status=status(8, 40, in_cleaning=3), job=job([16, 17], seen=[16])),
-                 "charging to finish")
+                 "carries on by itself once charged")
         self.app("rooms-off-floors", scene(binding=None, binding_error="floors"), "more than one saved floor")
         self.app("rooms-off-unverified", scene(binding=None, binding_error="unverified"), "rooms unavailable")
         fakes.seed_account(revoked=int(now))
@@ -235,8 +238,12 @@ class ScreenTests(StaticLiveServerTestCase):
 
     def night(self):
         """Every page loaded from now on thinks it is 10 PM (the hub's night theme starts at 18:00)."""
+        self.clock(22)
+
+    def clock(self, hour):
+        """Pages loaded from now on see this local hour; a later call wins."""
         added = self.driver.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {
-            "source": "Date.prototype.getHours = function () { return 22; };"})
+            "source": f"Date.prototype.getHours = function () {{ return {hour}; }};"})
         self.addCleanup(self.driver.execute_cdp_cmd, "Page.removeScriptToEvaluateOnNewDocument",
                         {"identifier": added["identifier"]})
 
@@ -344,6 +351,13 @@ class ScreenTests(StaticLiveServerTestCase):
                 self.release()
                 self.until(lambda d: word in self.css("#clean-hold").text.lower(), f"{word} on the hold")
                 time.sleep(0.3)
+                overlap = self.driver.execute_script("""
+                    const t = document.getElementById('rr-toast'), b = document.getElementById('clean-hold');
+                    if (t.hidden) return 0;
+                    const a = t.getBoundingClientRect(), c = b.getBoundingClientRect();
+                    return Math.max(0, Math.min(a.bottom, c.bottom) - Math.max(a.top, c.top)) *
+                           Math.max(0, Math.min(a.right, c.right) - Math.max(a.left, c.left));""")
+                self.assertEqual(overlap, 0, f"{name} @{width}: the toast covers the hold result")
                 if word == "not confirmed":
                     self.assertIn("check the robot", self.css("#clean-hold").text.lower())
                     colour = self.driver.execute_script("""
@@ -417,10 +431,12 @@ class ScreenTests(StaticLiveServerTestCase):
         ActionChains(self.driver).click_and_hold(hold).pause(0.8).release().perform()
         time.sleep(0.5)
         self.assertEqual(conn.commands, [])
+        self.tap('[data-pass="2"]')
+        hold = self.css("#clean-hold")
         ActionChains(self.driver).click_and_hold(hold).pause(3.6).release().perform()
         self.until(lambda d: conn.commands, "a command")
         action, segments, rev, passes = conn.commands[0]
-        self.assertEqual((action, segments, passes), ("rooms", [17], 1))
+        self.assertEqual((action, segments, passes), ("rooms", [17], 2))
         self.assertEqual(rev, conn.binding.rev)
         self.assertEqual(len(conn.commands), 1)
 
@@ -456,24 +472,6 @@ class ScreenTests(StaticLiveServerTestCase):
         fakes.seed_account(revoked=int(time.time()))
         self.app("reauth", scene(), "sign in again")
         self.assertNoProblems()
-
-
-@tag("selenium")
-class PassesScreenTests(ScreenTests):
-    """The Passes control, only shown when the flag is on."""
-
-    passes = True
-
-    def test_guest_screens(self):
-        fakes.seed_account()
-        self.app("docked-passes", scene(), "passes")
-        self.assertNoProblems()
-
-    test_choosing_rooms = test_hold_sends_the_chosen_rooms = None
-    test_unconfirmed_write_says_check_the_robot = test_admin_screens = None
-    test_night_screens = test_docked_robot_is_drawn_on_the_dock = test_hold_results = None
-    test_rooms_changing_during_a_hold_send_nothing = test_a_map_reply_for_an_older_drawing_is_dropped = None
-    test_sign_out_asks_first = None
 
 
 @tag("selenium")

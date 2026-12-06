@@ -65,11 +65,11 @@ def seed_account(revoked=None, checking=None):
 
 
 @contextlib.contextmanager
-def environment(lan=True, passes=False):
+def environment(lan=True):
     """A temp /data, LAN on, the shared connection reset before and after."""
     tmp = tempfile.mkdtemp(prefix="rr-test-")
     try:
-        with override_settings(ROBOROCK_DATA_DIR=tmp, ROBOROCK_LAN=lan, ROBOROCK_PASSES=passes):
+        with override_settings(ROBOROCK_DATA_DIR=tmp, ROBOROCK_LAN=lan):
             connection.reset()
             try:
                 yield tmp
@@ -382,7 +382,6 @@ class Base:
     """Mixin for SimpleTestCase: a fake hub broker and a clean environment."""
 
     lan = True
-    passes = False
 
     def setUp(self):
         from bdh_sdk.testing import FakeBroker
@@ -394,7 +393,7 @@ class Base:
         self.addCleanup(self.broker.stop)
         stack = contextlib.ExitStack()
         self.addCleanup(stack.close)
-        self.data = stack.enter_context(environment(lan=self.lan, passes=self.passes))
+        self.data = stack.enter_context(environment(lan=self.lan))
 
     def secrets(self):
         return {name: value for (app, name), value in self.broker.secrets.items() if app == "roborock"}

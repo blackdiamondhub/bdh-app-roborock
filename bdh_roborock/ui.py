@@ -96,7 +96,7 @@ def rooms(conn):
 
 def build(conn, admin, now=None):
     now = time.time() if now is None else now
-    out = {"admin": admin, "passes": connection.passes_enabled(), "now": fmt_time(now)}
+    out = {"admin": admin, "now": fmt_time(now)}
     if not connection.lan_granted():
         return dict(out, state="notready")
     account = store.account()

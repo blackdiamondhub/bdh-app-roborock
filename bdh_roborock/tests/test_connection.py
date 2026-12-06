@@ -261,12 +261,10 @@ class WriteTests(LiveBase, SimpleTestCase):
             self.assertEqual(out["result"], "not_sent", segs)
         self.assertEqual(self.robot.writes, [])
 
-    def test_passes_hidden_behind_the_flag(self):
-        self.assertEqual(self.conn.command("rooms", [16], self.rev(), passes=2), {"result": "not_sent", "reason": "passes"})
-        with override_settings(ROBOROCK_PASSES=True):
-            self.assertEqual(self.conn.command("rooms", [16], self.rev(), passes=2)["result"], "ok")
-            for bad in (4, 0, "2", True):
-                self.assertEqual(self.conn.command("rooms", [16], self.rev(), passes=bad)["reason"], "passes", bad)
+    def test_passes_one_to_three_only(self):
+        self.assertEqual(self.conn.command("rooms", [16], self.rev(), passes=2)["result"], "ok")
+        for bad in (4, 0, "2", True):
+            self.assertEqual(self.conn.command("rooms", [16], self.rev(), passes=bad)["reason"], "passes", bad)
         self.assertEqual(self.robot.writes, [("app_segment_clean", [{"segments": [16], "repeat": 2}])])
 
     def test_one_write_at_a_time(self):

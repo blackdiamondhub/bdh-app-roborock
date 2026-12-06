@@ -27,8 +27,8 @@ the Roborock account once in hub Settings. Design: issue #1.
 - **The map is only an aid.** The upstream parser handles framing and
   decompression; `masks.py` adds room outlines for tapping. Maps in an
   untested format fall back to the room list.
-- **Passes 1/2/3** are hidden unless `ROBOROCK_PASSES` is on, until a live
-  check proves a one-off pass count doesn't change saved settings.
+- **Passes 1/2/3** apply to this clean only; saved per-room settings are
+  never written.
 
 ## Data and secrets
 
