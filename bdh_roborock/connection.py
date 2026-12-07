@@ -251,6 +251,39 @@ class _Cache:
                 store.update_cache(self._robot, ip=ip)
 
 
+def _remember_protocol(session, robot_hash):
+    """A local-session factory whose channels offer the robot's known protocol first.
+
+    The library tries the V1 hello and then L01 on every new channel. A robot
+    that only speaks L01 (the Saros 10R) leaves the V1 hello unanswered for the
+    library's whole 5 s timeout, on every connect. The protocol that answered
+    is kept in the cache, and each new channel starts with it, so the library
+    tries it first; if the robot no longer answers it, the library falls back
+    to the other one as before, and the cache follows.
+    """
+    from roborock.protocols.v1_protocol import LocalProtocolVersion
+
+    def make(host):
+        channel = session(host)
+        try:
+            channel._local_protocol_version = LocalProtocolVersion(store.read_cache(robot_hash).get("proto"))
+        except ValueError:
+            pass                # none cached, or not one this library knows: its own order
+        connect = channel.connect
+
+        async def remembering_connect():
+            await connect()
+            got = channel._local_protocol_version
+            if got is not None and got.value != store.read_cache(robot_hash).get("proto"):
+                try:
+                    store.update_cache(robot_hash, proto=got.value)
+                except (OSError, ValueError) as err:   # only a cost next time, never a failed connect
+                    _LOGGER.warning("Roborock protocol not cached: %s", type(err).__name__)
+        channel.connect = remembering_connect
+        return channel
+    return make
+
+
 def _socket_closed(transport):
     """Whether the transport's socket is really closed (its file descriptor released).
 
@@ -617,7 +650,8 @@ async def _real_channel(robot, user_data, on_unauthorized):
             device.duid,
             v1.create_security_data(ud.rriot),
             v1.MqttChannel(session, device.duid, device.local_key, ud.rriot, params),
-            local_session=sockets.wrap(v1.create_local_session(device.local_key, device.duid)),
+            local_session=sockets.wrap(_remember_protocol(
+                v1.create_local_session(device.local_key, device.duid), store.duid_hash(dev["duid"]))),
             device_cache=DeviceCache(dev["duid"], cache),
         )
     except BaseException:

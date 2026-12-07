@@ -188,7 +188,7 @@ def wipe_all():
 
 # ---- scrubbed cache ----------------------------------------------------------
 
-_CACHE_KEYS = {"v", "robot", "product", "model", "ip", "rooms", "map", "status", "updated"}
+_CACHE_KEYS = {"v", "robot", "product", "model", "ip", "proto", "rooms", "map", "status", "updated"}
 
 
 def read_cache(robot=None):
@@ -212,6 +212,10 @@ def read_cache(robot=None):
     rooms = value.get("rooms")
     if rooms is not None and not (isinstance(rooms, dict)
                                   and all(isinstance(k, str) and isinstance(v, str) for k, v in rooms.items())):
+        _discard(path)
+        return {}
+    proto = value.get("proto")
+    if proto is not None and not (isinstance(proto, str) and len(proto) <= 8):
         _discard(path)
         return {}
     return value
