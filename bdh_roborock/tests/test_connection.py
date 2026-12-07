@@ -1510,10 +1510,17 @@ class LibraryContractTests(SimpleTestCase):
         import importlib.metadata
         import pathlib
         import re
+        # The app's installed metadata always (CI installs a wheel), plus
+        # pyproject.toml when running from a source checkout.
+        declared = [r.replace(" ", "") for r in importlib.metadata.requires("bdh-app-roborock") or []]
+        sources = [[r.split("==", 1)[1].split(";")[0] for r in declared if r.startswith("python-roborock==")]]
         pyproject = pathlib.Path(connection.__file__).resolve().parents[1] / "pyproject.toml"
-        pins = re.findall(r'"python-roborock==([^"]+)"', pyproject.read_text())
-        self.assertEqual(len(pins), 1, "python-roborock is pinned with == exactly once")
-        self.assertEqual(importlib.metadata.version("python-roborock"), pins[0])
+        if pyproject.exists():
+            sources.append(re.findall(r'"python-roborock==([^"]+)"', pyproject.read_text()))
+        installed = importlib.metadata.version("python-roborock")
+        for pins in sources:
+            self.assertEqual(len(pins), 1, "python-roborock is pinned with == exactly once")
+            self.assertEqual(installed, pins[0])
 
     def test_local_connect_goes_through_the_hooked_accessor(self):
         import inspect
