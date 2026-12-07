@@ -31,7 +31,11 @@ class PluginTests(SimpleTestCase):
         self.assertEqual(spec.memory_mb, 192)
         self.assertEqual(spec.network, "lan")
         self.assertEqual(spec.lifecycle, "on_demand")
-        self.assertFalse(getattr(spec, "tools", None))
+        # Slice 2: assistant tools and hub quick actions, for guests too.
+        self.assertEqual(spec.tools, "bdh_roborock.voice.tools")
+        self.assertEqual(spec.run_tool, "bdh_roborock.voice.run_tool")
+        self.assertEqual(spec.shortcuts, "bdh_roborock.homepage.shortcuts")
+        self.assertEqual(spec.run_shortcut, "bdh_roborock.homepage.run_shortcut")
 
 
 class RoleTests(fakes.Base, SimpleTestCase):

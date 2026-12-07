@@ -65,6 +65,7 @@ from . import guard, masks, redact, signin, store
 _LOGGER = logging.getLogger(__name__)
 
 WRITE_DEADLINE = 10.0          # one budget for liveness + checks + the send
+SEND_RESERVE = 2.0             # a send starts only with at least this long left for its reply
 READ_TIMEOUT = 6.0
 POLL_ACTIVE = 3.0              # status poll while someone has the page open
 POLL_IDLE = 60.0
@@ -1158,9 +1159,12 @@ class Connection:
             self._unbind("map_changed")
         self._track_job()
         try:
+            # status_at is when this sample was read: the cache's own "updated"
+            # also moves on IP, protocol or map writes.
             store.update_cache(store.duid_hash(self.robot["device"]["duid"]), status={
-                k: status.get(k) for k in ("state", "battery", "error_code", "in_cleaning", "dry_status")
-            })
+                k: status.get(k) for k in ("state", "battery", "error_code", "in_cleaning", "in_returning",
+                                           "dry_status")
+            }, status_at=int(time.time()))
         except (OSError, ValueError):
             pass
 
@@ -1440,12 +1444,33 @@ class Connection:
             if not future.done():
                 future.cancel()
 
-    def command(self, action, segments=None, rev=None, passes=1, gen=None):
+    def local_ready(self):
+        """Local TCP is up and writes can be admitted (a cold start takes a few seconds)."""
+        channel = self._channel
+        return (channel is not None and channel.is_local_connected and self._write_lock is not None
+                and self.status is not None)
+
+    def wait_local(self, until):
+        """Wait until :meth:`local_ready` or ``until`` (``time.monotonic()``); True if ready."""
+        while not self.local_ready():
+            if self.closed or time.monotonic() >= until:
+                return False
+            time.sleep(0.1)
+        return True
+
+    def command(self, action, segments=None, rev=None, passes=1, gen=None, *, deadline=None, shortcut=False):
         """Run a write from a request thread. Returns ``{"result", "reason"}``.
 
         ``gen`` is the link the page chose on; the view requires it, and when
         given it must be this connection's (a relinked robot never acts on an
         intent made for the previous one).
+
+        ``deadline`` (``time.monotonic()``) is the caller's own end: a hook the
+        hub stops waiting for sooner than :data:`WRITE_DEADLINE`. Nothing is
+        sent with less than :data:`SEND_RESERVE` left before it.
+        ``shortcut`` re-checks the quick action's own eligibility
+        (:func:`eligible`) on the fresh status, under the lock; a tap that no
+        longer applies sends nothing and is ``stale``.
         """
         if not lan_granted():
             return {"result": NOT_SENT, "reason": "notready"}
@@ -1461,11 +1486,17 @@ class Connection:
             request = _validate(action, segments, rev, passes)
         except Refused as err:
             return {"result": NOT_SENT, "reason": err.code}
-        # The deadline starts now, at admission: a request that waits for the
-        # loop past it is refused before anything is sent.
-        deadline = time.monotonic() + WRITE_DEADLINE
+        request["shortcut"] = bool(shortcut)
+        # The deadline starts now, at admission (or earlier, the caller's): a
+        # request that waits for the loop past it is refused before anything is sent.
+        now = time.monotonic()
+        end = now + WRITE_DEADLINE if deadline is None else min(deadline, now + WRITE_DEADLINE)
+        if end - now < SEND_RESERVE:
+            return {"result": NOT_SENT, "reason": "timeout"}
         try:
-            outcome = self.call(self._act(request, deadline), WRITE_DEADLINE + 1)
+            outcome = self.call(self._act(request, end), max(0.1, end - time.monotonic()) + 1)
+        except Stale as err:
+            return {"result": NOT_SENT, "reason": "stale", "stale": err.code}
         except Refused as err:
             return {"result": NOT_SENT, "reason": err.code}
         except Unconfirmed as err:
@@ -1518,6 +1549,10 @@ class Connection:
         if not isinstance(status, dict):
             raise Refused("no_status")
         self._set_status(status, "local")
+        if request["shortcut"]:
+            stale = stale_tap(request["action"], status)
+            if stale:
+                raise Stale(stale)
         method, params = choose(request, status)
         if request["action"] == "rooms":
             try:
@@ -1529,7 +1564,10 @@ class Connection:
             method, params = choose(request, status)
             if request["rev"] != binding.rev or any(s not in binding.mapping for s in request["segments"]):
                 raise Refused("map_changed")
-        left()
+        if left() < SEND_RESERVE:
+            # Too little time left to hear the robot's answer: the caller would
+            # have given up by then. Nothing is sent.
+            raise Refused("timeout")
         if self.closed:
             raise Refused("signedout")
         if writes_blocked():
@@ -1638,6 +1676,74 @@ class Unconfirmed(Exception):
     def __init__(self, code):
         super().__init__(code)
         self.code = code
+
+
+class Stale(Exception):
+    """A quick action that no longer applies: nothing was sent; ``code`` is the neutral word."""
+
+    def __init__(self, code):
+        super().__init__(code)
+        self.code = code
+
+
+def _robot_error(status):
+    return bool(status.get("error_code")) or status.get("state") in (9, 12)
+
+
+def _returning(status):
+    return bool(status.get("in_returning")) or status.get("state") in RETURNING_STATES
+
+
+def eligible(action, status):
+    """Whether the quick action ``action`` applies to the robot in ``status``.
+
+    The same rule lists the hub's quick actions and, on a fresh status under
+    the write lock, admits a tap: docked or idle with no job for a whole-home
+    clean; cleaning for Pause; a resumable paused clean for Resume; cleaning or
+    paused for Send home. Nothing while returning, in error or offline.
+    """
+    if not isinstance(status, dict) or _robot_error(status) or _returning(status):
+        return False
+    state, in_cleaning = status.get("state"), status.get("in_cleaning")
+    cleaning = state in CLEANING_STATES
+    if action == "whole":
+        return state in START_STATES and not in_cleaning
+    if action == "pause":
+        return cleaning
+    if action == "resume":
+        return state == PAUSED and in_cleaning in RESUME
+    if action == "home":
+        return cleaning or state == PAUSED
+    return False
+
+
+def stale_tap(action, status):
+    """``""`` if the tap still applies, else the neutral word for it.
+
+    Raises :class:`Refused` when the robot has a real problem (an error):
+    that is a failure, not a stale button.
+    """
+    if eligible(action, status):
+        return ""
+    if _robot_error(status):
+        raise Refused("robot_error")
+    state, in_cleaning = status.get("state"), status.get("in_cleaning")
+    busy = bool(in_cleaning) or state in CLEANING_STATES | RETURNING_STATES | {PAUSED}
+    if action == "whole":
+        if _returning(status):
+            return "Going home"
+        if busy:
+            return "Already cleaning"
+        raise Refused("busy_robot")
+    if action == "home":
+        if _returning(status):
+            return "Going home"
+        if state in AT_HOME:
+            return "Already docked"
+        return "Not cleaning"
+    if action == "resume" and state in CLEANING_STATES and not _returning(status):
+        return "Already cleaning"
+    return "Not cleaning"
 
 
 def parse_mapping(result):

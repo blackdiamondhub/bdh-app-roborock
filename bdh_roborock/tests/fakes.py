@@ -418,7 +418,7 @@ class StaticConnection(connection.Connection):
     def touch(self):
         self.viewer_at = time.time()
 
-    def command(self, action, segments=None, rev=None, passes=1, gen=None):
+    def command(self, action, segments=None, rev=None, passes=1, gen=None, **kw):
         self.commands.append((action, segments, rev, passes))
         return dict(self.reply)
 

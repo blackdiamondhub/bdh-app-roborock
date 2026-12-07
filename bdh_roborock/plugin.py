@@ -10,6 +10,12 @@ spec = PluginSpec(
              subtitle="Robot vacuum", order=60),
     ),
     status="bdh_roborock.homepage.status",
+    shortcuts="bdh_roborock.homepage.shortcuts",
+    run_shortcut="bdh_roborock.homepage.run_shortcut",
+    # Assistant tools: start, pause, resume, send home and status, for guests
+    # too. Starts need no tap (low-risk and stoppable); see voice.py.
+    tools="bdh_roborock.voice.tools",
+    run_tool="bdh_roborock.voice.run_tool",
     settings_pages=(
         SettingsPage("Roborock account", "roborock_settings", icon="fas fa-robot",
                      subtitle="Sign in and pick the robot"),

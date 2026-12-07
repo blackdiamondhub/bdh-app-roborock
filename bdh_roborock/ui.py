@@ -239,6 +239,14 @@ def build(conn, admin, now=None):
     return out
 
 
+def join_names(names):
+    """``A``, ``A and B``, ``A, B and C``."""
+    names = list(names)
+    if len(names) <= 1:
+        return "".join(names)
+    return ", ".join(names[:-1]) + " and " + names[-1]
+
+
 def strip(status, link, conn, names, now):
     state = status.get("state")
     battery = status.get("battery") if isinstance(status.get("battery"), int) else None

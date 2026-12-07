@@ -92,7 +92,7 @@ class WriteTests(LiveBase, SimpleTestCase):
     def test_lost_reply_is_not_confirmed(self):
         self.cleaning()
         self.robot.behaviour["app_charge"] = "silent"
-        with patch.object(connection, "WRITE_DEADLINE", 2.0):
+        with patch.object(connection, "WRITE_DEADLINE", 3.0):
             out = self.conn.command("home")
         self.assertEqual(out, {"result": "maybe", "reason": "no_reply"})
         self.assertEqual(self.sends("app_charge"), 1)
@@ -100,7 +100,7 @@ class WriteTests(LiveBase, SimpleTestCase):
 
     def test_reply_to_another_request_is_not_confirmation(self):
         self.robot.behaviour["app_start"] = 'reply:{"id": 1, "result": "ok"}'
-        with patch.object(connection, "WRITE_DEADLINE", 2.0):
+        with patch.object(connection, "WRITE_DEADLINE", 3.0):
             out = self.conn.command("whole")
         self.assertEqual(out, {"result": "maybe", "reason": "no_reply"})
         self.assertEqual(self.sends("app_start"), 1)
@@ -272,7 +272,7 @@ class WriteTests(LiveBase, SimpleTestCase):
         self.cleaning()
         self.robot.behaviour["app_pause"] = "silent"
         results = []
-        with patch.object(connection, "WRITE_DEADLINE", 2.0):
+        with patch.object(connection, "WRITE_DEADLINE", 3.0):
             t = threading.Thread(target=lambda: results.append(self.conn.command("pause")))
             t.start()
             fakes.wait_for(lambda: "app_pause" in self.local.sent, what="first pause sent")
@@ -685,7 +685,7 @@ class AccountTests(LiveBase, SimpleTestCase):
         self.cleaning()
         self.robot.behaviour["app_pause"] = "silent"
         results, seen = [], []
-        with patch.object(connection, "WRITE_DEADLINE", 2.0):
+        with patch.object(connection, "WRITE_DEADLINE", 3.0):
             first = threading.Thread(target=lambda: results.append(self.conn.command("pause")))
             first.start()
             fakes.wait_for(lambda: "app_pause" in self.local.sent, what="pause sent")
