@@ -161,14 +161,19 @@ class ScreenTests(StaticLiveServerTestCase):
             raise AssertionError(f"timed out waiting for {what}; page says:\n"
                                  f"{d.find_element('tag name', 'body').text[:2000]}\nconsole: {logs}") from None
 
-    def screens(self, name, url, root, expect, ready=None):
-        """Load ``url`` at both sizes, wait for ``expect`` text, check and keep a shot."""
+    def screens(self, name, url, root, expect, ready=None, scroll=None):
+        """Load ``url`` at both sizes, wait for ``expect`` text, check and keep a shot.
+
+        ``scroll``: a selector to bring into view before the phone-size shot.
+        """
         for width, height in SIZES:
             self.size(width, height)
             self.driver.get(self.live_server_url + url)
             self.until(lambda d: expect.lower() in self.css(root).text.lower(), f"{expect!r} on {name}")
             if ready:
                 self.until(lambda d: d.execute_script(ready), f"{ready} on {name}")
+            if scroll and width < 600:
+                self.driver.execute_script("document.querySelector(arguments[0]).scrollIntoView({block:'start'})", scroll)
             time.sleep(0.4)  # let transitions settle before measuring and shooting
             if self.driver.execute_script("return !!window.bdhRoborock || !!document.getElementById('rr')"):
                 night = self.driver.execute_script("return document.body.classList.contains('theme-night')")
@@ -189,10 +194,10 @@ class ScreenTests(StaticLiveServerTestCase):
                 pathlib.Path(SHOTS).mkdir(parents=True, exist_ok=True)
                 self.driver.save_screenshot(str(pathlib.Path(SHOTS) / f"{name}-{width}.png"))
 
-    def app(self, name, conn, expect, ready=None):
+    def app(self, name, conn, expect, ready=None, scroll=None):
         if conn is not None:
             connection.set_manager(conn)
-        self.screens(name, reverse("roborock_index"), "#rr", expect, ready)
+        self.screens(name, reverse("roborock_index"), "#rr", expect, ready, scroll)
 
     def settings(self, name, expect):
         self.screens(name, reverse("roborock_settings"), "#rrs", expect)
@@ -223,10 +228,14 @@ class ScreenTests(StaticLiveServerTestCase):
         self.app("stale", scene(status_at=now - 40, map_at=now - 60), "checking")
         self.app("offline", scene(status_at=now - 600, map_at=now - 900), "reach")
         self.app("map-unavailable", scene(map_raw=None, map_index=None, map_at=None), "map unavailable")
-        self.app("map-old", scene(map_at=now - connection.MAP_FRESH - 60), "docked")
-        self.app("map-unsupported", scene(map_raw=b"not a map"), "can't be drawn here")
+        self.app("map-old", scene(map_at=now - connection.MAP_FRESH - 60), "docked",
+                 ready="return !!document.querySelector('svg.rr-map')", scroll=".rr-mapcard")
+        self.app("map-unsupported", scene(map_raw=b"not a map"), "can't be drawn here", scroll=".rr-mapcard")
         self.app("stopped-midclean", scene(status=status(3, 60, in_cleaning=3), job=job([16, 17], seen=[16])),
-                 "stopped mid-clean")
+                 "can't be resumed from the hub")
+        text = self.css("#rr").text.lower()
+        self.assertIn("room 2 of 2", text, "one room done: the counter names the next one")
+        self.assertNotIn("room 1 of 2", text)
         self.app("charging-midclean", scene(status=status(8, 40, in_cleaning=3), job=job([16, 17], seen=[16])),
                  "carries on by itself once charged")
         self.app("rooms-off-floors", scene(binding=None, binding_error="floors"), "more than one saved floor")
@@ -350,14 +359,11 @@ class ScreenTests(StaticLiveServerTestCase):
                 time.sleep(2.2)
                 self.release()
                 self.until(lambda d: word in self.css("#clean-hold").text.lower(), f"{word} on the hold")
-                time.sleep(0.3)
-                overlap = self.driver.execute_script("""
-                    const t = document.getElementById('rr-toast'), b = document.getElementById('clean-hold');
-                    if (t.hidden) return 0;
-                    const a = t.getBoundingClientRect(), c = b.getBoundingClientRect();
-                    return Math.max(0, Math.min(a.bottom, c.bottom) - Math.max(a.top, c.top)) *
-                           Math.max(0, Math.min(a.right, c.right) - Math.max(a.left, c.left));""")
-                self.assertEqual(overlap, 0, f"{name} @{width}: the toast covers the hold result")
+                time.sleep(0.6)
+                # The result is on the button; a toast repeating it would only cover things.
+                self.assertTrue(self.driver.execute_script("return document.getElementById('rr-toast').hidden"),
+                                f"{name} @{width}: a toast repeats the hold result: "
+                                f"{self.css('#rr-toast').get_attribute('textContent')!r}")
                 if word == "not confirmed":
                     self.assertIn("check the robot", self.css("#clean-hold").text.lower())
                     colour = self.driver.execute_script("""
@@ -466,6 +472,165 @@ class ScreenTests(StaticLiveServerTestCase):
                 self.driver.save_screenshot(str(pathlib.Path(SHOTS) / f"not-confirmed-{width}.png"))
             self.assertEqual([c[0] for c in conn.commands], ["pause"])
 
+    # ---- held intent is bound to what was chosen, on which robot --------------
+
+    def open_page(self, conn):
+        connection.set_manager(conn)
+        self.size(1920, 1080)
+        self.driver.get(self.live_server_url + reverse("roborock_index"))
+        self.until(lambda d: d.execute_script("return !!document.querySelector('svg.rr-map')"), "the map")
+
+    def relink(self, old):
+        """The admin links another robot that has the very same room ids."""
+        new = scene()
+        new._identity = "static-link-2"
+        self.assertEqual(new.binding.rev, old.binding.rev, "the new robot's rooms look identical")
+        self.assertNotEqual(new.gen, old.gen)
+        connection.set_manager(new)
+        return new
+
+    def without_sdk_cancel(self):
+        """Take the SDK's own hold cancelling away, so the page's last check is what's tested."""
+        self.driver.execute_script("window.bdh.hold.cancel = function () {}; window.bdh.hold.label = function () {};")
+
+    def test_relink_before_the_hold_sends_nothing(self):
+        fakes.seed_account()
+        for choice in ("rooms", "whole"):
+            old = scene()
+            self.open_page(old)
+            if choice == "whole":
+                self.tap("[data-whole]")
+            else:
+                self.choose(17)
+            new = self.relink(old)
+            self.driver.execute_script("document.dispatchEvent(new Event('visibilitychange'))")
+            self.until(lambda d: "robot changed" in self.css("#rr-toast").text.lower(), "robot-changed toast")
+            self.press("#clean-hold")
+            time.sleep(3.6)
+            self.release()
+            time.sleep(0.5)
+            self.assertEqual((old.commands, new.commands), ([], []), choice)
+            self.assertIn("choose rooms first", self.css("#clean-hold").text.lower())
+
+    def test_relink_during_the_hold_sends_nothing(self):
+        fakes.seed_account()
+        for choice in ("rooms", "whole"):
+            old = scene()
+            self.open_page(old)
+            self.without_sdk_cancel()
+            if choice == "whole":
+                self.tap("[data-whole]")
+            else:
+                self.choose(17)
+            self.press("#clean-hold")
+            time.sleep(0.5)
+            new = self.relink(old)
+            self.driver.execute_script("document.dispatchEvent(new Event('visibilitychange'))")
+            time.sleep(3.2)
+            self.release()
+            self.until(lambda d: "not sent" in self.css("#clean-hold").text.lower(), "not sent on the hold")
+            self.assertEqual((old.commands, new.commands), ([], []), choice)
+
+    def test_relink_the_page_has_not_seen_is_refused_by_the_server(self):
+        fakes.seed_account()
+        old = scene()
+        self.open_page(old)
+        # No poll reaches the page: it still carries the old link's gen.
+        self.driver.execute_script("""
+            const real = window.fetch;
+            window.fetch = (url, opts) => /api\\/state/.test(String(url)) ? new Promise(() => {}) : real(url, opts);""")
+        self.choose(17)
+        new = self.relink(old)
+        self.press("#clean-hold")
+        time.sleep(3.6)
+        self.release()
+        self.until(lambda d: "robot changed" in self.css("#clean-hold").text.lower(), "relinked on the hold")
+        self.assertEqual((old.commands, new.commands), ([], []))
+
+    def test_changing_passes_during_the_hold_sends_nothing(self):
+        fakes.seed_account()
+        conn = scene()
+        self.open_page(conn)
+        self.without_sdk_cancel()
+        self.choose(17)
+        self.press("#clean-hold")
+        time.sleep(0.5)
+        self.driver.execute_script("document.querySelector('[data-pass=\"3\"]').click()")
+        time.sleep(3.2)
+        self.release()
+        self.until(lambda d: "not sent" in self.css("#clean-hold").text.lower(), "not sent on the hold")
+        self.assertIn("choice changed", self.css("#clean-hold").text.lower())
+        self.assertEqual(conn.commands, [])
+
+    def test_map_rooms_are_not_tappable(self):
+        fakes.seed_account()
+        conn = scene()
+        self.open_page(conn)
+        self.assertEqual(self.driver.execute_script("return document.querySelectorAll('svg.rr-map [data-tap]').length"), 0)
+        self.driver.execute_script("""
+            document.querySelector('svg.rr-map .room[data-seg="17"]')
+              .dispatchEvent(new MouseEvent('click', {bubbles: true}));""")
+        time.sleep(0.3)
+        self.assertEqual(self.driver.execute_script(
+            "return document.querySelectorAll('.rr-room[aria-pressed=\"true\"]').length"), 0)
+        self.assertIn("choose rooms first", self.css("#clean-hold").text.lower())
+        self.assertNotIn("tap rooms on the map", self.css("#rr").text.lower())
+
+    # ---- only documented replies count ----------------------------------------
+
+    def test_reply_decoding(self):
+        fakes.seed_account()
+        self.open_page(scene())
+        cases = [
+            (200, {"result": "ok", "reason": None}, "ok"),
+            (200, {"result": "maybe", "reason": "no_reply"}, "maybe"),
+            (200, {"result": "not_sent", "reason": "busy"}, "not_sent"),
+            (400, {"result": "not_sent", "reason": "bad_request"}, "not_sent"),
+            (500, {"result": "ok", "reason": None}, "maybe"),
+            (502, {"result": "ok"}, "maybe"),
+            (200, {"result": "ok", "reason": "busy"}, "maybe"),
+            (200, {"result": "ok"}, "maybe"),
+            (200, {"result": "done", "reason": None}, "maybe"),
+            (200, {"result": "not_sent"}, "maybe"),
+            (200, {"result": "not_sent", "reason": ""}, "maybe"),
+            (200, {"result": "maybe", "reason": 5}, "maybe"),
+            (403, {"result": "not_sent", "reason": "csrf"}, "maybe"),
+            (400, {"result": "ok", "reason": None}, "maybe"),
+            (400, {"result": "maybe", "reason": "x"}, "maybe"),
+            (200, ["ok"], "maybe"),
+            (200, None, "maybe"),
+            (200, "ok", "maybe"),
+        ]
+        for status_code, body, want in cases:
+            got = self.driver.execute_script(
+                "const r = window.bdhRoborock.decode(arguments[0], arguments[1]);"
+                "return [r.result, window.bdhRoborock.outcome(r, '').state];", status_code, body)
+            self.assertEqual(got[0], want, (status_code, body))
+            self.assertEqual(got[1], {"ok": "ok", "maybe": "maybe", "not_sent": "err"}[want], (status_code, body))
+        for result in ("done", None, "", "OK"):
+            state = self.driver.execute_script("return window.bdhRoborock.outcome({result: arguments[0]}, '').state",
+                                               result)
+            self.assertEqual(state, "maybe", result)
+
+    def test_a_contradictory_reply_after_a_real_send_is_not_confirmed(self):
+        fakes.seed_account()
+        conn = scene()
+        self.open_page(conn)
+        # The request reaches the server (and the robot); the answer that comes
+        # back is a 502 claiming success.
+        self.driver.execute_script("""
+            const real = window.fetch;
+            window.fetch = (url, opts) => /api\\/command/.test(String(url))
+              ? real(url, opts).then(() => new Response('{"result": "ok"}', {status: 502,
+                  headers: {'Content-Type': 'application/json'}}))
+              : real(url, opts);""")
+        self.choose(17)
+        self.press("#clean-hold")
+        time.sleep(3.6)
+        self.release()
+        self.until(lambda d: "not confirmed" in self.css("#clean-hold").text.lower(), "not confirmed on the hold")
+        self.assertEqual(len(conn.commands), 1)
+
     def test_admin_screens(self):
         self.login_admin()
         self.app("admin-signedout", None, "sign in")
@@ -494,6 +659,10 @@ class NotReadyScreenTests(ScreenTests):
     test_night_screens = test_docked_robot_is_drawn_on_the_dock = test_hold_results = None
     test_rooms_changing_during_a_hold_send_nothing = test_a_map_reply_for_an_older_drawing_is_dropped = None
     test_sign_out_asks_first = None
+    test_relink_before_the_hold_sends_nothing = test_relink_during_the_hold_sends_nothing = None
+    test_relink_the_page_has_not_seen_is_refused_by_the_server = None
+    test_changing_passes_during_the_hold_sends_nothing = test_map_rooms_are_not_tappable = None
+    test_reply_decoding = test_a_contradictory_reply_after_a_real_send_is_not_confirmed = None
 
 
 @tag("selenium")
@@ -548,3 +717,7 @@ class SettingsScreenTests(ScreenTests):
     test_unconfirmed_write_says_check_the_robot = None
     test_night_screens = test_docked_robot_is_drawn_on_the_dock = test_hold_results = None
     test_rooms_changing_during_a_hold_send_nothing = test_a_map_reply_for_an_older_drawing_is_dropped = None
+    test_relink_before_the_hold_sends_nothing = test_relink_during_the_hold_sends_nothing = None
+    test_relink_the_page_has_not_seen_is_refused_by_the_server = None
+    test_changing_passes_during_the_hold_sends_nothing = test_map_rooms_are_not_tappable = None
+    test_reply_decoding = test_a_contradictory_reply_after_a_real_send_is_not_confirmed = None

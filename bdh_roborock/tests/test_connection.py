@@ -325,14 +325,59 @@ class BindingTests(LiveBase, SimpleTestCase):
         self.assertEqual(self.rev(), rev)
         self.assertTrue(self.build()["rooms_ok"])
 
-    def test_drawing_of_another_floor_is_not_tappable(self):
-        self.assertIsNotNone(ui.interactive(self.conn, self.conn.map_view()))
-        self.conn.map_index = 1          # a cloud map fetched while the robot was on another map
-        self.assertIsNone(ui.interactive(self.conn, self.conn.map_view()))
-        data = ui.map_json(self.conn)
-        self.assertIsNone(data["rev"])
-        self.assertFalse(any(r["tap"] for r in data["rooms"]))
+    def test_map_is_display_only_even_when_it_matches_the_binding(self):
+        # A cloud drawing with the same segment ids but another layout (an old
+        # map, a re-mapped flat): nothing ties it to the robot now, so no taps.
+        self.robot.map_bytes = fakes.ten_r_like(width=90, height=80)
+        self.assertTrue(self.conn.call(self.conn.refresh_map(), 5))
+        self.assertTrue(self.conn.binding_ok())
+        for data in (ui.map_json(self.conn),):
+            self.assertEqual({r["seg"] for r in data["rooms"]}, {16, 17, 18, 19, 20})
+            self.assertIsNone(data["rev"])
+            self.assertFalse(any(r["tap"] for r in data["rooms"]))
+        self.conn.map_index = 1          # a drawing fetched while the robot was on another map
+        self.assertFalse(any(r["tap"] for r in ui.map_json(self.conn)["rooms"]))
         self.assertTrue(self.build()["rooms_ok"], "the room list still works")
+
+    def test_map_reply_is_one_snapshot_when_the_poll_drops_it_midway(self):
+        # The poll loop drops or replaces the drawing between the reads of one
+        # request. Every reply must still describe one drawing, without errors.
+        real_bind, real_view = self.conn.binding_ok, self.conn.map_view
+
+        def dropping_binding_ok(*a, **k):
+            self.conn._drop_map("Dropped")
+            return real_bind(*a, **k)
+        with patch.object(self.conn, "binding_ok", dropping_binding_ok):
+            self.conn.call(self.conn.refresh_map(), 5)
+            state = self.build()                       # used to raise TypeError in map_key
+            self.assertIn("rev", state["map"])
+
+        self.conn.call(self.conn.refresh_map(), 5)
+        first = self.conn.map_snapshot()
+        other = fakes.ten_r_like(width=90, height=80)
+
+        def replacing_view(snap=None):
+            view = real_view(snap)
+            self.conn._map = connection.MapSnap(other, first.index, time.time())   # the poll moved on
+            return view
+        with patch.object(self.conn, "map_view", replacing_view):
+            data = ui.map_json(self.conn)
+        self.assertEqual(data["key"], self.conn.map_key(first), "the key names the drawing returned")
+        self.assertEqual(data["w"], real_view(first).as_json(commandable=set())["w"])
+        self.assertNotEqual(self.conn.map_key(first),
+                            self.conn.map_key(connection.MapSnap(other, first.index, 0)))
+
+    def test_state_reads_one_binding_when_the_poll_unbinds_midway(self):
+        real_bind = self.conn.binding_ok
+
+        def unbinding(*a, **k):
+            ok = real_bind(*a, **k)
+            self.conn._unbind("no_local")              # the poll loop, between two reads
+            return ok
+        with patch.object(self.conn, "binding_ok", unbinding):
+            state = self.build()                       # used to raise AttributeError on binding.rev
+        self.assertTrue(state["rooms_ok"])
+        self.assertIsNotNone(state["rev"])
 
     def test_two_floors_disable_rooms_but_not_whole_home(self):
         self.robot.floors = 2
@@ -382,7 +427,6 @@ class BindingTests(LiveBase, SimpleTestCase):
     def test_map_is_bound_to_the_status_flag_not_the_header(self):
         self.assertEqual(self.conn.map_index, fakes.MAP_INDEX)
         self.assertEqual(self.conn.map_view().map_index, fakes.HEADER_ID)
-        self.assertIs(ui.interactive(self.conn, self.conn.map_view()), self.conn.binding)
 
     def test_map_fetched_across_a_floor_switch_is_discarded(self):
         rev = self.rev()
@@ -499,6 +543,80 @@ class StartupTests(fakes.Base, SimpleTestCase):
         self.assertEqual(len(attempts), 2)
         self.assertEqual(closed, [attempts[0]], "the failed session was closed")
         self.assertIs(conn._channel, attempts[1])
+
+    def blocking_connection(self, block_in="subscribe"):
+        """A connection whose startup hangs in ``factory`` or ``subscribe`` until cancelled."""
+        fakes.seed_account()
+        robot = fakes.FakeRobot()
+        log = {"closed": 0, "cancelled": [], "entered": threading.Event()}
+
+        async def hang(where):
+            log["entered"].set()
+            try:
+                await asyncio.sleep(3600)
+            except asyncio.CancelledError:
+                log["cancelled"].append(where)
+                raise
+
+        async def factory(_robot, _user_data, _hook):
+            if block_in == "factory":
+                await hang("factory")
+            channel = fakes.FakeChannel(robot)
+
+            async def subscribe(_callback):
+                await hang("subscribe")
+            if block_in == "subscribe":
+                channel.subscribe = subscribe
+
+            async def closer():
+                log["closed"] += 1
+            return channel, closer
+
+        async def rooms(_robot, _user_data):
+            return {}
+
+        conn = connection.Connection(channel_factory=factory, rooms_factory=rooms)
+        connection.set_manager(conn)
+        self.assertTrue(conn.ensure_started())
+        self.assertTrue(log["entered"].wait(5), "startup reached the blocking step")
+        return conn, log
+
+    def assert_stopped(self, conn, loop, thread):
+        self.assertTrue(conn.quiesced)
+        self.assertFalse(thread.is_alive(), "the loop thread ended")
+        self.assertTrue(loop.is_closed(), "the loop was closed")
+        self.assertIsNone(conn._task, "no poll loop was started")
+        self.assertTrue(conn._start_task.done())
+        self.assertIsNone(conn._channel)
+        self.assertEqual(conn.command("whole"), {"result": "not_sent", "reason": "signedout"})
+
+    def test_close_during_subscribe_cancels_startup_and_closes_the_transport(self):
+        conn, log = self.blocking_connection("subscribe")
+        loop, thread = conn._loop, conn._thread
+        started = time.time()
+        self.assertTrue(conn.close())
+        self.assertLess(time.time() - started, 5, "close didn't wait out a timeout")
+        self.assertEqual(log["cancelled"], ["subscribe"])
+        self.assertEqual(log["closed"], 1, "the half-open session was closed exactly once")
+        self.assert_stopped(conn, loop, thread)
+
+    def test_close_while_building_the_channel(self):
+        conn, log = self.blocking_connection("factory")
+        loop, thread = conn._loop, conn._thread
+        self.assertTrue(conn.close())
+        self.assertEqual(log["cancelled"], ["factory"])
+        self.assertEqual(log["closed"], 0, "there was no session to close")
+        self.assert_stopped(conn, loop, thread)
+
+    def test_unlink_during_subscribe(self):
+        conn, log = self.blocking_connection("subscribe")
+        loop, thread = conn._loop, conn._thread
+        with connection.account_change():
+            store.wipe_all()
+        self.assertIsNot(connection.manager(), conn)
+        self.assertEqual(log["cancelled"], ["subscribe"])
+        self.assertEqual(log["closed"], 1)
+        self.assert_stopped(conn, loop, thread)
 
     def test_cold_start_with_the_cloud_blocked_uses_local(self):
         fakes.seed_account()

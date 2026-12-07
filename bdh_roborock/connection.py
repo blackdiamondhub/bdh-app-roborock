@@ -32,13 +32,19 @@ in that order and closed by a second status read with the same flag. Room
 cleaning is only offered for a robot with exactly one saved floor: with more,
 a switch between two reads can't be ruled out, so the app fails closed
 (Whole home still works). The cloud map is only a drawing: it never
-authorises a write, and its room shapes are tappable only while they agree
-with the binding.
+authorises a write and its shapes are never tappable (nothing ties a cloud
+drawing to the robot's current layout); rooms are chosen from the list.
+
+Every write also names the link it was chosen on (:attr:`Connection.gen`,
+an opaque hash of the account and robot). A page left open across a sign-out
+or relink carries the old one and is refused, even if the new robot happens
+to have the same room ids.
 """
 
 import asyncio
 import concurrent.futures
 import contextlib
+import dataclasses
 import hashlib
 import json
 import logging
@@ -134,6 +140,22 @@ class Binding:
     @property
     def rev(self):
         return topology(self.flag, self.mapping)
+
+
+@dataclass(frozen=True)
+class MapSnap:
+    """One drawing as fetched: bytes, the status flag it was fetched under, when.
+
+    Replaced as a whole, never edited, so a reader that captures it once sees
+    one consistent drawing however the poll loop moves on meanwhile.
+    """
+
+    raw: bytes = None
+    index: int = None
+    at: float = None
+
+
+NO_DRAWING = MapSnap()
 
 
 def parse_floors(result, flag):
@@ -271,6 +293,12 @@ class Connection:
         self._loop = None
         self._thread = None
         self._task = None
+        self._start_task = None
+        self._start_future = None
+        self._write_task = None
+        self._dispatched = False
+        self.quiesced = None
+        self._map = NO_DRAWING
         self._channel = None
         self._closer = None
         self._unsub = None
@@ -290,13 +318,48 @@ class Connection:
         self.binding = None
         self.binding_error = None
         self.room_names = {}
-        self.map_raw = None
-        self.map_index = None
-        self.map_at = None
         self.map_error = None
         self._map_views = {}
         self.viewer_at = 0.0
         self.job = None
+
+    # ---- the drawing, one immutable snapshot -----------------------------------
+
+    def map_snapshot(self):
+        """The current drawing. Capture it once and read only from it."""
+        return self._map
+
+    @property
+    def map_raw(self):
+        return self._map.raw
+
+    @map_raw.setter
+    def map_raw(self, value):
+        self._map = dataclasses.replace(self._map, raw=value)
+
+    @property
+    def map_index(self):
+        return self._map.index
+
+    @map_index.setter
+    def map_index(self, value):
+        self._map = dataclasses.replace(self._map, index=value)
+
+    @property
+    def map_at(self):
+        return self._map.at
+
+    @map_at.setter
+    def map_at(self, value):
+        self._map = dataclasses.replace(self._map, at=value)
+
+    @property
+    def gen(self):
+        """Which link (account + robot) this connection acts for: opaque, or ``None``."""
+        identity = self._identity
+        if not identity:
+            return None
+        return hashlib.sha256(b"roborock-link|" + identity.encode()).hexdigest()[:16]
 
     # ---- lifecycle -------------------------------------------------------------
 
@@ -331,7 +394,7 @@ class Connection:
             self._loop = asyncio.new_event_loop()
             self._thread = threading.Thread(target=self._run, name="roborock", daemon=True)
             self._thread.start()
-            asyncio.run_coroutine_threadsafe(self._start(user_data), self._loop)
+            self._start_future = asyncio.run_coroutine_threadsafe(self._start(user_data), self._loop)
             return True
 
     def _run(self):
@@ -339,15 +402,22 @@ class Connection:
         self._loop.run_forever()
 
     async def _start(self, user_data):
+        # Owned: close() cancels and awaits this task like the poll loop.
+        self._start_task = asyncio.current_task()
         self._write_lock = asyncio.Lock()
         self._map_lock = asyncio.Lock()
         self._wake = asyncio.Event()
+        if self.closed:
+            return
         try:
             await self._connect(user_data)
+        except asyncio.CancelledError:
+            raise
         except Exception as err:  # noqa: BLE001 - the poll loop keeps trying
             self.last_error = type(err).__name__
             _LOGGER.warning("Roborock connect failed: %s", type(err).__name__)
-        self._task = asyncio.ensure_future(self._poll_loop(user_data))
+        if not self.closed:
+            self._task = asyncio.ensure_future(self._poll_loop(user_data))
 
     async def _connect(self, user_data):
         """Build and subscribe the channel; on any failure leave nothing half-open."""
@@ -375,31 +445,72 @@ class Connection:
             raise
 
     def close(self):
-        """Stop admitting commands, let one in flight finish, then shut down."""
+        """Stop for good: admit nothing, cancel startup and polling, drain, tear down.
+
+        Startup (even mid-subscribe) and the poll loop are cancelled and
+        awaited; a write that hasn't reached the socket yet is cancelled (it
+        reports Not sent), one already dispatched is allowed to finish. Then
+        the transport is closed and the loop stopped. The connection mutex is
+        not held across those waits. Returns ``True`` when everything stopped;
+        ``False`` (also kept in :attr:`quiesced`) is logged, and the loop is
+        still stopped so nothing it owns keeps running.
+        """
         self.closed = True
         with self._lock:
-            if self._loop is None:
-                return
+            loop, thread, start_future = self._loop, self._thread, self._start_future
+        if loop is None:
+            return True
 
-            async def shutdown():
-                if self._task:
-                    self._task.cancel()
-                if self._write_lock is not None:
-                    # Drain: a write already past its checks finishes (or times out) first.
-                    with contextlib.suppress(Exception):
-                        await asyncio.wait_for(self._write_lock.acquire(), WRITE_DEADLINE + 2)
-                if self._unsub:
+        async def shutdown():
+            me = asyncio.current_task()
+            owned = [t for t in (self._start_task, self._task) if t is not None and not t.done()]
+            for task in owned:
+                task.cancel()
+            if owned:
+                await asyncio.wait(owned, timeout=5)
+            write = self._write_task
+            if write is not None and not write.done():
+                if not self._dispatched:
+                    write.cancel()
+                await asyncio.wait([write], timeout=WRITE_DEADLINE + 2)
+            if self._unsub:
+                with contextlib.suppress(Exception):
                     self._unsub()
-                if self._closer:
-                    with contextlib.suppress(Exception):
-                        await self._closer()
+                self._unsub = None
+            if self._closer:
+                closer, self._closer = self._closer, None
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(closer(), 5)
+            self._channel = None
+            # Anything else still on the loop (a read for a request thread): cancel it.
+            rest = [t for t in asyncio.all_tasks() if t is not me and not t.done()]
+            for task in rest:
+                task.cancel()
+            if rest:
+                await asyncio.wait(rest, timeout=2)
+            return not [t for t in owned + rest + ([write] if write else []) if not t.done()]
 
-            with contextlib.suppress(Exception):
-                asyncio.run_coroutine_threadsafe(shutdown(), self._loop).result(WRITE_DEADLINE + 5)
-            self._loop.call_soon_threadsafe(self._loop.stop)
-            self._thread.join(5)
+        ok = False
+        if start_future is not None and not start_future.done() and self._start_task is None:
+            start_future.cancel()  # not running yet: never let it start
+        try:
+            ok = asyncio.run_coroutine_threadsafe(shutdown(), loop).result(WRITE_DEADLINE + 12)
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.warning("Roborock shutdown did not finish: %s", type(err).__name__)
+        with self._lock:
             self._loop = self._thread = self._channel = None
             self.binding = None
+        loop.call_soon_threadsafe(loop.stop)
+        thread.join(5)
+        if thread.is_alive():
+            ok = False
+        else:
+            with contextlib.suppress(Exception):
+                loop.close()
+        if not ok:
+            _LOGGER.warning("Roborock connection did not stop cleanly")
+        self.quiesced = ok
+        return ok
 
     def _unauthorized(self):
         # MQTT said "not authorised": could be a revoked token or a blip.
@@ -411,8 +522,10 @@ class Connection:
     def touch(self):
         """A page is looking: poll fast for a while."""
         self.viewer_at = self._clock()
-        if self._loop and self._wake:
-            self._loop.call_soon_threadsafe(self._wake.set)
+        loop, wake = self._loop, self._wake
+        if loop and wake:
+            with contextlib.suppress(RuntimeError):  # closed meanwhile
+                loop.call_soon_threadsafe(wake.set)
 
     async def _poll_loop(self, user_data):
         last_map = 0.0
@@ -557,13 +670,17 @@ class Connection:
         self.binding = None
         self.binding_error = reason
 
-    def binding_ok(self, now=None):
-        """Rooms may be chosen: a fresh local binding that still matches the status."""
+    def binding_ok(self, now=None, binding=None):
+        """Rooms may be chosen: a fresh local binding that still matches the status.
+
+        Pass a ``binding`` captured earlier to judge exactly that one.
+        """
         now = self._clock() if now is None else now
-        b = self.binding
+        b = self.binding if binding is None else binding
+        status, status_at = self.status, self.status_at
         return (b is not None and not self.closed and self.status_via == "local"
-                and self.status_at is not None and now - self.status_at < UNREACHABLE_AFTER
-                and now - b.at < BINDING_TTL and current_map(self.status) == b.flag)
+                and status_at is not None and now - status_at < UNREACHABLE_AFTER
+                and now - b.at < BINDING_TTL and current_map(status) == b.flag)
 
     async def refresh_map(self):
         """Fetch the active map over the cloud map channel (the only way to get it).
@@ -590,14 +707,12 @@ class Connection:
             if after != before:
                 self._drop_map("MapChanged")
                 return False
-            self.map_raw = bytes(raw)
-            self.map_index = before
-            self.map_at = self._clock()
+            self._map = MapSnap(bytes(raw), before, self._clock())
             self.map_error = None
             return True
 
     def _drop_map(self, reason):
-        self.map_raw = self.map_index = self.map_at = None
+        self._map = NO_DRAWING
         self.map_error = reason
 
     async def _refresh_names(self, user_data):
@@ -615,19 +730,19 @@ class Connection:
             return
         signin.mark_ok()
         if names:
-            self.room_names.update(names)
+            self.room_names = {**self.room_names, **names}   # replaced, never edited in place
             try:
                 store.update_cache(store.duid_hash(self.robot["device"]["duid"]), rooms=self.room_names)
             except (OSError, ValueError):
                 pass
 
-    def map_view(self):
-        """The parsed map for the current bytes (parsed once per map revision).
+    def map_view(self, snap=None):
+        """The parsed map for one drawing (parsed once per map revision).
 
         Single-flight: concurrent requests wait for one parse instead of each
         decoding the same map (memory, see the README).
         """
-        raw = self.map_raw
+        raw = (self._map if snap is None else snap).raw
         if raw is None:
             return None
         key = hashlib.sha256(raw).hexdigest()[:16]
@@ -643,13 +758,19 @@ class Connection:
                     self._map_views = {key: view}
         return None if isinstance(view, Exception) else view
 
-    def map_key(self):
-        """Identity of the drawing as the page should show it right now."""
-        if self.map_raw is None:
+    def map_key(self, snap=None, mapping=None, room_names=None):
+        """Identity of one drawing as the page shows it: bytes plus room labels.
+
+        Computed only from the arguments (or one capture of each), so a
+        drawing and its key can never come from two different moments.
+        """
+        snap = self._map if snap is None else snap
+        mapping = self.mapping if mapping is None else mapping
+        room_names = self.room_names if room_names is None else room_names
+        if snap.raw is None:
             return None
-        b = self.binding if self.binding_ok() else None
-        names = ",".join(f"{seg}:{self.room_names.get(str(iot), '')}" for seg, iot in sorted(self.mapping.items()))
-        text = hashlib.sha256(self.map_raw).hexdigest()[:16] + "|" + (b.rev if b else "-") + "|" + names
+        names = ",".join(f"{seg}:{room_names.get(str(iot), '')}" for seg, iot in sorted(mapping.items()))
+        text = hashlib.sha256(snap.raw).hexdigest()[:16] + "|" + names
         return hashlib.sha256(text.encode()).hexdigest()[:16]
 
     # ---- writes ----------------------------------------------------------------
@@ -716,12 +837,19 @@ class Connection:
             if not future.done():
                 future.cancel()
 
-    def command(self, action, segments=None, rev=None, passes=1):
-        """Run a write from a request thread. Returns ``{"result", "reason"}``."""
+    def command(self, action, segments=None, rev=None, passes=1, gen=None):
+        """Run a write from a request thread. Returns ``{"result", "reason"}``.
+
+        ``gen`` is the link the page chose on; the view requires it, and when
+        given it must be this connection's (a relinked robot never acts on an
+        intent made for the previous one).
+        """
         if not lan_granted():
             return {"result": NOT_SENT, "reason": "notready"}
         if self.closed or not self.ensure_started(check_identity=True) or self._loop is None:
             return {"result": NOT_SENT, "reason": "signedout"}
+        if gen is not None and gen != self.gen:
+            return {"result": NOT_SENT, "reason": "relinked"}
         try:
             request = _validate(action, segments, rev, passes)
         except Refused as err:
@@ -759,36 +887,51 @@ class Connection:
         if self._write_lock is None or self._write_lock.locked():
             raise Refused("busy")
         async with self._write_lock:
-            if self.closed:
-                raise Refused("signedout")
+            self._write_task, self._dispatched = asyncio.current_task(), False
             try:
-                status = _first(await self._local_call("get_status", None, min(READ_TIMEOUT, left())))
-            except Unconfirmed:
-                raise Refused("no_reply") from None
-            except RobotError:
-                raise Refused("no_status") from None
-            if not isinstance(status, dict):
-                raise Refused("no_status")
-            self._set_status(status, "local")
+                return await self._act_locked(request, left)
+            except asyncio.CancelledError:
+                if self._dispatched:
+                    raise
+                # close() cancelled it before anything left the hub.
+                raise Refused("signedout") from None
+            finally:
+                self._write_task, self._dispatched = None, False
+
+    async def _act_locked(self, request, left):
+        """The checks and the one send, under the write lock."""
+        if self.closed:
+            raise Refused("signedout")
+        try:
+            status = _first(await self._local_call("get_status", None, min(READ_TIMEOUT, left())))
+        except Unconfirmed:
+            raise Refused("no_reply") from None
+        except RobotError:
+            raise Refused("no_status") from None
+        if not isinstance(status, dict):
+            raise Refused("no_status")
+        self._set_status(status, "local")
+        method, params = choose(request, status)
+        if request["action"] == "rooms":
+            try:
+                binding, status = await self._read_binding(left)
+            except Refused as err:
+                self._unbind(err.code)
+                raise Refused("map_unverified" if err.code == "unverified" else err.code) from None
+            self._bind(binding)
             method, params = choose(request, status)
-            if request["action"] == "rooms":
-                try:
-                    binding, status = await self._read_binding(left)
-                except Refused as err:
-                    self._unbind(err.code)
-                    raise Refused("map_unverified" if err.code == "unverified" else err.code) from None
-                self._bind(binding)
-                method, params = choose(request, status)
-                if request["rev"] != binding.rev or any(s not in binding.mapping for s in request["segments"]):
-                    raise Refused("map_changed")
-            left()
-            if self.closed:
-                raise Refused("signedout")
-            try:
-                result = await self._local_call(method, params, left(), write=True)
-            except RobotError:
-                # The robot answered "no" with an error object: nothing started.
-                raise Refused("robot_refused") from None
+            if request["rev"] != binding.rev or any(s not in binding.mapping for s in request["segments"]):
+                raise Refused("map_changed")
+        left()
+        if self.closed:
+            raise Refused("signedout")
+        # From here close() lets the write finish instead of cancelling it.
+        self._dispatched = True
+        try:
+            result = await self._local_call(method, params, left(), write=True)
+        except RobotError:
+            # The robot answered "no" with an error object: nothing started.
+            raise Refused("robot_refused") from None
         if is_ack(result):
             return OK
         if result in ("unknown_method", ["unknown_method"]):
@@ -955,8 +1098,9 @@ def account_change():
             _admitting = False
         try:
             old = set_manager(None)
-            if old is not None:
-                old.close()
+            if old is not None and not old.close():
+                # Its loop is stopped regardless; say so rather than pretend.
+                _LOGGER.warning("Roborock: the previous connection did not stop cleanly")
             yield
         finally:
             with _manager_lock:

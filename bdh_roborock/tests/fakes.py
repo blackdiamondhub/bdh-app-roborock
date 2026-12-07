@@ -360,6 +360,7 @@ class StaticConnection(connection.Connection):
         self.reply = {"result": "ok", "reason": None}
         self.started = time.time() - 60
         self.robot = robot_record()
+        self._identity = "static-link-1"   # set _identity to stand for another account or robot
         for key, value in fields.items():
             setattr(self, key, value)
         flag = connection.current_map(self.status)
@@ -373,7 +374,7 @@ class StaticConnection(connection.Connection):
     def touch(self):
         self.viewer_at = time.time()
 
-    def command(self, action, segments=None, rev=None, passes=1):
+    def command(self, action, segments=None, rev=None, passes=1, gen=None):
         self.commands.append((action, segments, rev, passes))
         return dict(self.reply)
 

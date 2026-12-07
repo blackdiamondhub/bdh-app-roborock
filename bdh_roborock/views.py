@@ -59,7 +59,21 @@ def command(request):
     rev = data.get("rev")
     if rev is not None and not isinstance(rev, str):
         return JsonResponse({"result": "not_sent", "reason": "bad_request"}, status=400)
-    result = connection.manager().command(data["action"], data.get("segments"), rev, passes)
+    gen = data.get("gen")
+    if not isinstance(gen, str) or not gen:
+        return JsonResponse({"result": "not_sent", "reason": "bad_request"}, status=400)
+    if not connection.lan_granted():
+        # Never start a connection without the LAN grant.
+        return JsonResponse({"result": "not_sent", "reason": "notready"})
+    conn = connection.manager()
+    conn.ensure_started()
+    # The page chose on one link (account + robot). After a sign-out or relink
+    # the shared connection is a new one with another gen: refuse, even when
+    # the new robot's room ids look the same.
+    if gen != conn.gen:
+        result = {"result": "not_sent", "reason": "relinked"}
+    else:
+        result = conn.command(data["action"], data.get("segments"), rev, passes, gen=gen)
     _LOGGER.info("Roborock %s by %s: %s (%s)", data["action"], "admin" if is_admin(request) else "guest",
                  result["result"], result["reason"])
     return JsonResponse(result)

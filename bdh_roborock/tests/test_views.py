@@ -72,7 +72,7 @@ class PageTests(fakes.Base, SimpleTestCase):
         self.assertEqual(names, ["Atrium", "Gallery", "Pantry", "Studio", "Unnamed room 1"])
         mp = json.loads(self.get("map_data").content)
         self.assertEqual({r["seg"] for r in mp["rooms"]}, {16, 17, 18, 19, 20})
-        self.assertTrue(all(r["tap"] for r in mp["rooms"]))
+        self.assertFalse(any(r["tap"] for r in mp["rooms"]), "the drawing is display-only")
         page = self.get("index").content.decode()
         for text in (json.dumps(state), json.dumps(mp), page, homepage.status().text):
             no_secrets(self, text)
@@ -204,14 +204,67 @@ class PageTests(fakes.Base, SimpleTestCase):
         fakes.seed_account()
         conn = fakes.StaticConnection()
         connection.set_manager(conn)
-        for body in ({}, {"action": "app_start"}, {"action": "rooms", "passes": "2"},
-                     {"action": "rooms", "passes": True}, {"action": "rooms", "rev": 5}):
+        gen = conn.gen
+        for body in ({}, {"action": "app_start", "gen": gen}, {"action": "rooms", "passes": "2", "gen": gen},
+                     {"action": "rooms", "passes": True, "gen": gen}, {"action": "rooms", "rev": 5, "gen": gen},
+                     {"action": "pause"}, {"action": "pause", "gen": 7}, {"action": "pause", "gen": ""}):
             response = self.post("command", body, user=GUEST)
             self.assertEqual(response.status_code, 400, body)
         self.assertEqual(conn.commands, [])
-        response = self.post("command", {"action": "rooms", "segments": [16], "rev": "abc"}, user=GUEST)
+        response = self.post("command", {"action": "rooms", "segments": [16], "rev": "abc", "gen": gen}, user=GUEST)
         self.assertEqual(json.loads(response.content)["result"], "ok")
         self.assertEqual(conn.commands, [("rooms", [16], "abc", 1)])
+
+    def test_a_page_from_before_a_relink_sends_nothing(self):
+        """Relinked to another robot with the very same room ids: the old page's intent is refused."""
+        fakes.seed_account()
+        old = fakes.fake_connection()
+        connection.set_manager(old)
+        fakes.ready(old)
+        page = json.loads(self.get("state").content)
+        self.assertTrue(page["rooms_ok"])
+        # The admin links another robot (same floor flag, same mapping) while the page stays open.
+        with connection.account_change():
+            record = fakes.robot_record()
+            record["device"].update(duid="duid-canary-other", local_key="lk-canary-other")
+            store.save_home_data(record)
+        new = fakes.fake_connection()
+        connection.set_manager(new)
+        fakes.ready(new)
+        fresh = json.loads(self.get("state").content)
+        self.assertEqual(fresh["rev"], page["rev"], "the room binding looks identical")
+        self.assertNotEqual(fresh["gen"], page["gen"])
+        for body in ({"action": "rooms", "segments": [16], "rev": page["rev"]}, {"action": "whole"},
+                     {"action": "home"}, {"action": "pause"}):
+            reply = json.loads(self.post("command", dict(body, gen=page["gen"]), user=GUEST).content)
+            self.assertEqual(reply, {"result": "not_sent", "reason": "relinked"}, body)
+        self.assertEqual(new.fake_robot.writes, [])
+        self.assertEqual(old.fake_robot.writes, [])
+        # The fresh page works.
+        reply = json.loads(self.post("command", {"action": "rooms", "segments": [16], "rev": fresh["rev"],
+                                                 "gen": fresh["gen"]}, user=GUEST).content)
+        self.assertEqual(reply["result"], "ok")
+        self.assertEqual([w[0] for w in new.fake_robot.writes], ["app_segment_clean"])
+
+    def test_counter_names_the_next_room_when_stopped_between_rooms(self):
+        fakes.seed_account()
+        conn = fakes.StaticConnection(status={"state": 3, "battery": 60, "in_cleaning": 3, "map_status": 15},
+                                      status_at=time.time(), status_via="local",
+                                      mapping={16: "9001", 17: "9002"})
+        conn.job = {"segs": [16, 17], "seen": [16], "started": time.time() - 600, "now": None}
+        out = ui.build(conn, False)
+        self.assertEqual(out["robot"]["t"], "Stopped mid-clean")
+        self.assertTrue(out["robot"]["sub"].startswith("Room 2 of 2"), out["robot"]["sub"])
+        self.assertTrue(out["robot"]["noresume"])
+        self.assertEqual(out["robot"]["ctl"], ["home"])
+        tags = [c["tag"] for c in out["job"]["rooms"]]
+        self.assertEqual(tags, ["done", "next"])
+        # In a room: that room's number. Nothing done yet: room 1.
+        conn.status = {"state": 10, "in_cleaning": 3, "map_status": 15}
+        conn.job = {"segs": [16, 17, 18], "seen": [16], "started": time.time(), "now": 17}
+        self.assertTrue(ui.build(conn, False)["robot"]["sub"].startswith("Room 2 of 3"))
+        conn.job = {"segs": [16, 17], "seen": [], "started": time.time(), "now": None}
+        self.assertTrue(ui.build(conn, False)["robot"]["sub"].startswith("Room 1 of 2"))
 
 
 class NotReadyTests(fakes.Base, SimpleTestCase):
@@ -224,7 +277,7 @@ class NotReadyTests(fakes.Base, SimpleTestCase):
         connection.set_manager(conn)
         self.assertEqual(ui.build(conn, True)["state"], "notready")
         self.assertEqual(json.loads(self.client.get(reverse("roborock_map")).content), {"off": "unavailable"})
-        response = self.client.post(reverse("roborock_command"), json.dumps({"action": "pause"}),
+        response = self.client.post(reverse("roborock_command"), json.dumps({"action": "pause", "gen": "g"}),
                                     content_type="application/json")
         self.assertEqual(json.loads(response.content), {"result": "not_sent", "reason": "notready"})
         self.assertEqual(conn.fake_channels, [], "never connected")

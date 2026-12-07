@@ -75,12 +75,17 @@ def fmt_area(mm2):
     return (f"{round(m2):,}" if m2 >= 1000 else f"{m2:.1f}") + " m²"
 
 
-def rooms(conn):
-    """Room chips: ``[{seg, name, color, unnamed}]``, named A-Z then unnamed."""
-    view = conn.map_view()
+def rooms(conn, view=None, mapping=None, room_names=None):
+    """Room chips: ``[{seg, name, color, unnamed}]``, named A-Z then unnamed.
+
+    Pass captured ``view``/``mapping``/``room_names`` to label one snapshot.
+    """
+    view = conn.map_view() if view is None else view
+    mapping = conn.mapping if mapping is None else mapping
+    room_names = conn.room_names if room_names is None else room_names
     out = []
-    for seg, iot in conn.mapping.items():
-        name = conn.room_names.get(str(iot)) or ""
+    for seg, iot in mapping.items():
+        name = room_names.get(str(iot)) or ""
         out.append({"seg": seg, "name": name, "color": colour(seg), "unnamed": not name})
     unnamed = [r for r in out if r["unnamed"]]
 
@@ -127,23 +132,27 @@ def build(conn, admin, now=None):
         link = "unreachable"
     out["link"] = link
     out["last_heard"] = fmt_time(conn.status_at)
+    out["gen"] = conn.gen
 
-    room_list = rooms(conn)
+    # One capture of each moving part: the poll loop may replace any of them
+    # while this runs.
+    snap, binding, mapping, room_names = conn.map_snapshot(), conn.binding, conn.mapping, conn.room_names
+    room_list = rooms(conn, conn.map_view(snap), mapping, room_names)
     names = {r["seg"]: r["name"] for r in room_list}
     out["rooms"] = room_list
     index = connection.current_map(status)
     # Rooms may be chosen only on a fresh room binding read from the robot
     # over local TCP. The map image is not needed: the list is the primary
     # way to choose rooms.
-    bound = conn.binding_ok(now) and link != "unreachable"
+    bound = binding is not None and conn.binding_ok(now, binding) and link != "unreachable"
     out["rooms_ok"] = bound
     out["rooms_off"] = None if bound else (conn.binding_error if conn.binding_error == "floors" else "unverified")
-    out["rev"] = conn.binding.rev if bound else None
+    out["rev"] = binding.rev if bound else None
     out["map"] = {
-        "available": conn.map_raw is not None and conn.map_index == index,
-        "rev": conn.map_key(),
-        "at": fmt_time(conn.map_at),
-        "stale": bool(conn.map_at and now - conn.map_at > connection.MAP_FRESH) or out["reauth"],
+        "available": snap.raw is not None and snap.index == index,
+        "rev": conn.map_key(snap, mapping, room_names),
+        "at": fmt_time(snap.at),
+        "stale": bool(snap.at and now - snap.at > connection.MAP_FRESH) or out["reauth"],
     }
     out["robot"] = strip(status, link, conn, names, now)
     out["state"] = out["robot"].pop("ui")
@@ -164,17 +173,18 @@ def strip(status, link, conn, names, now):
         return fmt_time(job["started"]) if job else None
 
     def room_progress():
+        # The room it is in, or the next one it will clean: rooms done + 1.
         if not job or not job.get("segs"):
             return None
         segs = job["segs"]
         done = len([s for s in job["seen"] if s in segs])
-        return done + 1 if job.get("now") is not None else done or 1, len(segs)
+        return min(done + 1, len(segs)), len(segs)
 
     def cleaning_sub(paused=False):
         rp = room_progress()
         bits = []
         if rp:
-            bits.append(f"Room {min(rp[0], rp[1])} of {rp[1]}")
+            bits.append(f"Room {rp[0]} of {rp[1]}")
         elif job and job.get("segs") is None:
             bits.append("Whole home")
         if paused:
@@ -224,10 +234,11 @@ def strip(status, link, conn, names, now):
     elif state in CHARGING | CHARGED:
         r.update(ui="docked", t="Docked", sub="Charged and ready")
     elif in_cleaning:
-        # A job is open but the robot isn't paused (e.g. charging mid-clean):
-        # Resume would start a new clean, so only Send home is offered.
-        r.update(ui="paused", t="Stopped mid-clean", sub=cleaning_sub(True), ico="pause", tone="busy",
-                 ctl=["home"])
+        # A job is open but the robot isn't paused: it stopped. The server
+        # only resumes a paused job (resuming a stopped one could start a
+        # different clean), so only Send home is offered, and the page says why.
+        r.update(ui="paused", t="Stopped mid-clean", sub=cleaning_sub(), ico="pause", tone="busy",
+                 ctl=["home"], noresume=True)
     else:
         r.update(ui="idle", t="Ready", sub="Off the dock", ctl=["home"])
 
@@ -267,46 +278,31 @@ def job_view(status, link, conn, names):
     return {"rooms": chips, "returning": returning}
 
 
-def interactive(conn, view):
-    """The binding whose room shapes may be tapped on this drawing, or ``None``.
-
-    Only when the drawing is of the bound map, comes from a layout checked
-    against a real robot, has real masks (not boxes) and contains every
-    bound segment.
-    """
-    binding = conn.binding
-    if view is None or view.boxes_only or binding is None or not conn.binding_ok():
-        return None
-    model = ((conn.robot or {}).get("product") or {}).get("model")
-    if (model, tuple(view.version)) not in masks.TESTED_LAYOUTS:
-        return None
-    if conn.map_index != binding.flag or not all(seg in view.rooms for seg in binding.mapping):
-        return None
-    return binding
-
-
 def map_json(conn):
     """The map drawing for the page, or ``{"off": reason}``.
 
-    ``key`` names this drawing (the page drops replies for an older one);
-    ``rev`` is the room binding the tappable shapes belong to, or ``None``.
+    Built from one captured snapshot (bytes, room mapping, names), so the
+    ``key`` always names exactly the drawing returned; the page drops replies
+    whose key it didn't ask for. The drawing is display-only: nothing ties a
+    cloud map to the robot's current layout, so its shapes are never tappable
+    (rooms are chosen from the list, which comes from the robot itself).
     """
-    key = conn.map_key()
-    view = conn.map_view()
-    if conn.map_raw is None:
+    snap, mapping, room_names = conn.map_snapshot(), conn.mapping, conn.room_names
+    key = conn.map_key(snap, mapping, room_names)
+    if snap.raw is None:
         return {"off": "unavailable", "key": key}
+    view = conn.map_view(snap)
     if view is None:
         return {"off": "unsupported", "key": key}
-    bound = interactive(conn, view)
     try:
-        data = view.as_json(commandable=set(bound.mapping) if bound else set())
+        data = view.as_json(commandable=set())
     except masks.Unsupported:
         return {"off": "unsupported", "key": key}
-    names = {r["seg"]: r["name"] for r in rooms(conn)}
+    names = {r["seg"]: r["name"] for r in rooms(conn, view, mapping, room_names)}
     for room in data["rooms"]:
         room["name"] = names.get(room["seg"], "")
         room["color"] = colour(room["seg"])
-        room["tap"] = bool(bound) and room["tap"] and room["seg"] in names
+        room["tap"] = False
     data["key"] = key
-    data["rev"] = bound.rev if bound else None
+    data["rev"] = None
     return data
