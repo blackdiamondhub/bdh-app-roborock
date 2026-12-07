@@ -13,7 +13,9 @@
      data-map-url="{% url 'roborock_map' %}"
      data-command-url="{% url 'roborock_command' %}"
      data-settings-url="{% url 'roborock_settings' %}"
-     data-admin="{{ admin|yesno:'1,0' }}">
+     data-admin="{{ admin|yesno:'1,0' }}"{% if voice_job %}
+     data-voice-job="{{ voice_job }}"
+     data-home-url="{% url 'roborock_index' %}"{% endif %}>
   {% csrf_token %}
   <main class="rr-main" id="rr-main"></main>
 </div>

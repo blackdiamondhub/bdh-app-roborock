@@ -52,6 +52,17 @@ body.theme-night .rr-sico.busy{background:rgba(242,166,90,.18)}
 .rr-pill svg{width:18px;height:18px}
 .rr-pill.ok{background:var(--ok)}.rr-pill.warn{background:var(--warn)}.rr-pill.bad{background:var(--bad)}.rr-pill.slate{background:var(--slate)}
 .rr-pill.voice{background:var(--s3);color:var(--t)}
+
+/* ── Voice page (rule 49): banner, the strip, this clean ── */
+.rr-voicepg{flex-direction:column;max-width:1200px;margin:0 auto;width:100%}
+.rr-voicepg .rr-core{flex:0 0 auto}
+.rr-vbanner{display:flex;gap:20px;align-items:center;border-radius:24px;padding:22px 28px;font-size:28px;background:rgba(21,128,61,.22)}
+.rr-vbanner svg{width:44px;height:44px;flex:none;color:var(--ok-t)}
+.rr-vbanner b{display:block;font-weight:700}
+.rr-vbanner span{display:block;font-size:22px;color:var(--t2);margin-top:2px}
+.rr-vbanner.warn{background:rgba(180,83,9,.24)}.rr-vbanner.warn svg{color:var(--warn-t)}
+.rr-vbanner.end{background:rgba(71,85,105,.28)}.rr-vbanner.end svg{color:var(--t2)}
+.rr-voicepg .rr-btn{height:56px;min-width:56px}
 .rr-prog{height:12px;border-radius:6px;background:var(--s3);margin-top:16px;overflow:hidden}
 .rr-prog i{display:block;height:100%;border-radius:6px;background:var(--acc)}
 .rr-ctl{display:flex;gap:14px;flex-wrap:wrap;flex:none}
@@ -182,6 +193,10 @@ body.theme-night .rr-room .tag.now{background:#f2a65a;color:#2a1a08}
   .rr{font-size:17px}
   .rr-main{min-height:0;flex:1}
   .rr-pg{flex-direction:column;padding:14px 14px 24px;gap:14px}
+  .rr-vbanner{font-size:21px;padding:16px;gap:14px;border-radius:20px}
+  .rr-vbanner svg{width:32px;height:32px}
+  .rr-vbanner span{font-size:16px}
+  .rr-voicepg .rr-btn{height:52px}
   .rr-card{border-radius:20px;padding:16px}
   .rr-h h2{font-size:21px}
   .rr-status{gap:12px;flex-wrap:wrap;align-items:flex-start}

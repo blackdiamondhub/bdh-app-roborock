@@ -391,6 +391,7 @@ class StaticConnection(connection.Connection):
     def __init__(self, bound=True, proven=True, **fields):
         super().__init__()
         self.commands = []
+        self.command_kw = []
         self.reply = {"result": "ok", "reason": None}
         self.started = time.time() - 60
         self.robot = robot_record()
@@ -418,8 +419,9 @@ class StaticConnection(connection.Connection):
     def touch(self):
         self.viewer_at = time.time()
 
-    def command(self, action, segments=None, rev=None, passes=1, gen=None):
+    def command(self, action, segments=None, rev=None, passes=1, gen=None, **kw):
         self.commands.append((action, segments, rev, passes))
+        self.command_kw.append(kw)
         return dict(self.reply)
 
 

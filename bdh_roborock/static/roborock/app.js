@@ -8,6 +8,11 @@
   var URLS = {state: root.dataset.stateUrl, map: root.dataset.mapUrl, command: root.dataset.commandUrl,
               settings: root.dataset.settingsUrl};
   var ADMIN = root.dataset.admin === '1';
+  // The voice page (rule 49): the same page opened on one voice-started job.
+  // Its banner follows that job; its controls act on it only while it is
+  // still the current job (the server checks), and it has no room picker.
+  var VOICE = root.dataset.voiceJob || null;
+  if (VOICE) URLS.state += (URLS.state.indexOf('?') < 0 ? '?' : '&') + 'job=' + encodeURIComponent(VOICE);
   var CSRF = (document.querySelector('[name=csrfmiddlewaretoken]') || {}).value || '';
   var phoneMQ = matchMedia('(max-width:700px)');
   var POLL = 3000;
@@ -36,6 +41,7 @@
     house: I('<path d="M3.5 11.5L12 4l8.5 7.5"/><path d="M6 10v10h12V10"/>'),
     mapoff: I('<path d="M3 3l18 18"/><path d="M9 4.5l6 2 5.5-2v12.5M15 19.5l-6-2-5.5 2V7"/>'),
     spin: I('<path d="M12 3a9 9 0 1 0 9 9"/>'),
+    mic: I('<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21"/>'),
     rotate: I('<path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 4.5V11h-6.5"/><rect x="9" y="9" width="6" height="6" rx="1"/>')
   };
   function batt(p) {
@@ -369,6 +375,7 @@
   // current, is dropped.
   function mapWanted() { return S.gen + '|' + S.map.rev; }
   function loadMap() {
+    if (VOICE) return;   // the voice page has no map
     if (!S.map || !S.map.available) { if (MAP && !MAP.off) { MAP = null; mapKey = null; } return; }
     var want = mapWanted();
     if (want === mapKey || want === mapWant) return;
@@ -386,6 +393,7 @@
   function ctlButtons() {
     var r = S.robot || {};
     if (!r.ctl || !r.ctl.length) return '';
+    if (VOICE && voicePhase() === 'ended') return '';
     var off = r.ctlOff ? ' disabled' : '';
     return '<div class="rr-ctl">' + r.ctl.map(function (c) {
       if (c === 'pause') return '<button type="button" class="rr-btn" data-act="pause"' + off + '>' + IC.pause + 'Pause</button>';
@@ -398,6 +406,7 @@
     var h = '<section class="rr-card rr-strip' + (r.stale ? ' is-stale' : '') + '"><div class="rr-status"><div class="rr-sico ' + tone + '">' + (IC[r.ico] || IC.robot) + '</div><div class="rr-sinfo">';
     h += '<div class="rr-stitle">' + (r.stale ? STALE : '') + '<span>' + esc(r.t) + '</span>' +
       (r.pill ? '<span class="rr-pill ' + r.pill[0] + '">' + IC[r.pill[1]] + esc(r.pill[2]) + '</span>' : '') +
+      (r.voice ? '<span class="rr-pill voice">' + IC.mic + 'By voice</span>' : '') +
       (r.unreach ? '<span class="rr-pill slate">' + IC.clock + 'Not updating</span>' : '') +
       (r.batt != null ? '<span class="rr-batt" aria-label="Battery ' + r.batt + ' percent">' + (r.stale ? STALE : '') + batt(r.batt) + r.batt + '%</span>' : '') + '</div>';
     h += '<div class="rr-facts"><span class="f">' + esc(r.sub) + '</span>';
@@ -518,9 +527,26 @@
     }
     return '<div class="rr-center"><section class="rr-card">' + h + '</section></div>';
   }
+  /* ── voice page ── */
+  function voicePhase() { return (S && S.voice && S.voice.phase) || 'ended'; }
+  function voiceBanner() {
+    var v = S.voice || {}, ph = voicePhase(), what = (v.what || '') + (v.passes > 1 ? ' · ' + v.passes + ' passes' : '');
+    var b = ph === 'started' ? ['ok', IC.check, 'Started', what]
+      : ph === 'sent' ? ['ok', IC.spin, 'Sent', 'Waiting for the robot']
+      : ph === 'unconfirmed' ? ['warn', IC.warn, 'Not confirmed', 'Check the robot']
+      : ['end', IC.info, 'This clean has ended', ''];
+    return '<section class="rr-vbanner ' + b[0] + '" role="status" aria-live="polite">' + b[1] +
+      '<div><b>' + esc(b[2]) + '</b>' + (b[3] ? '<span>' + esc(b[3]) + '</span>' : '') + '</div></section>';
+  }
+  function voiceView() {
+    var job = S.job, chips = voicePhase() !== 'ended' && job && job.rooms && job.rooms.length
+      ? '<section class="rr-card rr-core"><div class="rr-h"><h2>This clean</h2></div><div class="rr-rooms job">' + job.rooms.map(jobChip).join('') + '</div></section>' : '';
+    return '<div class="rr-pg rr-voicepg">' + voiceBanner() + statusStrip() + chips + '</div>';
+  }
   function view() {
     if (S.state === 'signedout' || S.state === 'notready') return fullNote();
     if (S.state === 'connecting') return connecting();
+    if (VOICE) return voiceView();
     return '<div class="rr-pg rr-cleanpg' + (!S.job ? ' has-dockbar' : '') + '">' + statusStrip() + notes() +
       '<div class="rr-row' + (mapDrawn() && land() ? ' land' : '') + '">' + coreCard() + mapCard() + '</div></div>';
   }
@@ -592,7 +618,8 @@
     relinked: 'The robot changed. Choose again.',
     restart: 'Restart the Roborock app to send commands.',
     changed: 'The choice changed during the hold. Hold again.',
-    notready: 'The app isn\'t ready yet.'
+    notready: 'The app isn\'t ready yet.',
+    job_ended: 'This clean has ended.'
   };
   // Only a confirmed 'ok' is "Started" and only 'not_sent' is "Not sent";
   // anything else is "Not confirmed".
@@ -629,7 +656,9 @@
       b.addEventListener('click', function () {
         var a = b.dataset.act; b.disabled = true;
         toast(a === 'pause' ? 'Pausing…' : a === 'resume' ? 'Resuming…' : 'Sending the robot home…', 'info');
-        post(URLS.command, {action: a, gen: g}).then(function (res) {
+        var body = {action: a, gen: g};
+        if (VOICE) body.job = VOICE;   // only while that job is still the current one
+        post(URLS.command, body).then(function (res) {
           var o = outcome(res, '');
           var done = {pause: 'Paused', resume: 'Resumed', home: 'Going home'}[a];
           toast(o.state === 'ok' ? done : o.toast, o.state === 'ok' ? 'success' : o.state === 'maybe' ? 'warning' : 'error');

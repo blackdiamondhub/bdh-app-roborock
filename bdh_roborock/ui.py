@@ -169,7 +169,7 @@ def match(conn, snap, view, binding, bound):
     return "ok"
 
 
-def build(conn, admin, now=None):
+def build(conn, admin, now=None, voice=None):
     now = time.time() if now is None else now
     out = {"admin": admin, "now": fmt_time(now)}
     if not connection.lan_granted():
@@ -236,7 +236,34 @@ def build(conn, admin, now=None):
     out["robot"] = strip(status, link, conn, names, now)
     out["state"] = out["robot"].pop("ui")
     out["job"] = job_view(status, link, conn, names)
+    if voice is not None:
+        out["voice"] = voice_view(conn, voice, names)
     return out
+
+
+def join_names(names):
+    """``A``, ``A and B``, ``A, B and C``."""
+    names = list(names)
+    if len(names) <= 1:
+        return "".join(names)
+    return ", ".join(names[:-1]) + " and " + names[-1]
+
+
+def voice_view(conn, job_id, names):
+    """What a voice popup for ``job_id`` shows: its phase and what was asked.
+
+    ``ended`` (or an unknown id) carries nothing else: the popup then shows
+    no controls, so it can never act on a newer job.
+    """
+    job = conn.job
+    if job is None or job["id"] != job_id:
+        return {"phase": "ended"}
+    if job["segs"]:
+        what = " + ".join(names.get(seg, "Unnamed room") for seg in job["segs"])
+    else:
+        what = "Whole home"
+    return {"phase": job["phase"], "what": what, "passes": job.get("passes") or 1,
+            "at": fmt_time(job["started"])}
 
 
 def strip(status, link, conn, names, now):
@@ -250,6 +277,9 @@ def strip(status, link, conn, names, now):
 
     def started():
         return fmt_time(job["started"]) if job else None
+
+    def by_voice():
+        return bool(job and job.get("by") == "voice")
 
     def room_progress():
         # The room it is in, or the next one it will clean: rooms done + 1.
@@ -270,8 +300,11 @@ def strip(status, link, conn, names, now):
             bits.append("paused")
         elif not job:
             return "Started outside the hub"
-        elif started():
+        elif started() and not by_voice():
             bits.append(f"started {started()}")
+        if started() and by_voice():
+            # Shown until the job ends, paused or not.
+            bits.append(f"{'started' if bits else 'Started'} by voice at {started()}")
         return " · ".join(bits) or "Cleaning"
 
     def facts():
@@ -321,6 +354,7 @@ def strip(status, link, conn, names, now):
     else:
         r.update(ui="idle", t="Ready", sub="Off the dock", ctl=["home"])
 
+    r["voice"] = by_voice() and r["ui"] in ("cleaning", "paused", "returning")
     if link == "stale":
         r["sub"] = f"Last update {fmt_time(conn.status_at)} · checking"
     r["docked"] = r["ui"] in ("docked", "charging", "dockbusy", "drying")
