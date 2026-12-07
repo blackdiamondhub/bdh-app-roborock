@@ -1,6 +1,5 @@
 import json
 import logging
-import re
 import time
 
 from bdh_sdk import is_admin
@@ -35,37 +34,9 @@ def index(request):
                   {"admin": admin, "initial": ui.build(connection.manager(), admin)})
 
 
-def _job_id(value):
-    """A job id from a URL or body: short and URL-safe, else ``None``."""
-    if isinstance(value, str) and _JOB_ID.fullmatch(value):
-        return value
-    return None
-
-
-_JOB_ID = re.compile(r"[A-Za-z0-9_-]{1,32}")
-
-
-@require_GET
-def voice(request, job):
-    """The page a voice start shows on the screen that heard it (rule 49).
-
-    The same page as the app, opened on the job: its banner follows that one
-    job, and its controls act on it only while it is still the current job.
-    """
-    job = _job_id(job)
-    if job is None:
-        raise Http404
-    admin = is_admin(request)
-    return render(request, "roborock/index.html",
-                  {"admin": admin, "voice_job": job, "initial": ui.build(connection.manager(), admin, voice=job)})
-
-
 @require_GET
 def state(request):
-    job = request.GET.get("job")
-    if job is not None and _job_id(job) is None:
-        return JsonResponse({"error": "bad_request"}, status=400)
-    return JsonResponse(ui.build(connection.manager(), is_admin(request), voice=job))
+    return JsonResponse(ui.build(connection.manager(), is_admin(request)))
 
 
 @require_GET
@@ -91,10 +62,6 @@ def command(request):
     gen = data.get("gen")
     if not isinstance(gen, str) or not gen:
         return JsonResponse({"result": "not_sent", "reason": "bad_request"}, status=400)
-    job = data.get("job")
-    if job is not None and (_job_id(job) is None or data["action"] not in ("pause", "resume", "home")):
-        # A voice popup only pauses, resumes or sends home its own job.
-        return JsonResponse({"result": "not_sent", "reason": "bad_request"}, status=400)
     if not connection.lan_granted():
         # Never start a connection without the LAN grant.
         return JsonResponse({"result": "not_sent", "reason": "notready"})
@@ -106,7 +73,7 @@ def command(request):
     if gen != conn.gen:
         result = {"result": "not_sent", "reason": "relinked"}
     else:
-        result = conn.command(data["action"], data.get("segments"), rev, passes, gen=gen, job=job)
+        result = conn.command(data["action"], data.get("segments"), rev, passes, gen=gen)
     _LOGGER.info("Roborock %s by %s: %s (%s)", data["action"], "admin" if is_admin(request) else "guest",
                  result["result"], result["reason"])
     return JsonResponse(result)

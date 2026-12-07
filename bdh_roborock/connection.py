@@ -47,12 +47,10 @@ to have the same room ids.
 """
 
 import asyncio
-import collections
 import concurrent.futures
 import contextlib
 import contextvars
 import dataclasses
-import datetime
 import hashlib
 import json
 import logging
@@ -68,10 +66,6 @@ _LOGGER = logging.getLogger(__name__)
 
 WRITE_DEADLINE = 10.0          # one budget for liveness + checks + the send
 SEND_RESERVE = 2.0             # a send starts only with at least this long left for its reply
-START_WAIT = 90.0              # an acknowledged start not seen running by then is "Not confirmed"
-JOB_FORGET = 600.0             # ...and is forgotten this long after it was sent
-HOLD_FOR = 1800.0              # keep the app awake this long past the last busy sample
-HOLD_RENEW = 300.0
 READ_TIMEOUT = 6.0
 POLL_ACTIVE = 3.0              # status poll while someone has the page open
 POLL_IDLE = 60.0
@@ -795,7 +789,6 @@ class Connection:
         self.status = None
         self.status_at = None
         self.status_via = None
-        self.status_asked = None
         self.last_error = None
         self.mapping = {}
         self.mapping_at = None
@@ -807,8 +800,6 @@ class Connection:
         self._map_views = {}
         self.viewer_at = 0.0
         self.job = None
-        self.ended_jobs = collections.OrderedDict()   # job id -> True, the last few that ended
-        self._hold_at = None        # when the busy hold was last renewed (None: not held)
 
     # ---- the drawing, one immutable snapshot -----------------------------------
 
@@ -1140,7 +1131,6 @@ class Connection:
                 pass
 
     async def refresh_status(self):
-        asked = self._clock()
         try:
             if self._channel.is_local_connected:
                 result = await self._local_call("get_status", None, READ_TIMEOUT)
@@ -1155,24 +1145,19 @@ class Connection:
         status = _first(result)
         if not isinstance(status, dict):
             return False
-        self._set_status(status, via, asked)
+        self._set_status(status, via)
         return True
 
-    def _set_status(self, status, via, asked=None):
-        """Record a status sample. ``asked`` is when its request went out: a
-        reply to a request sent before a start was acknowledged is no evidence
-        of that start, however late it arrives."""
+    def _set_status(self, status, via):
         if self.closed:
             return
         self.status = status
         self.status_at = self._clock()
-        self.status_asked = self.status_at if asked is None else asked
         self.status_via = via
         self.last_error = None
         if self.binding is not None and current_map(status) != self.binding.flag:
             self._unbind("map_changed")
         self._track_job()
-        self._keep_awake(status)
         try:
             # status_at is when this sample was read: the cache's own "updated"
             # also moves on IP, protocol or map writes.
@@ -1182,25 +1167,6 @@ class Connection:
             }, status_at=int(time.time()))
         except (OSError, ValueError):
             pass
-
-    def _keep_awake(self, status):
-        """Hold the app awake while a fresh sample shows the robot busy; release once home.
-
-        Renewed only from fresh samples, so it lapses by itself when contact
-        is lost. Runs off the loop; a broker error never touches polling or
-        commands.
-        """
-        now = self._clock()
-        busy = bool(status.get("in_cleaning")) or status.get("state") in PAUSABLE | {PAUSED}
-        if busy:
-            if self._hold_at is not None and now - self._hold_at < HOLD_RENEW:
-                return
-            self._hold_at = now
-            until = datetime.datetime.now(datetime.UTC) + datetime.timedelta(seconds=HOLD_FOR)
-            _background(_lifecycle, "hold", until)
-        elif self._hold_at is not None and status.get("state") in AT_HOME:
-            self._hold_at = None
-            _background(_lifecycle, "release", None)
 
     async def refresh_mapping(self):
         """Room ids for the room list when local TCP is down (display only)."""
@@ -1229,11 +1195,10 @@ class Connection:
         Returns ``(binding, last_status)``; raises :class:`Refused` with
         ``unverified``, ``floors`` or ``map_changed``.
         """
-        asked = self._clock()
         first = _first(await self._local_read("get_status", min(READ_TIMEOUT, left())))
         if not isinstance(first, dict):
             raise Refused("unverified")
-        self._set_status(first, "local", asked)
+        self._set_status(first, "local")
         flag = current_map(first)
         if flag is None:
             raise Refused("unverified")
@@ -1250,11 +1215,10 @@ class Connection:
             mapping = {s: i for s, i in mapping.items() if i != PLACEHOLDER and listed.get(s) != PLACEHOLDER}
         if not mapping:
             raise Refused("unverified")
-        asked = self._clock()
         last = _first(await self._local_read("get_status", min(READ_TIMEOUT, left())))
         if not isinstance(last, dict):
             raise Refused("unverified")
-        self._set_status(last, "local", asked)
+        self._set_status(last, "local")
         if current_map(last) != flag:
             raise Refused("map_changed")
         return Binding(flag=flag, mapping=mapping, floors=floors, at=self._clock(), listed=maps.listed,
@@ -1480,8 +1444,7 @@ class Connection:
             if not future.done():
                 future.cancel()
 
-    def command(self, action, segments=None, rev=None, passes=1, gen=None, *, deadline=None, job=None,
-                by=None, shortcut=False):
+    def command(self, action, segments=None, rev=None, passes=1, gen=None, *, deadline=None, shortcut=False):
         """Run a write from a request thread. Returns ``{"result", "reason"}``.
 
         ``gen`` is the link the page chose on; the view requires it, and when
@@ -1491,13 +1454,9 @@ class Connection:
         ``deadline`` (``time.monotonic()``) is the caller's own end: a hook the
         hub stops waiting for sooner than :data:`WRITE_DEADLINE`. Nothing is
         sent with less than :data:`SEND_RESERVE` left before it.
-        ``job`` (a voice popup's controls) must still be the current job at the
-        moment of sending. ``shortcut`` re-checks the quick action's own
-        eligibility (:func:`eligible`) on the fresh status, under the lock; a
-        tap that no longer applies sends nothing and is ``stale``. ``by`` marks
-        who started a clean (``"voice"``).
-
-        A start the robot acknowledged also returns its ``job`` id.
+        ``shortcut`` re-checks the quick action's own eligibility
+        (:func:`eligible`) on the fresh status, under the lock; a tap that no
+        longer applies sends nothing and is ``stale``.
         """
         if not lan_granted():
             return {"result": NOT_SENT, "reason": "notready"}
@@ -1513,15 +1472,13 @@ class Connection:
             request = _validate(action, segments, rev, passes)
         except Refused as err:
             return {"result": NOT_SENT, "reason": err.code}
-        request.update(job=job, by=by, shortcut=bool(shortcut))
+        request["shortcut"] = bool(shortcut)
         # The deadline starts now, at admission (or earlier, the caller's): a
         # request that waits for the loop past it is refused before anything is sent.
         now = time.monotonic()
         end = now + WRITE_DEADLINE if deadline is None else min(deadline, now + WRITE_DEADLINE)
         if end - now < SEND_RESERVE:
             return {"result": NOT_SENT, "reason": "timeout"}
-        if job is not None and not self.job_current(job):
-            return {"result": NOT_SENT, "reason": "job_ended"}
         try:
             outcome = self.call(self._act(request, end), max(0.1, end - time.monotonic()) + 1)
         except Stale as err:
@@ -1533,11 +1490,12 @@ class Connection:
         except (TimeoutError, concurrent.futures.TimeoutError, concurrent.futures.CancelledError):
             # Cancelled on the loop; whether a frame already left can't be known.
             return {"result": MAYBE, "reason": "timeout"}
+        if action == "rooms":
+            self.job = {"segs": list(request["segments"]), "seen": [], "started": self._clock(), "now": None}
+        elif action == "whole":
+            self.job = {"segs": None, "seen": [], "started": self._clock(), "now": None}
         self.touch()
-        out = {"result": outcome, "reason": None}
-        if action in ("rooms", "whole") and self.job is not None:
-            out["job"] = self.job["id"]
-        return out
+        return {"result": outcome, "reason": None}
 
     async def _act(self, request, deadline):
         """Liveness, fresh-state choice, room binding, then exactly one local send."""
@@ -1600,9 +1558,6 @@ class Connection:
             raise Refused("signedout")
         if writes_blocked():
             raise Refused("restart")
-        if request["job"] is not None and not self.job_current(request["job"]):
-            # The popup's job ended or another start replaced it during the checks.
-            raise Refused("job_ended")
         # From here close() lets the write finish instead of cancelling it.
         self._dispatched = True
         try:
@@ -1611,8 +1566,6 @@ class Connection:
             # The robot answered "no" with an error object: nothing started.
             raise Refused("robot_refused") from None
         if is_ack(result):
-            if request["action"] in ("rooms", "whole"):
-                self._new_job(request)
             return OK
         if result in ("unknown_method", ["unknown_method"]):
             # The robot doesn't know the command: it did nothing.
@@ -1620,94 +1573,23 @@ class Connection:
         raise Unconfirmed("unexpected_reply")
 
     # ---- job tracking --------------------------------------------------------
-    #
-    # A start the robot acknowledged is a job in phase "sent". It becomes
-    # "started" only on a status sampled after the acknowledgement that shows
-    # it running (a segment clean for rooms, a full clean for whole home), and
-    # "unconfirmed" if that isn't seen within START_WAIT. A docked sample never
-    # ends a job that hasn't started. A started job ends on the first sample
-    # that shows it stopped or home; a new start replaces any job. An ended job
-    # is gone: a voice popup still showing it controls nothing.
-
-    def _new_job(self, request):
-        if self.job is not None:
-            self._end_job()
-        segs = list(request["segments"]) if request["action"] == "rooms" else None
-        self.job = {"id": secrets.token_urlsafe(8), "segs": segs, "passes": request["passes"], "seen": [],
-                    "now": None, "started": self._clock(), "acked": self._clock(), "phase": "sent",
-                    "by": request.get("by")}
-
-    def _end_job(self):
-        job, self.job = self.job, None
-        if job is not None:
-            self.ended_jobs[job["id"]] = True
-            while len(self.ended_jobs) > 20:
-                self.ended_jobs.popitem(last=False)
-
-    def job_current(self, job_id):
-        job = self.job
-        return job is not None and job["id"] == job_id
-
-    def job_phase(self, job_id):
-        """``sent``, ``started`` or ``unconfirmed`` for the current job; else ``ended``."""
-        job = self.job
-        if job is not None and job["id"] == job_id:
-            return job["phase"]
-        return "ended"
 
     def _track_job(self):
         status = self.status or {}
         job = self.job
         if job is None:
             return
-        now = self._clock()
-        fresh = self.status_asked is not None and self.status_asked > job["acked"]
-        state, in_cleaning = status.get("state"), status.get("in_cleaning")
-        if job["phase"] == "sent":
-            if fresh and _runs(job, status):
-                job["phase"] = "started"
-            elif now - job["acked"] > START_WAIT:
-                job["phase"] = "unconfirmed"
-                return
-            else:
-                return
-        if job["phase"] == "unconfirmed":
-            if now - job["acked"] > JOB_FORGET:
-                self._end_job()
-            return
-        if fresh and not in_cleaning and state not in PAUSABLE | {PAUSED}:
-            self._end_job()
+        if not status.get("in_cleaning") and status.get("state") in (8, 100, 3, 2):
+            if self._clock() - job["started"] > 60:
+                self.job = None
             return
         view = self.map_view()
-        if view is not None and view.robot is not None and state in (5, 18, 17, 26, 10):
+        if view is not None and view.robot is not None and status.get("state") in (5, 18, 17, 26, 10):
             seg = view.room_at(*view.robot)
             if seg is not None and job["segs"] and seg in job["segs"]:
                 if job["now"] is not None and job["now"] != seg and job["now"] not in job["seen"]:
                     job["seen"].append(job["now"])
                 job["now"] = seg
-
-
-def _runs(job, status):
-    """Whether ``status`` shows ``job`` itself running (not just any clean)."""
-    if status.get("state") not in CLEANING_STATES or status.get("in_returning"):
-        return False
-    return status.get("in_cleaning") == (3 if job["segs"] else 1)
-
-
-def _lifecycle(op, until):
-    from bdh_sdk import lifecycle
-
-    try:
-        if op == "hold":
-            lifecycle.hold("job", until, "The robot is cleaning")
-        else:
-            lifecycle.release("job")
-    except Exception as err:  # noqa: BLE001 - never affects polling or commands
-        _LOGGER.info("Roborock: keep-awake %s failed: %s", op, type(err).__name__)
-
-
-def _background(fn, *args):
-    threading.Thread(target=fn, args=args, name="roborock-hold", daemon=True).start()
 
 
 def _first(result):

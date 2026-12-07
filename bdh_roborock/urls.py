@@ -4,7 +4,6 @@ from . import views
 
 urlpatterns = [
     path("", views.index, name="roborock_index"),
-    path("voice/<str:job>/", views.voice, name="roborock_voice"),
     path("api/state", views.state, name="roborock_state"),
     path("api/map", views.map_data, name="roborock_map"),
     path("api/command", views.command, name="roborock_command"),

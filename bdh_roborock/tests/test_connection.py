@@ -50,7 +50,7 @@ class LiveBase(fakes.Base):
 class WriteTests(LiveBase, SimpleTestCase):
     def test_room_clean_sends_once_over_local_only(self):
         out = self.conn.command("rooms", [16, 18], self.rev())
-        self.assertEqual(out, {"result": "ok", "reason": None, "job": self.conn.job["id"]})
+        self.assertEqual(out, {"result": "ok", "reason": None})
         self.assertEqual(self.sends("app_segment_clean"), 1)
         self.assertEqual(self.robot.writes, [("app_segment_clean", [{"segments": [16, 18]}])])
         self.assertEqual(self.channel.mqtt_writes(), [])

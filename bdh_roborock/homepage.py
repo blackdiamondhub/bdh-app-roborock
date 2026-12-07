@@ -22,8 +22,7 @@ SHORTCUTS = {
     "resume": Shortcut("resume", "Resume cleaning", "fa-solid fa-play", order=61, modes=ALL_MODES),
     "home": Shortcut("home", "Send home", "fa-solid fa-house", order=62, modes=ALL_MODES),
 }
-DONE = {"whole": "Started", "pause": "Paused", "resume": "Cleaning again", "home": "Going home"}
-SENT = "Sent"
+SENT = "Sent"   # acknowledged by the robot; nothing watches for it taking effect
 NOT_CONFIRMED = "Not confirmed - check the robot"
 
 
@@ -105,36 +104,10 @@ def run_shortcut(shortcut_id):
         raise ToolError(_FAILED.get(result.get("reason"), "Can't reach the robot"))
     if result["result"] == connection.MAYBE:
         return NOT_CONFIRMED
-    return DONE[shortcut_id] if _seen(conn, shortcut_id, result, deadline) else SENT
+    return SENT
 
 
 _FAILED = {"robot_error": "The robot needs help", "busy_robot": "The robot is busy", "busy": "Still busy, try again",
            "robot_refused": "The robot didn't accept that", "unsupported": "The robot didn't accept that",
            "relinked": "Try again", "signedout": "Try again", "restart": "Can't reach the robot"}
 
-
-def _seen(conn, action, result, deadline):
-    """A quick look (within the hub's wait) for the command taking effect."""
-    since = conn._clock()
-
-    def done():
-        if conn.status_asked is None or conn.status_asked <= since:
-            return False
-        state = (conn.status or {}).get("state")
-        if action == "whole":
-            return result.get("job") is not None and conn.job_phase(result["job"]) == "started"
-        if action == "pause":
-            return state == connection.PAUSED
-        if action == "resume":
-            return state in connection.CLEANING_STATES
-        return state in connection.RETURNING_STATES or state in connection.AT_HOME
-
-    while time.monotonic() < deadline - 0.6:
-        try:
-            conn.call(conn.refresh_status(), max(0.1, min(1.5, deadline - 0.6 - time.monotonic())))
-        except Exception:  # noqa: BLE001 - only watching
-            return False
-        if done():
-            return True
-        time.sleep(0.3)
-    return False

@@ -6,13 +6,14 @@ checks as a tap, including the send-time binding check), and answers with a
 ``say`` line for the assistant to speak as written.
 
 Starts run without a tap (rule 11's low-risk, stoppable exception): a clean
-the robot acknowledged pops the voice page up on the screen that heard it,
-with Pause and Send home on it.
+the robot acknowledged shows the app's main page on the screen that heard it,
+with Pause and Send home on it. Nothing watches for the start itself, so the
+answer is "Sent to the robot", never "Started".
 
 Nothing is guessed: a room that matches more than one name returns the
 candidates so the assistant asks, and nothing is sent until every room asked
-for resolves to exactly one. After one failed clarification the room list is
-opened instead (nothing pre-selected).
+for resolves to exactly one. After one failed clarification the answer says
+to pick the room on the screen.
 """
 
 import difflib
@@ -27,20 +28,14 @@ from . import connection, store, ui
 
 TOOL_BUDGET = 16.0     # the hub stops waiting for a tool after 20 s
 READY_WAIT = 8.0       # how long a cold start may take to come up before "still connecting"
-OBSERVE = 6.0          # how long to watch for an acknowledged command to show
-OBSERVE_STEP = 0.7
 MAX_ROOMS_TEXT = 200
 FUZZY = 0.85
 
 # ---- spoken lines (bdh-ux, final copy) ----------------------------------------
 
 SAY = {
-    "sent": "Sent to the robot. It hasn't started yet.",
-    "sent_other": "Sent to the robot.",
-    "whole_started": "Started cleaning the whole home.",
-    "paused": "Paused. You can say resume, or send it home.",
-    "resumed": "Cleaning again.",
-    "homing": "Heading back to the dock.",
+    "sent": "Sent to the robot.",
+    "sent_whole": "Sent to the robot to clean the whole home.",
     "maybe_start": "I couldn't confirm it started. Check the robot before asking again.",
     "maybe_other": "I couldn't confirm the robot got that. Check the robot before asking again.",
     "busy_robot": "The robot is busy right now, so I didn't start anything.",
@@ -57,9 +52,7 @@ SAY = {
     "busy": "The robot is still handling the last request. Ask again in a moment.",
     "not_set_up": "The robot vacuum isn't set up on this hub yet.",
     "relinked": "The robot connection just restarted, so nothing was sent. Please ask again.",
-    "pick_shown": ("I still can't tell which room you mean. I've opened the room list on the screen, "
-                   "so you can pick it there."),
-    "pick_no_screen": "I still can't tell which room you mean. You can pick it in the Roborock app on the hub.",
+    "pick": "I still can't tell which room you mean. You can pick it on the Vacuum screen.",
 }
 
 # Command refusal codes -> line. Anything not listed can't reach the robot.
@@ -278,21 +271,6 @@ class _Call:
         self.check()
         return self.conn.command(action, gen=self.gen, deadline=self.deadline, **kw)
 
-    def observe(self, done, limit=OBSERVE):
-        """Poll fresh status until ``done(conn)`` or time runs out. Returns ``done``'s last value."""
-        since = self.conn._clock()
-        end = time.monotonic() + max(0.0, min(limit, self.left() - 0.5))
-        while True:
-            if self.conn.status_asked is not None and self.conn.status_asked > since and done(self.conn):
-                return True
-            if time.monotonic() >= end:
-                return False
-            try:
-                self.conn.call(self.conn.refresh_status(), max(0.1, min(2.0, end - time.monotonic())))
-            except Exception:  # noqa: BLE001 - only watching
-                pass
-            time.sleep(min(OBSERVE_STEP, max(0.0, end - time.monotonic())))
-
 
 def _refused(result):
     reason = result.get("reason")
@@ -313,22 +291,15 @@ def run_tool(tool_id, args, mode=None):
         return _say(gone.key, result="not_sent")
 
 
-def _show(job_id):
-    return reverse("roborock_voice", args=[job_id])
-
-
-def _start(call, result, what_said):
+def _start(result, what_said):
+    """A start's answer; one the robot may have taken shows the main page (rule 49)."""
     if result["result"] == connection.NOT_SENT:
         return _say(_refused(result), result="not_sent")
     if result["result"] == connection.MAYBE:
-        return _say("maybe_start", result="not_confirmed")
-    job_id = result.get("job")
-    started = job_id is not None and call.observe(lambda c: c.job_phase(job_id) == "started")
-    if started:
-        answer = {"result": "started", "say": what_said}
+        answer = _say("maybe_start", result="not_confirmed")
     else:
-        answer = _say("sent", result="sent")
-    return ToolResult(answer, show=_show(job_id)) if job_id else answer
+        answer = {"result": "sent", "say": what_said}
+    return ToolResult(answer, show=reverse("roborock_index"))
 
 
 def _times(passes):
@@ -349,15 +320,13 @@ def clean_rooms(args):
     found = match_rooms(text, rooms)
     if "segs" not in found:
         if clarifying:
-            # One clarification already failed: the room list, nothing selected.
-            return ToolResult({"result": "pick_on_screen", "say": SAY["pick_shown"],
-                               "say_if_not_opened": SAY["pick_no_screen"]}, open=reverse("roborock_index"))
+            # One clarification already failed: pick it on the screen.
+            return _say("pick", result="pick_on_screen")
         if "ambiguous" in found:
             names = sorted({rooms[s] for s in found["candidates"]}, key=str.casefold)
             if len(names) < 2:
                 # Two rooms with the same name: only the room list can tell them apart.
-                return ToolResult({"result": "pick_on_screen", "say": SAY["pick_shown"],
-                                   "say_if_not_opened": SAY["pick_no_screen"]}, open=reverse("roborock_index"))
+                return _say("pick", result="pick_on_screen")
             return {"result": "ambiguous", "candidates": names, "say": f"Which one: {_or_list(names)}?"}
         names = sorted(rooms.values(), key=str.casefold)
         piece = found["unknown"]
@@ -368,24 +337,14 @@ def clean_rooms(args):
                    "or say the whole home.")
         return {"result": "unknown_room", "rooms": names, "say": say}
     segs = found["segs"]
-    result = call.send("rooms", segments=segs, rev=binding.rev, passes=passes, by="voice")
-    said = f"Started cleaning {ui.join_names(rooms[s] for s in segs)}{_times(passes)}."
-    return _start(call, result, said)
+    result = call.send("rooms", segments=segs, rev=binding.rev, passes=passes)
+    return _start(result, f"Sent to the robot to clean {ui.join_names(rooms[s] for s in segs)}{_times(passes)}.")
 
 
 def clean_home(args):
     call = _Call()
     call.ready()
-    result = call.send("whole", by="voice")
-    return _start(call, result, SAY["whole_started"])
-
-
-_SEEN = {
-    "pause": ("paused", lambda c: (c.status or {}).get("state") == connection.PAUSED),
-    "resume": ("resumed", lambda c: (c.status or {}).get("state") in connection.CLEANING_STATES),
-    "home": ("homing", lambda c: (c.status or {}).get("state") in connection.RETURNING_STATES
-             or ((c.status or {}).get("state") in connection.AT_HOME and not (c.status or {}).get("in_cleaning"))),
-}
+    return _start(call.send("whole"), SAY["sent_whole"])
 
 
 def _simple(action):
@@ -396,10 +355,7 @@ def _simple(action):
         return _say(_refused(result), result="not_sent")
     if result["result"] == connection.MAYBE:
         return _say("maybe_other", result="not_confirmed")
-    key, seen = _SEEN[action]
-    if call.observe(seen):
-        return _say(key, result="done")
-    return _say("sent_other", result="sent")
+    return _say("sent", result="sent")
 
 
 def status(args):

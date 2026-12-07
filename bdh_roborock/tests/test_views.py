@@ -45,7 +45,7 @@ class RoleTests(fakes.Base, SimpleTestCase):
     a schedule) that forgets its admin gate fails here.
     """
 
-    GUEST_ROUTES = {"roborock_index", "roborock_voice", "roborock_state", "roborock_map", "roborock_command"}
+    GUEST_ROUTES = {"roborock_index", "roborock_state", "roborock_map", "roborock_command"}
 
     def call(self, view, method, user, body=None):
         factory = RequestFactory()
@@ -349,43 +349,6 @@ class PageTests(fakes.Base, SimpleTestCase):
         response = self.post("command", {"action": "rooms", "segments": [16], "rev": "abc", "gen": gen}, user=GUEST)
         self.assertEqual(json.loads(response.content)["result"], "ok")
         self.assertEqual(conn.commands, [("rooms", [16], "abc", 1)])
-
-    def test_voice_page_is_for_guests_and_checks_the_job_id(self):
-        fakes.seed_account()
-        connection.set_manager(fakes.StaticConnection())
-        request = self.factory.get("/")
-        request.user, request.session = GUEST, {}
-        page = views.voice(request, "Ab3_x-9").content.decode()
-        self.assertIn('data-voice-job="Ab3_x-9"', page)
-        for bad in ("a.b", "x" * 33, "a b", "é"):
-            with self.assertRaises(Http404, msg=bad):
-                views.voice(request, bad)
-
-    def test_state_for_a_voice_popup(self):
-        fakes.seed_account()
-        connection.set_manager(fakes.StaticConnection())
-        request = self.factory.get("/", {"job": "bad id!"})
-        request.user, request.session = GUEST, {}
-        self.assertEqual(views.state(request).status_code, 400)
-        request = self.factory.get("/", {"job": "gone1"})
-        request.user, request.session = GUEST, {}
-        self.assertEqual(json.loads(views.state(request).content)["voice"], {"phase": "ended"})
-        self.assertNotIn("voice", json.loads(self.get("state").content))
-
-    def test_a_popups_command_names_its_job(self):
-        fakes.seed_account()
-        conn = fakes.StaticConnection()
-        connection.set_manager(conn)
-        gen = conn.gen
-        for body in ({"action": "whole", "gen": gen, "job": "j1"},
-                     {"action": "rooms", "segments": [16], "rev": "abc", "gen": gen, "job": "j1"},
-                     {"action": "pause", "gen": gen, "job": "bad id"}, {"action": "pause", "gen": gen, "job": 5}):
-            self.assertEqual(self.post("command", body, user=GUEST).status_code, 400, body)
-        self.assertEqual(conn.commands, [])
-        for action in ("pause", "resume", "home"):
-            response = self.post("command", {"action": action, "gen": gen, "job": "j1"}, user=GUEST)
-            self.assertEqual(json.loads(response.content)["result"], "ok")
-            self.assertEqual(conn.command_kw[-1], {"job": "j1"})
 
     def test_a_page_from_before_a_relink_sends_nothing(self):
         """Relinked to another robot with the very same room ids: the old page's intent is refused."""

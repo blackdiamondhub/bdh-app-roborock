@@ -1,4 +1,4 @@
-"""Slice 2: assistant tools, hub quick actions and voice-started jobs.
+"""Slice 2: assistant tools and hub quick actions.
 
 Every room name here is made up.
 """
@@ -11,8 +11,9 @@ from bdh_sdk import ALL_MODES
 from bdh_sdk.runtime import endpoints
 from bdh_sdk.tools import ToolError, ToolResult
 from django.test import SimpleTestCase
+from django.urls import reverse
 
-from bdh_roborock import connection, homepage, store, ui, voice
+from bdh_roborock import connection, homepage, store, voice
 from bdh_roborock.plugin import spec
 
 from . import fakes
@@ -104,9 +105,6 @@ class VoiceTests(LiveBase, SimpleTestCase):
         super().setUp()
         name_rooms(self.robot, NAMES)
         acts(self.robot)
-        stack = patch.object(voice, "OBSERVE", 2.0)
-        stack.start()
-        self.addCleanup(stack.stop)
 
     def run_tool(self, tool, args=None):
         return voice.run_tool(tool, args or {})
@@ -115,23 +113,22 @@ class VoiceTests(LiveBase, SimpleTestCase):
         self.assertEqual(self.robot.writes, [])
         self.assertEqual(self.channel.mqtt_writes(), [])
 
-    def test_clean_rooms_sends_once_locally_and_pops_up_the_job(self):
+    def test_clean_rooms_sends_once_locally_and_shows_the_main_page(self):
         out = self.run_tool("clean_rooms", {"rooms": "the studio and gallery two", "passes": 2})
         self.assertIsInstance(out, ToolResult)
-        self.assertEqual(out.answer, {"result": "started", "say": "Started cleaning Studio and Gallery 2 twice."})
+        self.assertEqual(out.answer, {"result": "sent",
+                                      "say": "Sent to the robot to clean Studio and Gallery 2 twice."})
         self.assertEqual(self.robot.writes, [("app_segment_clean", [{"segments": [16, 19], "repeat": 2}])])
         self.assertEqual(self.channel.mqtt_writes(), [])
-        job = self.conn.job
-        self.assertEqual((job["segs"], job["by"], job["phase"]), ([16, 19], "voice", "started"))
-        self.assertTrue(out.show.endswith(f"/voice/{job['id']}/"), out.show)
+        self.assertEqual(out.show, reverse("roborock_index"))
         self.assertIsNone(out.open)
 
-    def test_acknowledged_but_not_seen_running_is_sent_not_started(self):
-        self.robot.answer = fakes.FakeRobot.answer.__get__(self.robot)   # acks, never starts
+    def test_whole_home_says_sent_never_started(self):
         out = self.run_tool("clean_home")
-        self.assertEqual(out.answer, {"result": "sent", "say": voice.SAY["sent"]})
-        self.assertEqual(self.conn.job["phase"], "sent")
+        self.assertEqual(out.answer, {"result": "sent", "say": voice.SAY["sent_whole"]})
+        self.assertEqual(out.show, reverse("roborock_index"))
         self.assertEqual(self.sends("app_start"), 1)
+        self.assertNotIn("Started", " ".join(voice.SAY.values()))
 
     def test_ambiguous_room_returns_candidates_and_sends_nothing(self):
         out = self.run_tool("clean_rooms", {"rooms": "gallery"})
@@ -147,24 +144,19 @@ class VoiceTests(LiveBase, SimpleTestCase):
 
     def test_the_full_name_resolves_a_clarification(self):
         out = self.run_tool("clean_rooms", {"rooms": "Gallery 2", "clarifying": True})
-        self.assertEqual(out.answer["result"], "started")
+        self.assertEqual(out.answer["result"], "sent")
         self.assertEqual(self.robot.writes, [("app_segment_clean", [{"segments": [19]}])])
 
-    def test_one_failed_clarification_opens_the_room_list_and_never_loops(self):
+    def test_one_failed_clarification_says_pick_on_the_screen_and_never_loops(self):
         for rooms in ("gallery", "garage"):
             out = self.run_tool("clean_rooms", {"rooms": rooms, "clarifying": True})
-            self.assertIsInstance(out, ToolResult)
-            self.assertEqual(out.answer, {"result": "pick_on_screen", "say": voice.SAY["pick_shown"],
-                                          "say_if_not_opened": voice.SAY["pick_no_screen"]})
-            self.assertIsNone(out.show)
-            self.assertNotIn("voice", out.open)
+            self.assertEqual(out, {"result": "pick_on_screen", "say": voice.SAY["pick"]})
         self.nothing_sent()
 
     def test_two_rooms_with_the_same_name_go_to_the_room_list(self):
         name_rooms(self.robot, {**NAMES, 19: "Gallery 1"})
         out = self.run_tool("clean_rooms", {"rooms": "gallery 1"})
-        self.assertIsInstance(out, ToolResult)
-        self.assertEqual(out.answer["result"], "pick_on_screen")
+        self.assertEqual(out, {"result": "pick_on_screen", "say": voice.SAY["pick"]})
         self.nothing_sent()
 
     def test_unknown_room_lists_every_room_when_there_are_few(self):
@@ -197,7 +189,7 @@ class VoiceTests(LiveBase, SimpleTestCase):
         name_rooms(self.robot, {**NAMES, 16: "Workshop"})
         self.assertEqual(self.run_tool("clean_rooms", {"rooms": "studio"})["result"], "unknown_room")
         out = self.run_tool("clean_rooms", {"rooms": "workshop"})
-        self.assertEqual(out.answer["say"], "Started cleaning Workshop.")
+        self.assertEqual(out.answer["say"], "Sent to the robot to clean Workshop.")
 
     def test_a_rename_between_match_and_send_sends_nothing(self):
         real = voice._Call.binding
@@ -256,16 +248,16 @@ class VoiceTests(LiveBase, SimpleTestCase):
         self.robot.behaviour["app_start"] = "silent"
         with patch.object(voice, "TOOL_BUDGET", 4.5):
             out = self.run_tool("clean_home")
-        self.assertEqual(out, {"result": "not_confirmed", "say": voice.SAY["maybe_start"]})
+        self.assertEqual(out.answer, {"result": "not_confirmed", "say": voice.SAY["maybe_start"]})
+        self.assertEqual(out.show, reverse("roborock_index"))
         self.assertEqual(self.sends("app_start"), 1)
         self.assertEqual(self.channel.mqtt_writes(), [])
 
     def test_pause_resume_and_send_home(self):
         self.cleaning(in_cleaning=3, state=18)
         self.poll()
-        self.assertEqual(self.run_tool("pause"), {"result": "done", "say": voice.SAY["paused"]})
-        self.assertEqual(self.run_tool("resume"), {"result": "done", "say": voice.SAY["resumed"]})
-        self.assertEqual(self.run_tool("send_home"), {"result": "done", "say": voice.SAY["homing"]})
+        for tool in ("pause", "resume", "send_home"):
+            self.assertEqual(self.run_tool(tool), {"result": "sent", "say": voice.SAY["sent"]}, tool)
         self.assertEqual([w for w, _ in self.robot.writes], ["app_pause", "resume_segment_clean", "app_charge"])
         self.assertEqual(self.channel.mqtt_writes(), [])
 
@@ -279,7 +271,7 @@ class VoiceTests(LiveBase, SimpleTestCase):
 
     def test_a_revoked_sign_in_with_a_reachable_robot_still_works(self):
         fakes.seed_account(revoked=int(time.time()))
-        self.assertEqual(self.run_tool("clean_home").answer["result"], "started")
+        self.assertEqual(self.run_tool("clean_home").answer["result"], "sent")
 
     def test_not_set_up(self):
         store.wipe_all()
@@ -307,145 +299,8 @@ class VoiceTests(LiveBase, SimpleTestCase):
                                              "args": {"rooms": "pantry"}})
         self.assertEqual(status, 200)
         envelope = body["result"]["_bdh"]
-        self.assertEqual(envelope["answer"]["say"], "Started cleaning Pantry.")
-        self.assertTrue(envelope["show"].endswith(f"/voice/{self.conn.job['id']}/"))
-
-
-class JobTests(LiveBase, SimpleTestCase):
-    """An acknowledged start is "sent" until a later sample shows it running."""
-
-    def setUp(self):
-        super().setUp()
-        self.t = time.time()
-        self.conn._clock = lambda: self.t
-
-    def tick(self, seconds=1.0):
-        self.t += seconds
-
-    def sample(self, **status):
-        self.robot.status.update(status)
-        self.tick()
-        self.poll()
-
-    def start(self, action="whole"):
-        out = self.conn.command(action, *(([16, 17], self.rev()) if action == "rooms" else ()))
-        self.assertEqual(out["result"], "ok")
-        return out["job"]
-
-    def test_delayed_start_stays_sent_then_started(self):
-        job = self.start()
-        for _ in range(3):
-            self.sample(**DOCKED)
-            self.assertEqual(self.conn.job_phase(job), "sent")
-        self.sample(state=5, in_cleaning=1)
-        self.assertEqual(self.conn.job_phase(job), "started")
-
-    def test_a_reply_to_a_request_sent_before_the_ack_never_counts(self):
-        job = self.start()
-        acked = self.conn.job["acked"]
-        running = dict(self.robot.status, state=5, in_cleaning=1)
-        self.conn._set_status(running, "local", asked=acked - 0.5)
-        self.conn._set_status(running, "local", asked=acked)
-        self.assertEqual(self.conn.job_phase(job), "sent")
-        self.conn._set_status(running, "local", asked=acked + 0.5)
-        self.assertEqual(self.conn.job_phase(job), "started")
-
-    def test_no_start_expires_to_not_confirmed_then_is_forgotten(self):
-        job = self.start()
-        self.tick(connection.START_WAIT + 1)
-        self.sample(**DOCKED)
-        self.assertEqual(self.conn.job_phase(job), "unconfirmed")
-        self.assertEqual(ui.voice_view(self.conn, job, {})["phase"], "unconfirmed")
-        self.tick(connection.JOB_FORGET)
-        self.sample(**DOCKED)
-        self.assertEqual(self.conn.job_phase(job), "ended")
-        self.assertIsNone(self.conn.job)
-
-    def test_a_started_job_ends_as_soon_as_it_stops(self):
-        job = self.start()
-        self.sample(state=5, in_cleaning=1)
-        self.sample(state=10)
-        self.assertEqual(self.conn.job_phase(job), "started")   # paused is still the job
-        self.sample(**DOCKED)
-        self.assertEqual(self.conn.job_phase(job), "ended")
-
-    def test_a_room_job_is_not_started_by_a_full_clean(self):
-        job = self.start("rooms")
-        self.sample(state=5, in_cleaning=1)
-        self.assertEqual(self.conn.job_phase(job), "sent")
-        self.sample(state=18, in_cleaning=3)
-        self.assertEqual(self.conn.job_phase(job), "started")
-
-    def test_a_newer_start_ends_the_old_popups_job(self):
-        old = self.start()
-        new = self.start("rooms")
-        self.assertNotEqual(old, new)
-        self.assertEqual(self.conn.job_phase(old), "ended")
-        self.sample(state=18, in_cleaning=3)
-        self.assertEqual(self.conn.job_phase(new), "started")
-        self.assertEqual(self.conn.job_phase(old), "ended")
-        self.assertEqual(self.conn.command("pause", job=old), {"result": "not_sent", "reason": "job_ended"})
-        self.assertEqual(self.sends("app_pause"), 0)
-        self.assertEqual(self.conn.command("pause", job=new)["result"], "ok")
-
-    def test_a_popup_after_its_job_ended_or_a_relink_sends_nothing(self):
-        job = self.start()
-        self.sample(state=5, in_cleaning=1)
-        self.assertEqual(self.conn.command("pause", gen="another-link", job=job),
-                         {"result": "not_sent", "reason": "relinked"})
-        self.sample(**DOCKED)
-        for action in ("pause", "home", "resume"):
-            self.assertEqual(self.conn.command(action, job=job), {"result": "not_sent", "reason": "job_ended"})
-        self.assertEqual(len(self.robot.writes), 1)   # the start only
-
-    def test_a_job_that_ends_during_the_checks_sends_nothing(self):
-        """Current at entry, ended by the liveness read under the lock: re-checked before the send."""
-        job = self.start()
-        self.sample(state=5, in_cleaning=1)
-        answer = self.robot.answer
-
-        def end_on_liveness(method, params):
-            if method == "get_status":
-                self.conn._end_job()
-            return answer(method, params)
-        self.robot.answer = end_on_liveness
-        self.assertEqual(self.conn.command("pause", job=job), {"result": "not_sent", "reason": "job_ended"})
-        self.assertEqual(self.sends("app_pause"), 0)
-
-    def test_the_popup_can_pause_then_resume_its_own_job(self):
-        job = self.start("rooms")
-        self.sample(state=18, in_cleaning=3)
-        self.assertEqual(self.conn.command("pause", job=job)["result"], "ok")
-        self.sample(state=10)
-        self.assertEqual(self.conn.command("resume", job=job)["result"], "ok")
-        self.assertEqual([w for w, _ in self.robot.writes],
-                         ["app_segment_clean", "app_pause", "resume_segment_clean"])
-
-    def test_voice_page_view(self):
-        out = self.conn.command("rooms", [16, 17], self.rev(), 2, by="voice")
-        job = out["job"]
-        names = {16: "Studio", 17: "Pantry"}
-        self.assertEqual(ui.voice_view(self.conn, job, names),
-                         {"phase": "sent", "what": "Studio + Pantry", "passes": 2, "at": ui.fmt_time(self.t)})
-        self.assertEqual(ui.voice_view(self.conn, "someother", names), {"phase": "ended"})
-        self.sample(state=18, in_cleaning=3)
-        state = ui.build(self.conn, False, voice=job)
-        self.assertEqual(state["voice"]["phase"], "started")
-        self.assertTrue(state["robot"]["voice"])
-        self.assertIn(f"started by voice at {ui.fmt_time(self.t - 1)}", state["robot"]["sub"])
-
-    def test_keep_awake_holds_while_busy_and_releases_at_home(self):
-        calls = []
-        with patch.object(connection, "_background", lambda fn, *a: fn(*a)), \
-                patch.object(connection, "_lifecycle", lambda op, until: calls.append(op)):
-            self.start()
-            self.sample(state=5, in_cleaning=1)
-            self.sample(state=5, in_cleaning=1)
-            self.tick(connection.HOLD_RENEW)
-            self.sample(state=5, in_cleaning=1)
-            self.sample(**DOCKED)
-            self.sample(**DOCKED)
-        self.assertEqual(calls, ["hold", "hold", "release"])
+        self.assertEqual(envelope["answer"]["say"], "Sent to the robot to clean Pantry.")
+        self.assertEqual(envelope["show"], reverse("roborock_index"))
 
 
 class ShortcutTests(LiveBase, SimpleTestCase):
@@ -469,12 +324,12 @@ class ShortcutTests(LiveBase, SimpleTestCase):
         self.assertEqual(self.listed(), [])
 
     def test_a_tap_sends_once_locally(self):
-        self.assertEqual(homepage.run_shortcut("whole"), "Started")
+        self.assertEqual(homepage.run_shortcut("whole"), homepage.SENT)
         self.assertEqual(self.robot.writes, [("app_start", [])])
         self.assertEqual(self.channel.mqtt_writes(), [])
-        self.assertEqual(homepage.run_shortcut("pause"), "Paused")
-        self.assertEqual(homepage.run_shortcut("resume"), "Cleaning again")
-        self.assertEqual(homepage.run_shortcut("home"), "Going home")
+        for action in ("pause", "resume", "home"):
+            self.assertEqual(homepage.run_shortcut(action), homepage.SENT, action)
+        self.assertEqual([w for w, _ in self.robot.writes], ["app_start", "app_pause", "app_start", "app_charge"])
 
     def test_a_stale_tap_is_neutral_and_sends_nothing(self):
         """Listed on an older sample; the fresh one under the lock says it no longer applies."""
@@ -498,11 +353,6 @@ class ShortcutTests(LiveBase, SimpleTestCase):
             homepage.run_shortcut("whole")
         self.assertEqual(self.robot.writes, [])
 
-    def test_acknowledged_but_not_seen_is_sent(self):
-        self.robot.answer = fakes.FakeRobot.answer.__get__(self.robot)
-        self.assertEqual(homepage.run_shortcut("whole"), homepage.SENT)
-        self.assertEqual(self.sends("app_start"), 1)
-
     def test_a_lost_reply_is_not_confirmed_and_sent_once(self):
         self.robot.behaviour["app_start"] = "silent"
         self.assertEqual(homepage.run_shortcut("whole"), homepage.NOT_CONFIRMED)
@@ -518,7 +368,7 @@ class ShortcutTests(LiveBase, SimpleTestCase):
     def test_a_revoked_sign_in_with_a_reachable_robot_still_works(self):
         fakes.seed_account(revoked=int(time.time()))
         self.assertEqual(self.listed(), ["whole"])
-        self.assertEqual(homepage.run_shortcut("whole"), "Started")
+        self.assertEqual(homepage.run_shortcut("whole"), homepage.SENT)
 
     def test_through_the_hub_hooks(self):
         status, body = endpoints.hook(spec, {"hook": "shortcuts"})

@@ -77,13 +77,6 @@ def job(segs, seen=(), now=None, minutes=12):
             "started": time.time() - minutes * 60}
 
 
-def vjob(segs, phase="started", seen=(), now=None, passes=1, minutes=3):
-    """A voice-started job, as the connection tracks it."""
-    out = job(segs, seen, now, minutes)
-    out.update(id="vjob1", phase=phase, by="voice", passes=passes, acked=out["started"])
-    return out
-
-
 @tag("selenium")
 class ScreenTests(StaticLiveServerTestCase):
     @classmethod
@@ -1251,68 +1244,6 @@ class ScreenTests(StaticLiveServerTestCase):
         self.assertNoProblems()
 
 
-    # ---- the voice page (a voice start pops it up on the screen that heard it) --
-
-    def voice(self, name, conn, expect, ready=None):
-        connection.set_manager(conn)
-        self.screens(name, reverse("roborock_voice", args=["vjob1"]), "#rr", expect, ready)
-
-    def banner(self):
-        return self.css(".rr-vbanner").text
-
-    def test_voice_page_screens(self):
-        fakes.seed_account()
-        rooms = [16, 18]
-        self.voice("voice-sent", scene(job=vjob(rooms, phase="sent")), "waiting for the robot")
-        self.assertEqual(self.banner().splitlines()[0], "Sent")
-        self.voice("voice-started", scene(status=status(18, 81, in_cleaning=3, clean_time=240),
-                                          job=vjob(rooms, now=16, passes=2)), "by voice")
-        self.assertEqual(self.banner().splitlines(), ["Started", "Studio + Gallery · 2 passes"])
-        self.assertIn("started by voice at", self.css(".rr-facts").text.lower())
-        self.assertEqual({b.get_attribute("data-act") for b in self.driver.find_elements("css selector", "[data-act]")},
-                         {"pause", "home"})
-        self.voice("voice-paused", scene(status=status(10, 79, in_cleaning=3), job=vjob(rooms, now=16)), "paused")
-        self.assertEqual({b.get_attribute("data-act") for b in self.driver.find_elements("css selector", "[data-act]")},
-                         {"resume", "home"})
-        self.voice("voice-unconfirmed", scene(job=vjob(None, phase="unconfirmed")), "not confirmed")
-        self.assertEqual(self.banner().splitlines(), ["Not confirmed", "Check the robot"])
-        self.voice("voice-ended", scene(status=status(5, 70, in_cleaning=1), job=None), "has ended")
-        self.assertEqual(self.driver.find_elements("css selector", "[data-act]"), [],
-                         "a popup whose job ended controls nothing")
-        self.assertEqual(self.driver.find_elements("css selector", "svg.rr-map, .rr-room"), [])
-        self.night()
-        self.voice("night-voice-started", scene(status=status(18, 81, in_cleaning=3), job=vjob(rooms, now=16)),
-                   "by voice", ready="return document.body.classList.contains('theme-night')")
-        self.assertNoProblems()
-
-    def test_the_main_page_marks_a_voice_start(self):
-        fakes.seed_account()
-        self.app("cleaning-byvoice", scene(status=status(18, 81, in_cleaning=3, clean_time=240),
-                                           job=vjob([16, 18, 19], seen=[16], now=18)), "by voice",
-                 ready="return !!document.querySelector('svg.rr-map')")
-        self.assertIn("started by voice at", self.css(".rr-facts").text.lower())
-        self.app("cleaning-byhand", scene(status=status(18, 81, in_cleaning=3),
-                                          job=dict(vjob([16], now=16), by=None)), "cleaning")
-        self.assertNotIn("by voice", self.css("#rr").text.lower())
-        self.assertNoProblems()
-
-    def test_the_popup_acts_on_its_own_job_only(self):
-        fakes.seed_account()
-        conn = scene(status=status(18, 81, in_cleaning=3), job=vjob([16], now=16))
-        connection.set_manager(conn)
-        self.size(1920, 1080)
-        self.driver.get(self.live_server_url + reverse("roborock_voice", args=["vjob1"]))
-        self.until(lambda d: "Started" in self.banner(), "the started banner")
-        self.tap('[data-act="pause"]')
-        self.until(lambda d: conn.commands, "the pause")
-        self.assertEqual((conn.commands, conn.command_kw), ([("pause", None, None, 1)], [{"job": "vjob1"}]))
-        # A newer start replaces the job: the next poll ends this popup and its controls go.
-        conn.job = dict(conn.job, id="vjob2")
-        self.until(lambda d: "has ended" in self.banner().lower(), "the ended banner")
-        self.assertEqual(self.driver.find_elements("css selector", "[data-act]"), [])
-        self.assertEqual(len(conn.commands), 1)
-
-
 @tag("selenium")
 class NotReadyScreenTests(ScreenTests):
     lan = False
@@ -1349,8 +1280,6 @@ class NotReadyScreenTests(ScreenTests):
     test_a_map_that_arrives_during_a_hold_is_not_hit_tested_until_drawn = None
     test_the_chosen_room_has_a_white_ring_at_every_rotation = test_unnamed_room_chips_are_full_contrast = None
     test_reply_decoding = test_a_contradictory_reply_after_a_real_send_is_not_confirmed = None
-    test_voice_page_screens = test_the_main_page_marks_a_voice_start = None
-    test_the_popup_acts_on_its_own_job_only = None
 
 
 @tag("selenium")
