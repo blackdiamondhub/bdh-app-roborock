@@ -1046,6 +1046,36 @@ class LocalSocketsTests(SimpleTestCase):
             self.assertEqual(sock.fileno(), -1, "the socket was really released")
         self.run_server(body)
 
+    def test_a_new_attempt_first_releases_every_earlier_socket(self):
+        # The library replaces a channel by making a new one; an earlier one it
+        # dropped without closing (its socket draining to a stalled peer) is
+        # released before the new attempt's TCP connect starts.
+        async def body(port, peers):
+            failed = []
+            ledger = connection.LocalSockets(timeout=1.0)
+            ledger.on_fail(lambda: failed.append(1))
+            old = ledger.track(self.Handshake(port, hang=False))
+            await old.connect()
+            transport = old._transport
+            sock = transport.get_extra_info("socket")
+            transport.write(b"x" * (32 << 20))
+            transport.close()                                # draining, not released
+            old._transport, old.is_connected = None, False   # and forgotten by its channel
+            at_connect = []
+
+            class Recording(self.Handshake):
+                async def connect(inner):
+                    at_connect.append(sock.fileno())         # the old socket, as TCP starts
+                    await super().connect()
+
+            new = ledger.track(Recording(port, hang=False))
+            await new.connect()
+            self.assertEqual(at_connect, [-1], "released before the new attempt opened TCP")
+            self.assertTrue(new.is_connected)
+            self.assertEqual(failed, [])
+            self.assertTrue(await ledger.close_all(1.0))
+        self.run_server(body)
+
     def test_a_connect_still_in_flight_is_unproven(self):
         # Nothing is open yet when close_all looks, but the connect would open
         # a socket right after: that can't count as closed.
