@@ -623,6 +623,44 @@ class MapTapTests(LiveBase, SimpleTestCase):
         self.assertEqual((data["match"], data["key"]), ("ok", key), "the older drawing until it is fetched again")
         self.assertEqual(self.conn.command("rooms", [16], self.rev())["result"], "ok")
 
+    def test_a_name_the_robot_drops_is_unnamed_never_a_cached_or_cloud_one(self):
+        self.rebind_and_fetch()
+        self.listed(s16=("9001", ""))                    # the robot no longer names it
+        self.assertTrue(self.conn.call(self.conn.refresh_binding(), 5))
+        self.assertEqual(self.conn.room_names.get("9001"), "Studio", "the cache still has the old name")
+        state = self.build()
+        self.assertTrue(state["rooms_ok"])
+        names = [r["name"] for r in state["rooms"]]
+        self.assertNotIn("Studio", names)
+        chip = next(r for r in state["rooms"] if r["seg"] == 16)
+        self.assertEqual((chip["name"], chip["unnamed"]), ("Unnamed room 1", True))
+        self.conn.touch()
+        fakes.wait_for(lambda: self.conn.map_snapshot().bind == self.rev(), what="a drawing under the new binding")
+        drawn = {r["seg"]: r["name"] for r in ui.map_json(self.conn)["rooms"]}
+        self.assertEqual(drawn[16], "Unnamed room 1")
+
+    def test_no_cloud_room_calls_while_the_sign_in_is_fine(self):
+        self.conn.touch()
+        time.sleep(0.3)
+        self.assertEqual(self.conn.fake_cloud_rooms, [])
+
+    def test_a_doubted_sign_in_is_settled_without_touching_names(self):
+        from bdh_roborock import signin
+
+        calls = []
+
+        async def cloud(_robot, _user_data):
+            calls.append(1)
+            return {"9001": "Cloud only"}
+
+        self.conn._rooms_factory = cloud
+        signin.mark_checking()
+        self.conn.call(self.conn._check_account({}), 5)
+        self.assertEqual(len(calls), 1)
+        self.assertFalse(store.account().get("checking"))
+        self.assertNotIn("Cloud only", self.conn.room_names.values())
+        self.assertNotIn("Cloud only", [r["name"] for r in self.build()["rooms"]])
+
     def test_map_id_is_cached_and_survives_a_new_connection(self):
         map_id = self.conn.map_id
         self.assertRegex(map_id, r"^[0-9a-f]{16}$")

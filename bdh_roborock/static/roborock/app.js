@@ -59,6 +59,10 @@
 
   /* ── state ── */
   var S = null, MAP = null, mapKey = null, mapSeq = 0, mapWant = null;
+  // drawnMap: the drawing the SVG on screen was built from. MAP may move on
+  // while a re-render is held back (a hold in progress); taps, hit tests and
+  // resizes use only what is drawn.
+  var drawnMap = null;
   // selRev: the room binding the current selection was made on. If the server's
   // binding changes, the selection is dropped rather than sent against new ids.
   var sel = {}, selRev = null, whole = false, passes = 1, holding = false;
@@ -140,23 +144,23 @@
   }
   function land() { return rot === 90 || rot === 270; }
   function rp(x, y) {   // a drawing point -> its point in the turned view
-    var M = MAP;
+    var M = drawnMap;
     if (rot === 90) return [M.h - y, x];
     if (rot === 180) return [M.w - x, M.h - y];
     if (rot === 270) return [y, M.w - x];
     return [x, y];
   }
   function rgTransform() {
-    var M = MAP;
+    var M = drawnMap;
     if (rot === 90) return 'translate(' + M.h + ' 0) rotate(90)';
     if (rot === 180) return 'translate(' + M.w + ' ' + M.h + ') rotate(180)';
     if (rot === 270) return 'translate(0 ' + M.w + ') rotate(270)';
     return '';
   }
-  function mapDrawn() { return !!(S.map && S.map.available && MAP && !MAP.off); }
-  function unmatched() { return !!(MAP && MAP.match === 'unmatched'); }
+  function mapDrawn() { return !!(S.map && S.map.available && drawnMap && !drawnMap.off); }
+  function unmatched() { return !!(drawnMap && drawnMap.match === 'unmatched'); }
   function tapOK() {
-    return !!(MAP && !MAP.off && MAP.match === 'ok' && MAP.bind && MAP.bind === S.rev && MAP.bind === drawnRev &&
+    return !!(MAP && MAP === drawnMap && !MAP.off && MAP.match === 'ok' && MAP.bind && MAP.bind === S.rev && MAP.bind === drawnRev &&
       MAP.gen === S.gen && MAP.gen === drawnGen && S.rooms_ok);
   }
   function tappable() { return tapOK() && !roomsLocked(); }
@@ -172,7 +176,7 @@
   function discs() {   // rooms too small to hit get a 48 px disc at their label point (view coords)
     var s = screenScale(), out = [];
     if (!tappable()) return out;
-    MAP.rooms.forEach(function (room) {
+    drawnMap.rooms.forEach(function (room) {
       if (!room.tap || room.kind !== 'room') return;
       var b = room.box, bw = (b[2] - b[0]) * s, bh = (b[3] - b[1]) * s;
       if (bw >= 48 && bh >= 48) return;
@@ -182,7 +186,7 @@
     return out;
   }
   function mapSvg() {
-    var M = MAP, r = S.robot || {}, job = S.job, s = screenScale(), un = unmatched(), canTap = tappable();
+    var M = drawnMap, r = S.robot || {}, job = S.job, s = screenScale(), un = unmatched(), canTap = tappable();
     var anySel = !whole && Object.keys(sel).length > 0;
     var tags = {};
     if (job && job.rooms) job.rooms.forEach(function (c) { tags[c.seg] = c.tag; });
@@ -192,7 +196,12 @@
       '" viewBox="0 0 ' + vw + ' ' + vh + '" data-rot="' + rot + '" role="group" aria-label="Map' + (rot ? ', turned ' + rot + ' degrees' : '') + '">';
     // Not a room: flat grey with a fine hatch (never a status colour).
     h += '<defs><pattern id="rr-hatch" width="' + (8 / s) + '" height="' + (8 / s) + '" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">' +
-      '<rect width="' + (8 / s) + '" height="' + (8 / s) + '" fill="#3a404a"/><rect width="' + (2 / s) + '" height="' + (8 / s) + '" fill="#4d5562"/></pattern></defs>';
+      '<rect width="' + (8 / s) + '" height="' + (8 / s) + '" fill="#3a404a"/><rect width="' + (2 / s) + '" height="' + (8 / s) + '" fill="#4d5562"/></pattern>' +
+      // The chosen rooms' ring: about 3 screen px, whatever the zoom.
+      '<filter id="rr-selo" x="-50%" y="-50%" width="200%" height="200%"><feMorphology in="SourceAlpha" operator="dilate" radius="' + (3 / s) + '" result="m"/>' +
+      // The copies are see-through at night: the ring is solid either way.
+      '<feComponentTransfer in="m" result="d"><feFuncA type="linear" slope="4"/></feComponentTransfer>' +
+      '<feFlood class="selo-c"/><feComposite in2="d" operator="in" result="ring"/><feMerge><feMergeNode in="ring"/><feMergeNode in="SourceGraphic"/></feMerge></filter></defs>';
     h += '<g class="rr-draw" transform="' + rgTransform() + '">';
     if (M.floor) h += '<path class="floor" d="' + M.floor + '"/>';
     if (M.grey) h += '<path class="grey" d="' + M.grey + '"/>';
@@ -204,6 +213,7 @@
         (room.name && !area ? '<title>' + esc(room.name) + '</title>' : '') + '</path>';
     });
     if (M.walls) h += '<path class="walls" d="' + M.walls + '" pointer-events="none"/>';
+    h += '<g class="selo" filter="url(#rr-selo)">' + selOutline() + '</g>';
     h += '</g>';
     discs().forEach(function (c) {
       h += '<circle class="hit" data-seg="' + c.room.seg + '" cx="' + c.x + '" cy="' + c.y + '" r="' + c.r + '"/>';
@@ -234,24 +244,34 @@
         h += '<text class="' + cls + '" data-seg="' + room.seg + '" x="' + q[0] + '" y="' + (q[1] + f * 0.35) + '" style="font-size:' + f + 'px;stroke-width:' + (2.6 / s) + 'px">' + esc(room.name) + '</text>';
       });
     }
-    var k = 1.5 / s;   // markers keep a constant on-screen size
-    if (M.dock) {
-      var dq = rp(M.dock[0], M.dock[1]);
-      h += '<g class="dock" pointer-events="none" transform="translate(' + dq[0] + ' ' + dq[1] + ') scale(' + k + ')"><rect x="-6" y="-3" width="12" height="6" rx="2" fill="#0B0D10" stroke="#fff" stroke-width="1.2"/></g>';
+    // Markers keep a constant on-screen size and stay upright (they sit
+    // outside the turned drawing). The dock is drawn as the legend shows it;
+    // a docked robot sits just above it so both stay visible.
+    var k = 1.5 / s, dq = M.dock ? rp(M.dock[0], M.dock[1]) : null;
+    if (dq) {
+      h += '<g class="dock" pointer-events="none" transform="translate(' + dq[0] + ' ' + dq[1] + ') scale(' + k + ')"><rect x="-9" y="-5.5" width="18" height="11" rx="3" fill="#0B0D10" stroke="#fff" stroke-width="1.8"/></g>';
     }
     if (at) {
-      var p = rp(at[0], at[1]);
-      h += '<g class="robot" transform="translate(' + p[0] + ' ' + p[1] + ') scale(' + k + ')">' +
+      var p = r.docked && dq ? [dq[0], dq[1] - 14.5 * k] : rp(at[0], at[1]);
+      h += '<g class="robot" pointer-events="none" transform="translate(' + p[0] + ' ' + p[1] + ') scale(' + k + ')">' +
         (r.tone === 'bad' ? '<circle r="13" fill="#b91c1c" opacity=".35"/>' : '') +
         '<circle r="7.5" fill="#fff" stroke="#0B0D10" stroke-width="1.5"/><circle r="2.6" cy="-2" fill="none" stroke="#0B0D10" stroke-width="1.3"/></g>';
     }
     return h + '</svg>';
   }
+  // Copies of the chosen rooms, drawn over the walls inside the ring filter.
+  function selOutline() {
+    var M = drawnMap;
+    if (!M || M.off || S.job || unmatched()) return '';
+    return M.rooms.filter(function (room) { return room.kind !== 'area' && (whole || sel[room.seg]); }).map(function (room) {
+      return '<path data-seg="' + room.seg + '" fill="' + esc(room.color) + '" d="' + room.d + '"/>';
+    }).join('');
+  }
   // Redraw the map at its measured size (labels and tap discs are sized in screen px).
   function fitMap() {
     var svg = document.querySelector('.rr-map');
     if (!svg || !mapDrawn()) return;
-    var box = svg.getBoundingClientRect(), vw = land() ? MAP.h : MAP.w, vh = land() ? MAP.w : MAP.h;
+    var box = svg.getBoundingClientRect(), vw = land() ? drawnMap.h : drawnMap.w, vh = land() ? drawnMap.w : drawnMap.h;
     var sc = Math.min(box.width / vw, box.height / vh);
     if (!sc || Math.abs(sc - mapScale) < 0.01) return;
     mapScale = sc;
@@ -264,11 +284,12 @@
   // disc covers the point. Returns the map room or null.
   function hitAt(clientX, clientY) {
     var svg = document.querySelector('.rr-map'), g = svg && svg.querySelector('.rr-draw');
-    if (!svg || !g || !MAP || MAP.off) return null;
+    var M = drawnMap;
+    if (!svg || !g || !M || M.off) return null;
     var pt = svg.createSVGPoint(); pt.x = clientX; pt.y = clientY;
     var d = pt.matrixTransform(g.getScreenCTM().inverse()), v = pt.matrixTransform(svg.getScreenCTM().inverse());
-    for (var i = 0; i < MAP.rooms.length; i++) {
-      var room = MAP.rooms[i], rects = room._rects || (room._rects = rectsOf(room.d));
+    for (var i = 0; i < M.rooms.length; i++) {
+      var room = M.rooms[i], rects = room._rects || (room._rects = rectsOf(room.d));
       for (var j = 0; j < rects.length; j++) {
         var q = rects[j];
         if (d.x >= q[0] && d.x < q[0] + q[2] && d.y >= q[1] && d.y < q[1] + q[3]) return room;
@@ -297,18 +318,23 @@
     var b = document.querySelector('[data-rotate]'); if (b) b.focus();
     var lv = document.getElementById('rot-live'); if (lv) lv.textContent = rot ? 'Map turned ' + rot + ' degrees' : 'Map back to its usual way up';
   }
-  // Fetch the drawing when its key changes. Replies are numbered: one that
-  // arrives after a newer request, or for a key that's no longer current,
-  // is dropped.
+  // Fetch the drawing when its key or the link changes (a restart or
+  // idle-stop mints a new link for the very same drawing, and a drawing
+  // checked for the old link never enables taps). Replies are numbered: one
+  // that arrives after a newer request, or for a key or link that's no longer
+  // current, is dropped.
+  function mapWanted() { return S.gen + '|' + S.map.rev; }
   function loadMap() {
     if (!S.map || !S.map.available) { if (MAP && !MAP.off) { MAP = null; mapKey = null; } return; }
-    if (S.map.rev === mapKey || S.map.rev === mapWant) return;
-    var seq = ++mapSeq; mapWant = S.map.rev;
+    var want = mapWanted();
+    if (want === mapKey || want === mapWant) return;
+    var seq = ++mapSeq; mapWant = want;
     fetch(URLS.map, {credentials: 'same-origin'}).then(function (r) { return r.json(); }).then(function (m) {
       if (seq !== mapSeq) return;
       mapWant = null;
-      if (m.key !== S.map.rev) return;   // the map moved on while this was in flight; the next poll asks again
-      MAP = m.off ? {off: m.off} : m; mapKey = m.key; mapScale = 0; render(true);
+      // The map or the link moved on while this was in flight; the next poll asks again.
+      if (!S.map || want !== mapWanted() || m.key !== S.map.rev || (!m.off && m.gen !== S.gen)) return;
+      MAP = m.off ? {off: m.off} : m; mapKey = want; mapScale = 0; render(true);
     }).catch(function () { if (seq === mapSeq) mapWant = null; });
   }
 
@@ -407,21 +433,21 @@
       (drawn && tappable() ? '<span class="hint">' + (phoneMQ.matches ? 'Tap rooms to choose' : 'Tap rooms on the map too') + '</span>' : '') +
       (drawn ? '<button type="button" class="rr-rotbtn" data-rotate aria-label="Rotate map a quarter turn" title="Rotate map">' + IC.rotate + '<span>Rotate</span></button>' : '') +
       '</div>';
-    if (!S.map || !S.map.available || !MAP || MAP.off) {
-      var loading = S.map && S.map.available && !MAP;
-      var off = MAP && MAP.off === 'unsupported'
+    if (!S.map || !S.map.available || !drawnMap || drawnMap.off) {
+      var loading = S.map && S.map.available && !drawnMap;
+      var off = drawnMap && drawnMap.off === 'unsupported'
         ? '<b>This map can\'t be drawn here</b><span>Choose rooms from the list.</span>'
         : '<b>Map unavailable</b><span>It comes back when Roborock\'s cloud answers.</span>';
       return h + '<div class="rr-mapwrap">' + (loading ? '<div class="rr-skel rr-skmap"></div>' :
         '<div class="rr-mapoff">' + IC.mapoff + off + '</div>') + '</div></section>';
     }
     var stale = S.map.stale || r.stale, un = unmatched();
-    var areas = !un && MAP.rooms.some(function (room) { return room.kind === 'area'; });
+    var areas = !un && drawnMap.rooms.some(function (room) { return room.kind === 'area'; });
     h += (un ? '<div class="rr-note small rr-mapnote">' + IC.info + '<div>This map doesn\'t match the robot\'s rooms right now, so it can\'t be tapped. Choose rooms from the list.</div></div>' : '') +
       '<div class="rr-mapwrap">' + mapSvg() +
       (stale ? '<div class="rr-mapstale">' + IC.clock + 'Map from ' + esc(S.map.at) + (r.unreach || S.reauth ? ' · Not updating' : '') + '</div>' : '') + '</div>' +
       '<div class="rr-legend"><span><svg viewBox="0 0 20 20"><circle cx="10" cy="10" r="7" fill="#fff" stroke="#0B0D10" stroke-width="1.5"/></svg>Robot</span>' +
-      '<span><svg viewBox="0 0 20 20"><rect x="3" y="6" width="14" height="8" rx="2" fill="none" stroke="#fff" stroke-width="1.6"/></svg>Dock</span>' +
+      '<span><svg viewBox="0 0 20 20"><rect x="3" y="5.5" width="14" height="9" rx="2.5" fill="#0B0D10" stroke="#fff" stroke-width="1.6"/></svg>Dock</span>' +
       (areas ? '<span><svg viewBox="0 0 20 20"><defs><pattern id="lg-h" width="5" height="5" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="5" height="5" fill="#3a404a"/><rect width="1.4" height="5" fill="#5d6675"/></pattern></defs><rect x="2" y="2" width="16" height="16" rx="3" fill="url(#lg-h)"/></svg>Not a room</span>' : '') +
       '</div><div class="rr-sr" aria-live="polite" id="rot-live"></div></section>';
     return h;
@@ -468,7 +494,7 @@
     // What the controls on screen were drawn for. S may move on while a
     // re-render is held back (a hold in progress); every control acts only
     // for the link and room binding it was drawn with.
-    drawnGen = S.gen; drawnRev = S.rev;
+    drawnGen = S.gen; drawnRev = S.rev; drawnMap = MAP;
     var main = document.getElementById('rr-main'), scroll = main.firstElementChild ? main.firstElementChild.scrollTop : 0;
     main.innerHTML = view();
     if (main.firstElementChild) main.firstElementChild.scrollTop = scroll;
@@ -492,6 +518,7 @@
     if (svg && !S.job) {
       svg.classList.toggle('has-sel', !whole && Object.keys(sel).length > 0);
       svg.querySelectorAll('.room:not(.unbound)').forEach(function (p) { p.classList.toggle('sel', !!(sel[p.dataset.seg] || whole)); });
+      var ring = svg.querySelector('.selo'); if (ring) ring.innerHTML = selOutline();
     }
     var w = document.querySelector('[data-whole]'); if (w) { w.classList.toggle('on', whole); w.setAttribute('aria-pressed', whole); }
     document.querySelectorAll('[data-pass]').forEach(function (b) { b.disabled = locked() || whole; });
@@ -536,7 +563,8 @@
   window.bdhRoborock = {decode: decode, outcome: outcome,
     // For the page tests: which room a screen point resolves to, and whether taps are live.
     hitAt: function (x, y) { var room = hitAt(x, y); return room ? room.seg : null; },
-    tapOK: function () { return tapOK(); }, rotation: function () { return rot; }};
+    tapOK: function () { return tapOK(); }, rotation: function () { return rot; },
+    mapCurrent: function () { return !!MAP && MAP === drawnMap; }};
   // The intent captured when the current hold started (see intent()).
   var held = null;
   function wire() {
@@ -592,10 +620,15 @@
   }
 
   /* ── polling ── */
-  var timer = null, seenGen, drawnGen, drawnRev;
+  // State replies are numbered too: a reply that arrives after a newer
+  // request was sent is dropped (it could bring back taps or rooms the newer
+  // one took away), and only the newest request schedules the next poll.
+  var timer = null, seenGen, drawnGen, drawnRev, stateSeq = 0;
   function poll(now) {
     clearTimeout(timer);
+    var seq = ++stateSeq;
     fetch(URLS.state, {credentials: 'same-origin'}).then(function (r) { return r.json(); }).then(function (s) {
+      if (seq !== stateSeq) return;
       var relinked = seenGen !== undefined && s.gen !== seenGen;
       S = s; seenGen = S.gen;
       if (relinked) {
@@ -613,7 +646,7 @@
       } else render(false);
       loadMap();
     }).catch(function () {}).then(function () {
-      timer = setTimeout(poll, document.hidden ? POLL * 10 : POLL);
+      if (seq === stateSeq) timer = setTimeout(poll, document.hidden ? POLL * 10 : POLL);
     });
   }
   document.addEventListener('visibilitychange', function () { if (!document.hidden) poll(true); });

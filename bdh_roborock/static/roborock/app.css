@@ -96,15 +96,20 @@ body.theme-night .rr-btn.pri{background:#2a211a;color:#ffcf9e;box-shadow:inset 0
 .rr-skroom{height:72px;border-radius:18px}
 .rr-map .room{cursor:pointer;transition:opacity .15s}
 .rr-map.has-sel .room:not(.sel){opacity:.35}
-.rr-map .room.sel{stroke:#fff;paint-order:stroke}
-body.theme-night .rr-map .room.sel{stroke:#fff3e0}
+/* The chosen rooms' outline: a copy of each chosen room drawn over the walls
+   with a white ring around it (an SVG dilate filter, so it follows the room's
+   real edge at every rotation). Warm white at night. */
+.rr-map .selo{pointer-events:none}
+.rr-map .selo-c{flood-color:#fff}
+body.theme-night .rr-map .selo-c{flood-color:#fff3e0}
+body.theme-night .rr-map .selo path{fill-opacity:.68}
 /* Night: dim the room colours so the map doesn't glare in a dark room. */
 body.theme-night .rr-map .room{fill-opacity:.68}
 .rr-map .room.done{opacity:.55}
 .rr-map .room.now{stroke:#fff;paint-order:stroke;opacity:1}
 .rr-map.locked .room{cursor:default}
 .rr-map text{font:600 9px system-ui,"Segoe UI",Roboto,Arial,sans-serif;fill:#fff;stroke:rgba(8,10,14,.85);paint-order:stroke;stroke-linejoin:round;text-anchor:middle;pointer-events:none}
-.rr-map text.un{font-style:italic;fill:#e6ebf2}
+.rr-map text.un{font-style:italic;fill:#fff}
 .rr-map .robot{pointer-events:none}
 .rr-mapstale{position:absolute;left:8px;bottom:8px;display:flex;align-items:center;gap:8px;background:rgba(16,20,28,.9);border-radius:12px;padding:8px 14px;font-size:18px}
 .rr-mapstale svg{width:18px;height:18px}
@@ -126,7 +131,7 @@ body.theme-night .rr-map .room{fill-opacity:.68}
 body.theme-night .rr-room.sel{background:#3a2a1a}
 .rr-room.sel .ck{background:var(--acc);border-color:var(--acc);color:#fff}
 body.theme-night .rr-room.sel .ck{color:#2a1a08}
-.rr-room.un .nm{font-style:italic;font-weight:500;color:var(--t2)}
+.rr-room.un .nm{font-style:italic}
 .rr-room:disabled,.rr-room[aria-disabled="true"]{cursor:default}
 .rr-core .rr-room[aria-disabled="true"]:not(.job){opacity:.5}
 .rr-room .tag{font-size:16px;font-weight:700;padding:4px 10px;border-radius:999px;flex:none;display:inline-flex;gap:6px;align-items:center}

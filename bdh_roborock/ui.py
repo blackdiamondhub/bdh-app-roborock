@@ -10,8 +10,11 @@ import time
 
 from . import connection, masks, store
 
-COLORS = {1: "#f0b27a", 2: "#85c1e9", 3: "#d98880", 4: "#3498db", 5: "#cd6155", 6: "#f39c12",
-          7: "#58d68d", 8: "#f5b041", 9: "#fcd451", 10: "#48c9b0", 11: "#5499c7", 12: "#c39bd3"}
+# Room colours: consecutive entries come from different hue families (blue,
+# orange, green, purple, yellow, red, teal, ...), so rooms with neighbouring
+# segment ids never share a family; a family comes back at least six entries later.
+COLORS = {1: "#3498db", 2: "#f39c12", 3: "#58d68d", 4: "#c39bd3", 5: "#fcd451", 6: "#cd6155",
+          7: "#48c9b0", 8: "#b08968", 9: "#85c1e9", 10: "#e59866", 11: "#82e0aa", 12: "#e8a0bf"}
 
 CLEANING = {5, 11, 17, 18, 26, 34, 6301, 6302, 6303, 6304, 6305, 6306, 6307, 6308, 6309}
 RETURNING = {6, 15, 6310}
@@ -102,10 +105,29 @@ def rooms(conn, view=None, mapping=None, room_names=None):
 
 
 def names_for(room_names, binding):
-    """Room names: the robot's own (from the binding) over the cached/cloud ones."""
-    if binding is None or not binding.names:
+    """Room names for the chips.
+
+    On a fresh binding (chips can be chosen) only the robot's own names count:
+    a room it gives no name becomes "Unnamed room N", never a cached or cloud
+    label. Without one the chips are display-only and the cached names show.
+    """
+    if binding is None:
         return room_names
-    return {**room_names, **binding.names}
+    return dict(binding.names or {})
+
+
+def drawn_areas(conn, now=None):
+    """How many "Unnamed area"s the map really shows (0 unless the drawing is verified).
+
+    A robot "not a room" entry with no pixels on the drawing doesn't count.
+    """
+    now = time.time() if now is None else now
+    snap, binding = conn.map_snapshot(), conn.binding
+    bound = is_bound(conn, binding, now)
+    view = conn.map_view(snap)
+    if match(conn, snap, view, binding, bound) != "ok":
+        return 0
+    return len(binding.areas & set(view.rooms))
 
 
 def match(conn, snap, view, binding, bound):

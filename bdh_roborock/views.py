@@ -103,7 +103,7 @@ def _settings_state(now=None):
                    email=account.get("email"), robot=robot["device"].get("name"),
                    model=robot["product"].get("name"), link=link,
                    rooms=sum(1 for iot in conn.mapping.values() if str(iot) != connection.PLACEHOLDER) or None,
-                   areas=len(conn.binding.areas) if conn.binding is not None else 0,
+                   areas=ui.drawn_areas(conn, now),
                    map_at=ui.fmt_time(conn.map_at),
                    map_ok=conn.map_view() is not None, last_heard=ui.fmt_time(conn.status_at),
                    since_text=ui.fmt_day(account.get("since")))

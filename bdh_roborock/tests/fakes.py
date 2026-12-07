@@ -345,6 +345,7 @@ def fake_connection(robot=None, local=True, names=None):
     """A real :class:`connection.Connection` wired to a fake robot."""
     robot = robot or FakeRobot()
     channels = []
+    cloud_rooms = []
 
     async def factory(_robot, _user_data, _hook):
         channel = FakeChannel(robot, local=local)
@@ -352,11 +353,13 @@ def fake_connection(robot=None, local=True, names=None):
         return channel, _noop, channel.sockets
 
     async def rooms(_robot, _user_data):
+        cloud_rooms.append(time.time())
         return dict(names if names is not None else ROOM_NAMES)
 
     conn = connection.Connection(channel_factory=factory, rooms_factory=rooms)
     conn.fake_robot = robot
     conn.fake_channels = channels
+    conn.fake_cloud_rooms = cloud_rooms   # every cloud get_rooms call
     return conn
 
 

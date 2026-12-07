@@ -1121,7 +1121,7 @@ class Connection:
                         last_map = now - (MAP_REFRESH_IDLE - 20)
                 if now - last_names > 3600:
                     last_names = now
-                    await self._refresh_names(user_data)
+                    await self._check_account(user_data)
             active = self._clock() - self.viewer_at < VIEWER_TTL
             self._wake.clear()
             try:
@@ -1316,26 +1316,28 @@ class Connection:
         self._map = NO_DRAWING
         self.map_error = reason
 
-    async def _refresh_names(self, user_data):
+    async def _check_account(self, user_data):
+        """Settle a doubted sign-in (MQTT said "not authorised", or it was revoked).
+
+        Only then does it ask the cloud anything, and the answer is used for
+        the sign-in state alone: room names come from the robot, never from
+        here (a cloud label must not reach a chip that can be chosen).
+        """
         from roborock.exceptions import RoborockInvalidCredentials
 
+        account = store.account() or {}
+        if not (account.get("checking") or account.get("revoked")):
+            return
         try:
-            names = await asyncio.wait_for(self._rooms_factory(self.robot, user_data), 15)
+            await asyncio.wait_for(self._rooms_factory(self.robot, user_data), 15)
         except RoborockInvalidCredentials:
             if not self.closed:
                 signin.mark_revoked()
             return
         except Exception:  # noqa: BLE001
             return
-        if self.closed:
-            return
-        signin.mark_ok()
-        if names:
-            self.room_names = {**self.room_names, **names}   # replaced, never edited in place
-            try:
-                store.update_cache(store.duid_hash(self.robot["device"]["duid"]), rooms=self.room_names)
-            except (OSError, ValueError):
-                pass
+        if not self.closed:
+            signin.mark_ok()
 
     def map_view(self, snap=None):
         """The parsed map for one drawing (parsed once per map revision).
