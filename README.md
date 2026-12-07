@@ -50,8 +50,14 @@ Voice tools and shortcuts (slice 2), the maintenance and routines tabs
 
 ## Develop and test
 
-Use builder.mi, not a production hub. CI (`app-ci@v0`) runs the tests inside
-the real hub, plus a Selenium job. To run them by hand in a hub checkout:
+Use builder.mi, not a production hub. CI (`app-ci@v0.65.0b3`) runs the tests inside
+the real hub, plus a Selenium job.
+
+TODO: `ci.yml` and `release.yml` call the SDK workflows at `@v0.65.0b3` with
+`sdk_ref: v0.65.0b3`, because hub main needs SDK 0.65. Go back to `@v0` (and
+drop `sdk_ref`) once 0.65.0 is final.
+
+To run the tests by hand in a hub checkout:
 
 ```sh
 pip install -r requirements.txt bdh-sdk-wheel -e /path/to/bdh-app-roborock
