@@ -379,6 +379,26 @@ class BindingTests(LiveBase, SimpleTestCase):
         self.assertTrue(state["rooms_ok"])
         self.assertIsNotNone(state["rev"])
 
+    def test_actionable_labels_come_from_the_binding_they_are_sent_with(self):
+        # The poll loop publishes a new binding: same segment ids, rooms
+        # swapped. Force the in-between state a request can see (one of
+        # binding / mapping already new, the other still old): the chips that
+        # can be chosen must be labelled from the binding whose rev they carry.
+        old = dict(self.conn.binding.mapping)
+        swapped = dict(old)
+        swapped[16], swapped[17] = old[17], old[16]
+        names = self.conn.room_names
+        for binding_map, display_map in ((swapped, old), (old, swapped)):
+            self.conn.binding = dataclasses.replace(self.conn.binding, mapping=binding_map)
+            self.conn.mapping = dict(display_map)
+            state = self.build()
+            self.assertTrue(state["rooms_ok"])
+            self.assertEqual(state["rev"], connection.topology(fakes.MAP_INDEX, binding_map))
+            chips = {r["seg"]: r["name"] for r in state["rooms"]}
+            self.assertEqual(chips[16], names[binding_map[16]])
+            self.assertEqual(chips[17], names[binding_map[17]])
+        self.assertNotEqual(names[old[16]], names[old[17]], "the test needs two different names")
+
     def test_two_floors_disable_rooms_but_not_whole_home(self):
         self.robot.floors = 2
         self.assertFalse(self.conn.call(self.conn.refresh_binding(), 5))
@@ -617,6 +637,76 @@ class StartupTests(fakes.Base, SimpleTestCase):
         self.assertEqual(log["cancelled"], ["subscribe"])
         self.assertEqual(log["closed"], 1)
         self.assert_stopped(conn, loop, thread)
+
+    def unclean(self, closer_kind):
+        """A started connection whose transport close fails (``raise``) or hangs (``hang``)."""
+        fakes.seed_account()
+        conn = fakes.fake_connection()
+        connection.set_manager(conn)
+        fakes.ready(conn)
+        attempts = {"n": 0, "heal": threading.Event()}
+
+        async def closer():
+            attempts["n"] += 1
+            if attempts["heal"].is_set():
+                return
+            if closer_kind == "raise":
+                raise OSError("close failed")
+            await asyncio.sleep(3600)
+        conn._closer = closer
+        loop, thread = conn._loop, conn._thread
+        self.addCleanup(lambda: conn._stop_loop(loop, thread))
+        return conn, attempts, loop, thread
+
+    def assert_unclean_then_recovers(self, closer_kind):
+        with patch.object(connection, "CLOSE_TIMEOUT", 0.3), \
+                patch.object(connection, "RECOVER_DELAYS", (0.2,) * 4), \
+                patch.object(connection, "RECOVER_EVERY", 0.2):
+            conn, attempts, loop, thread = self.unclean(closer_kind)
+            with connection.account_change():
+                store.wipe_all()                       # sign-out still clears credentials
+            self.assertIsNone(store.account())
+            self.assertFalse(conn.quiesced, "a failed transport close is not a clean teardown")
+            self.assertFalse(conn.transport_clean)
+            self.assertTrue(connection.writes_blocked())
+            # Admission reopened for reads, but no write goes out from any connection.
+            fakes.seed_account()
+            new = fakes.fake_connection()
+            connection.set_manager(new)
+            fakes.ready(new)
+            fakes.wait_for(lambda: attempts["n"] >= 3, what="close retried")
+            self.assertTrue(connection.writes_blocked(), "still blocked while the close keeps failing")
+            self.assertEqual(new.command("whole"), {"result": "not_sent", "reason": "recovering"})
+            self.assertEqual(new.command("rooms", [16], new.binding.rev),
+                             {"result": "not_sent", "reason": "recovering"})
+            self.assertEqual(new.fake_robot.writes, [])
+            self.assertEqual(new.fake_channels[0].mqtt_writes(), [])
+            # The close finally succeeds: the old loop stops and writes are allowed again.
+            attempts["heal"].set()
+            fakes.wait_for(lambda: not connection.writes_blocked(), what="recovered")
+            self.assertTrue(conn.quiesced)
+            self.assertTrue(conn.transport_clean)
+            fakes.wait_for(lambda: not thread.is_alive(), what="old loop stopped")
+            self.assertTrue(loop.is_closed())
+            self.assertEqual(new.command("whole")["result"], "ok")
+
+    def test_a_failing_transport_close_keeps_writes_blocked_until_it_succeeds(self):
+        self.assert_unclean_then_recovers("raise")
+
+    def test_a_hanging_transport_close_keeps_writes_blocked_until_it_succeeds(self):
+        self.assert_unclean_then_recovers("hang")
+
+    def test_close_reports_a_failed_transport_close(self):
+        with patch.object(connection, "CLOSE_TIMEOUT", 0.3), \
+                patch.object(connection, "RECOVER_DELAYS", (3600.0,)):
+            for kind in ("raise", "hang"):
+                connection.set_manager(None)
+                conn, _attempts, _loop, _thread = self.unclean(kind)
+                self.assertFalse(conn.close(), kind)
+                self.assertFalse(conn.quiesced, kind)
+                self.assertTrue(connection.writes_blocked(), kind)
+                with connection._manager_lock:
+                    connection._unsafe.clear()
 
     def test_cold_start_with_the_cloud_blocked_uses_local(self):
         fakes.seed_account()

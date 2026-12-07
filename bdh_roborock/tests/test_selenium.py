@@ -531,6 +531,31 @@ class ScreenTests(StaticLiveServerTestCase):
             self.until(lambda d: "not sent" in self.css("#clean-hold").text.lower(), "not sent on the hold")
             self.assertEqual((old.commands, new.commands), ([], []), choice)
 
+    def test_a_tap_drawn_for_the_old_link_sends_nothing(self):
+        # A hold in progress keeps the page from re-rendering, so the Send
+        # home button on screen is still the old link's even after the poll
+        # has seen the relink. Tapping it must act for the link it was drawn
+        # for, which the server refuses.
+        fakes.seed_account()
+        old = scene(status=status(3, 80))
+        self.open_page(old)
+        self.assertTrue(self.driver.find_elements("css selector", '[data-act="home"]'), "Send home is offered")
+        self.without_sdk_cancel()
+        self.choose(17)
+        self.press("#clean-hold")
+        time.sleep(0.5)
+        new = self.relink(old)
+        new.status = status(3, 80)
+        self.driver.execute_script("document.dispatchEvent(new Event('visibilitychange'))")
+        self.until(lambda d: "robot changed" in self.css("#rr-toast").text.lower(), "robot-changed toast")
+        self.driver.execute_script("document.querySelector('[data-act=\"home\"]').click()")
+        self.until(lambda d: "robot changed" in self.css("#rr-toast").text.lower()
+                   and "sending" not in self.css("#rr-toast").text.lower(), "the tap's answer")
+        time.sleep(0.5)
+        self.release()
+        time.sleep(0.5)
+        self.assertEqual((old.commands, new.commands), ([], []))
+
     def test_relink_the_page_has_not_seen_is_refused_by_the_server(self):
         fakes.seed_account()
         old = scene()
@@ -661,6 +686,7 @@ class NotReadyScreenTests(ScreenTests):
     test_sign_out_asks_first = None
     test_relink_before_the_hold_sends_nothing = test_relink_during_the_hold_sends_nothing = None
     test_relink_the_page_has_not_seen_is_refused_by_the_server = None
+    test_a_tap_drawn_for_the_old_link_sends_nothing = None
     test_changing_passes_during_the_hold_sends_nothing = test_map_rooms_are_not_tappable = None
     test_reply_decoding = test_a_contradictory_reply_after_a_real_send_is_not_confirmed = None
 
@@ -719,5 +745,6 @@ class SettingsScreenTests(ScreenTests):
     test_rooms_changing_during_a_hold_send_nothing = test_a_map_reply_for_an_older_drawing_is_dropped = None
     test_relink_before_the_hold_sends_nothing = test_relink_during_the_hold_sends_nothing = None
     test_relink_the_page_has_not_seen_is_refused_by_the_server = None
+    test_a_tap_drawn_for_the_old_link_sends_nothing = None
     test_changing_passes_during_the_hold_sends_nothing = test_map_rooms_are_not_tappable = None
     test_reply_decoding = test_a_contradictory_reply_after_a_real_send_is_not_confirmed = None

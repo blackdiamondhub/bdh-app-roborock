@@ -110,8 +110,8 @@
   // the link (account + robot) the page was drawn for. Captured when the hold
   // starts and compared when it completes.
   function intent() {
-    if (whole) return {action: 'whole', gen: S.gen};
-    return {action: 'rooms', segments: selIds(), rev: selRev, passes: passes, gen: S.gen};
+    if (whole) return {action: 'whole', gen: drawnGen};
+    return {action: 'rooms', segments: selIds(), rev: selRev, passes: passes, gen: drawnGen};
   }
 
   /* ── map ── */
@@ -309,6 +309,10 @@
     // Never rebuild under a finger: replacing the button would cancel the hold.
     if (holding || document.querySelector('.bdh-hold[data-hold="holding"],.bdh-hold[data-hold="pending"]')) return;
     signature = sig;
+    // What the controls on screen were drawn for. S may move on while a
+    // re-render is held back (a hold in progress); every control acts only
+    // for the link and room binding it was drawn with.
+    drawnGen = S.gen; drawnRev = S.rev;
     document.documentElement.style.setProperty('--lfs', phoneMQ.matches ? '14px' : '11px');
     var main = document.getElementById('rr-main'), scroll = main.firstElementChild ? main.firstElementChild.scrollTop : 0;
     main.innerHTML = view();
@@ -323,7 +327,7 @@
     }
     if (whole) { whole = false; (S.rooms || []).forEach(function (r) { sel[r.seg] = 1; }); }
     if (sel[seg]) delete sel[seg]; else sel[seg] = 1;
-    selRev = Object.keys(sel).length ? (selRev || S.rev) : null;
+    selRev = Object.keys(sel).length ? (selRev || drawnRev) : null;
     refreshSel();
   }
   function refreshSel() {
@@ -359,6 +363,7 @@
     unsupported: 'This robot doesn\'t support that.',
     signedout: 'The Roborock account changed. Reload the page.',
     relinked: 'The robot changed. Choose again.',
+    recovering: 'The hub is still closing the old connection. Try again in a minute.',
     changed: 'The choice changed during the hold. Hold again.',
     notready: 'The app isn\'t ready yet.'
   };
@@ -385,10 +390,11 @@
       b.addEventListener('click', function () { passes = +b.dataset.pass; document.querySelectorAll('[data-pass]').forEach(function (x) { x.classList.toggle('on', x === b); x.setAttribute('aria-checked', x === b); }); refreshSel(); });
     });
     document.querySelectorAll('[data-act]').forEach(function (b) {
+      var g = drawnGen;   // the link this button was drawn for, not whatever S says at click time
       b.addEventListener('click', function () {
         var a = b.dataset.act; b.disabled = true;
         toast(a === 'pause' ? 'Pausing…' : a === 'resume' ? 'Resuming…' : 'Sending the robot home…', 'info');
-        post(URLS.command, {action: a, gen: S.gen}).then(function (res) {
+        post(URLS.command, {action: a, gen: g}).then(function (res) {
           var o = outcome(res, '');
           var done = {pause: 'Paused', resume: 'Resumed', home: 'Going home'}[a];
           toast(o.state === 'ok' ? done : o.toast, o.state === 'ok' ? 'success' : o.state === 'maybe' ? 'warning' : 'error');
@@ -423,7 +429,7 @@
   }
 
   /* ── polling ── */
-  var timer = null, seenGen;
+  var timer = null, seenGen, drawnGen, drawnRev;
   function poll(now) {
     clearTimeout(timer);
     fetch(URLS.state, {credentials: 'same-origin'}).then(function (r) { return r.json(); }).then(function (s) {

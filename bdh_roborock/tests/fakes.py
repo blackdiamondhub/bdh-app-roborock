@@ -75,6 +75,8 @@ def environment(lan=True):
                 yield tmp
             finally:
                 connection.reset()
+                with connection._manager_lock:
+                    connection._unsafe.clear()   # a test's deliberately failed close stays in that test
                 redact.forget_all()
                 throttle.reset()
     finally:

@@ -137,14 +137,18 @@ def build(conn, admin, now=None):
     # One capture of each moving part: the poll loop may replace any of them
     # while this runs.
     snap, binding, mapping, room_names = conn.map_snapshot(), conn.binding, conn.mapping, conn.room_names
-    room_list = rooms(conn, conn.map_view(snap), mapping, room_names)
-    names = {r["seg"]: r["name"] for r in room_list}
-    out["rooms"] = room_list
     index = connection.current_map(status)
     # Rooms may be chosen only on a fresh room binding read from the robot
     # over local TCP. The map image is not needed: the list is the primary
     # way to choose rooms.
     bound = binding is not None and conn.binding_ok(now, binding) and link != "unreachable"
+    # Chips that can be chosen are labelled from the very mapping their
+    # revision is derived from (binding.mapping -> binding.rev), never from a
+    # separately read conn.mapping, which may belong to another binding.
+    chips = dict(binding.mapping) if bound else mapping
+    room_list = rooms(conn, conn.map_view(snap), chips, room_names)
+    names = {r["seg"]: r["name"] for r in room_list}
+    out["rooms"] = room_list
     out["rooms_ok"] = bound
     out["rooms_off"] = None if bound else (conn.binding_error if conn.binding_error == "floors" else "unverified")
     out["rev"] = binding.rev if bound else None

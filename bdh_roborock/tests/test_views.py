@@ -246,6 +246,66 @@ class PageTests(fakes.Base, SimpleTestCase):
         self.assertEqual(reply["result"], "ok")
         self.assertEqual([w[0] for w in new.fake_robot.writes], ["app_segment_clean"])
 
+    def test_unlink_and_relink_with_identical_credentials_mints_a_new_link(self):
+        """Same account, same robot, same keys: a page from before the unlink still can't act."""
+        fakes.seed_account()
+        old = fakes.fake_connection()
+        connection.set_manager(old)
+        fakes.ready(old)
+        page = json.loads(self.get("state").content)
+        self.assertTrue(page["rooms_ok"])
+        with connection.account_change():          # unlink: everything wiped
+            store.wipe_all()
+        with connection.account_change():          # relink: byte-identical credentials
+            fakes.seed_account()
+        new = fakes.fake_connection()
+        connection.set_manager(new)
+        fakes.ready(new)
+        fresh = json.loads(self.get("state").content)
+        self.assertEqual(fresh["rev"], page["rev"], "the room binding is identical")
+        self.assertNotEqual(fresh["gen"], page["gen"], "a new link gets a new generation")
+        for body in ({"action": "rooms", "segments": [16], "rev": page["rev"], "passes": 1},
+                     {"action": "whole"}, {"action": "home"}, {"action": "pause"}):
+            reply = json.loads(self.post("command", dict(body, gen=page["gen"]), user=GUEST).content)
+            self.assertEqual(reply, {"result": "not_sent", "reason": "relinked"}, body)
+        self.assertEqual(new.fake_robot.writes, [])
+        self.assertEqual(old.fake_robot.writes, [])
+        self.assertEqual(new.fake_channels[0].mqtt_writes(), [])
+        reply = json.loads(self.post("command", {"action": "rooms", "segments": [16], "rev": fresh["rev"],
+                                                 "gen": fresh["gen"]}, user=GUEST).content)
+        self.assertEqual(reply["result"], "ok")
+        self.assertEqual([w[0] for w in new.fake_robot.writes], ["app_segment_clean"])
+
+    def test_writes_wait_for_an_unproven_teardown(self):
+        """Sign-out with a transport close that fails: credentials go, writes stay refused."""
+        fakes.seed_account()
+        old = fakes.fake_connection()
+        connection.set_manager(old)
+        fakes.ready(old)
+
+        async def failing():
+            raise OSError("close failed")
+        old._closer = failing
+        loop, thread = old._loop, old._thread
+        self.addCleanup(lambda: old._stop_loop(loop, thread))
+        with patch.object(connection, "RECOVER_DELAYS", (3600.0,)):
+            with connection.account_change():
+                store.wipe_all()
+        self.assertIsNone(store.account(), "sign-out still wiped the credentials")
+        self.assertFalse(old.quiesced)
+        self.assertTrue(connection.writes_blocked())
+        fakes.seed_account()
+        new = fakes.fake_connection()
+        connection.set_manager(new)
+        fakes.ready(new)
+        state = json.loads(self.get("state").content)
+        self.assertTrue(state["rooms_ok"], "reads still work")
+        for body in ({"action": "rooms", "segments": [16], "rev": state["rev"]}, {"action": "whole"}):
+            reply = json.loads(self.post("command", dict(body, gen=state["gen"]), user=GUEST).content)
+            self.assertEqual(reply, {"result": "not_sent", "reason": "recovering"}, body)
+        self.assertEqual(new.fake_robot.writes, [])
+        self.assertEqual(new.fake_channels[0].mqtt_writes(), [])
+
     def test_counter_names_the_next_room_when_stopped_between_rooms(self):
         fakes.seed_account()
         conn = fakes.StaticConnection(status={"state": 3, "battery": 60, "in_cleaning": 3, "map_status": 15},
