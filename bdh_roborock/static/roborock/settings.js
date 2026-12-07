@@ -73,7 +73,11 @@
     return '<section class="hst-card"><h3>Robot</h3><div class="hst-kv"><span>Robot</span><span>' + esc(S.robot) + (S.model && S.model !== S.robot ? ' · ' + esc(S.model) : '') + '</span>' +
       '<span>Map</span><span>' + (S.rooms ? S.rooms + ' rooms' : 'Not loaded yet') + (S.map_at ? ' · from ' + esc(S.map_at) : '') + '</span>' +
       '<span>Home network</span><span class="' + link[0] + '">' + link[1] + '</span>' +
-      '<span>Roborock cloud</span><span class="' + cloud[0] + '">' + cloud[1] + '</span></div></section>' +
+      '<span>Roborock cloud</span><span class="' + cloud[0] + '">' + cloud[1] + '</span></div>' +
+      (S.rooms ? note('', 'Room names come from the robot. To rename a room, rename it in the Roborock app; the new name shows here within a few minutes.' +
+        (S.areas ? ' The map also shows ' + (S.areas === 1 ? 'a grey “Unnamed area”: the robot doesn’t treat it as a room, so it can’t be chosen.'
+                                                          : S.areas + ' grey “Unnamed areas”: the robot doesn’t treat them as rooms, so they can’t be chosen.') : '')) : '') +
+      '</section>' +
       '<section class="hst-card"><h3>Who can use it</h3><div class="hst-kv"><span>Everyone on this hub</span><span>See status and the map, clean rooms, pause, resume and send the robot home</span>' +
       '<span>Admins only</span><span>The Roborock sign-in, this page</span></div></section>';
   }

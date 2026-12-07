@@ -31,9 +31,14 @@ active map flag (status), the number of saved floors
 in that order and closed by a second status read with the same flag. Room
 cleaning is only offered for a robot with exactly one saved floor: with more,
 a switch between two reads can't be ruled out, so the app fails closed
-(Whole home still works). The cloud map is only a drawing: it never
-authorises a write and its shapes are never tappable (nothing ties a cloud
-drawing to the robot's current layout); rooms are chosen from the list.
+(Whole home still works). The same floor list carries the robot's own room
+list for the map (segment, room id, name; id -1 marks a drawn area that
+isn't a room), which names the rooms and decides what the drawing's areas
+are. The cloud map never authorises a write. Its shapes may select a room
+chip only when the drawing was fetched between two local binding reads with
+the same revision (:meth:`Connection.refresh_map`) and every drawn segment
+agrees with that binding (``ui.map_json``); the send-time check is the same
+as for the list.
 
 Every write also names the link it was chosen on (:attr:`Connection.gen`,
 an opaque hash of the account and robot). A page left open across a sign-out
@@ -126,24 +131,59 @@ def current_map(status):
     return None if index == NO_MAP else index
 
 
-def topology(map_index, mapping):
-    """A short revision for "this map with these room ids"."""
+def topology(map_index, mapping, names=None, listed=None, add_time=None):
+    """A short revision for "this map with these room ids" (and, when the robot
+    sent them, its room names, its own room list and the map's creation time).
+
+    Only robot data goes in: never anything decoded from the map drawing.
+    """
     text = f"{map_index}:" + ",".join(f"{seg}={iot}" for seg, iot in sorted(mapping.items()))
+    if names:
+        text += "|n:" + ",".join(f"{iot}={name}" for iot, name in sorted(names.items()))
+    if listed is not None:
+        text += "|l:" + ",".join(f"{seg}={iot}" for seg, iot in sorted(listed.items())) + f"|t:{add_time}"
     return hashlib.sha256(text.encode()).hexdigest()[:12]
+
+
+PLACEHOLDER = "-1"   # the robot's room list marks a drawn area that isn't a room with iot id -1
 
 
 @dataclass(frozen=True)
 class Binding:
-    """What segment ids mean right now, read from the robot over local TCP."""
+    """What segment ids mean right now, read from the robot over local TCP.
+
+    ``mapping`` is what may be cleaned (``get_room_mapping`` minus the robot's
+    placeholders). ``listed`` is the robot's own room list for the active map
+    (segment -> iot id, ``None`` if it sent none), ``names`` its room names
+    (iot id -> name) and ``add_time`` when that map was made.
+    """
 
     flag: int
     mapping: dict
     floors: int
     at: float
+    listed: dict = None
+    names: dict = dataclasses.field(default_factory=dict)
+    add_time: int = None
 
     @property
     def rev(self):
-        return topology(self.flag, self.mapping)
+        return topology(self.flag, self.mapping, self.names, self.listed, self.add_time)
+
+    @property
+    def areas(self):
+        """Segments the robot lists as not-a-room (drawn as "Unnamed area")."""
+        return frozenset(s for s, iot in (self.listed or {}).items() if iot == PLACEHOLDER)
+
+    def map_id(self, robot_hash):
+        """A stable, opaque id for this robot's map (the page keys its rotation on it).
+
+        Survives restarts and idle-stops; another robot or a re-made map gets
+        another id. ``None`` when the robot didn't say when the map was made.
+        """
+        if self.add_time is None:
+            return None
+        return hashlib.sha256(f"rot:{robot_hash}:{self.flag}:{self.add_time}".encode()).hexdigest()[:16]
 
 
 @dataclass(frozen=True)
@@ -157,29 +197,70 @@ class MapSnap:
     raw: bytes = None
     index: int = None
     at: float = None
+    # The binding revision this drawing was fetched between (the same on a
+    # local binding read just before and just after the fetch), else None.
+    bind: str = None
 
 
 NO_DRAWING = MapSnap()
 
 
-def parse_floors(result, flag):
-    """``get_multi_maps_list`` -> the number of saved floors, or ``None``.
+@dataclass(frozen=True)
+class MapsList:
+    count: int
+    listed: dict = None      # segment -> iot id from the active map's room list
+    names: dict = None       # iot id -> name
+    add_time: int = None
 
-    ``None`` (fail closed) for anything unexpected, including a single-floor
-    list whose one entry isn't the active map flag.
+
+def _int(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def parse_maps_list(result, flag):
+    """``get_multi_maps_list`` -> :class:`MapsList`, or ``None`` (fail closed).
+
+    ``None`` for anything unexpected, including a single-floor list whose one
+    entry isn't the active map flag. A missing or malformed room list only
+    leaves ``listed`` empty (the map then can't be matched; the room list
+    still works).
     """
     info = result[0] if isinstance(result, list) and len(result) == 1 else result
     if not isinstance(info, dict):
         return None
     count = info.get("multi_map_count")
-    if isinstance(count, bool) or not isinstance(count, int) or count < 1:
+    if not _int(count) or count < 1:
         return None
     entries = info.get("map_info")
     if not isinstance(entries, list) or len(entries) != count:
         return None
-    if count == 1 and not (isinstance(entries[0], dict) and entries[0].get("mapFlag") == flag):
+    if count != 1:
+        return MapsList(count)
+    entry = entries[0]
+    if not (isinstance(entry, dict) and entry.get("mapFlag") == flag):
         return None
-    return count
+    add_time = entry.get("add_time") if _int(entry.get("add_time")) else None
+    rooms = entry.get("rooms")
+    listed, names = {}, {}
+    if not isinstance(rooms, list) or len(rooms) > 64:
+        return MapsList(1, None, {}, add_time)
+    for room in rooms:
+        seg = room.get("id") if isinstance(room, dict) else None
+        iot = room.get("iot_name_id") if isinstance(room, dict) else None
+        if not _int(seg) or not 0 < seg < 64 or not isinstance(iot, (str, int)) or isinstance(iot, bool) \
+                or seg in listed:
+            return MapsList(1, None, {}, add_time)
+        listed[seg] = str(iot)
+        name = room.get("iot_name")
+        if str(iot) != PLACEHOLDER and isinstance(name, str) and name.strip() and len(name) <= 64:
+            names[str(iot)] = name.strip()
+    return MapsList(1, listed, names, add_time)
+
+
+def parse_floors(result, flag):
+    """``get_multi_maps_list`` -> the number of saved floors, or ``None``."""
+    info = parse_maps_list(result, flag)
+    return None if info is None else info.count
 
 
 class RobotError(Exception):
@@ -690,6 +771,7 @@ class Connection:
         self._dispatched = False
         self.quiesced = None
         self._map = NO_DRAWING
+        self._map_asked = None      # the binding revision a drawing was last fetched for
         self._channel = None
         self._closer = None
         self._unsub = None
@@ -712,6 +794,7 @@ class Connection:
         self.binding = None
         self.binding_error = None
         self.room_names = {}
+        self.map_id = None          # stable id of the robot's map (rotation key), see Binding.map_id
         self.map_error = None
         self._map_views = {}
         self.viewer_at = 0.0
@@ -787,6 +870,8 @@ class Connection:
             cached = store.read_cache(store.duid_hash(robot["device"]["duid"]))
             if isinstance(cached.get("rooms"), dict):
                 self.room_names.update(cached["rooms"])
+            if isinstance(cached.get("map_id"), str):
+                self.map_id = cached["map_id"]
             self.started = self._clock()
             self._loop = asyncio.new_event_loop()
             self._thread = threading.Thread(target=self._run, name="roborock", daemon=True)
@@ -1022,14 +1107,21 @@ class Connection:
                     if not self.mapping or now - (self.mapping_at or 0) > 60:
                         await self.refresh_mapping()
                 busy = bool(self.status and self.status.get("in_cleaning"))
-                if now - last_map > (MAP_REFRESH_ACTIVE if busy else MAP_REFRESH_IDLE) or self.map_raw is None:
+                # A new binding revision (rooms renamed, merged or split) gets a
+                # drawing fetched under it straight away, once per revision.
+                rebind = (self.binding is not None and self._map.bind != self.binding.rev
+                          and self._map_asked != self.binding.rev)
+                if rebind:
+                    self._map_asked = self.binding.rev
+                if rebind or now - last_map > (MAP_REFRESH_ACTIVE if busy else MAP_REFRESH_IDLE) \
+                        or self.map_raw is None:
                     if await self.refresh_map():
                         last_map = now
                     else:
                         last_map = now - (MAP_REFRESH_IDLE - 20)
                 if now - last_names > 3600:
                     last_names = now
-                    await self._refresh_names(user_data)
+                    await self._check_account(user_data)
             active = self._clock() - self.viewer_at < VIEWER_TTL
             self._wake.clear()
             try:
@@ -1106,12 +1198,17 @@ class Connection:
         flag = current_map(first)
         if flag is None:
             raise Refused("unverified")
-        floors = parse_floors(await self._local_read("get_multi_maps_list", min(READ_TIMEOUT, left())), flag)
-        if floors is None:
+        maps = parse_maps_list(await self._local_read("get_multi_maps_list", min(READ_TIMEOUT, left())), flag)
+        if maps is None:
             raise Refused("unverified")
-        if floors != 1:
+        if maps.count != 1:
             raise Refused("floors")
+        floors = maps.count
         mapping = parse_mapping(await self._local_read("get_room_mapping", min(READ_TIMEOUT, left())))
+        if mapping:
+            # The robot's placeholders are drawn but aren't rooms: never offered or sent.
+            listed = maps.listed or {}
+            mapping = {s: i for s, i in mapping.items() if i != PLACEHOLDER and listed.get(s) != PLACEHOLDER}
         if not mapping:
             raise Refused("unverified")
         last = _first(await self._local_read("get_status", min(READ_TIMEOUT, left())))
@@ -1120,7 +1217,8 @@ class Connection:
         self._set_status(last, "local")
         if current_map(last) != flag:
             raise Refused("map_changed")
-        return Binding(flag=flag, mapping=mapping, floors=floors, at=self._clock()), last
+        return Binding(flag=flag, mapping=mapping, floors=floors, at=self._clock(), listed=maps.listed,
+                       names=dict(maps.names or {}), add_time=maps.add_time), last
 
     async def refresh_binding(self):
         try:
@@ -1142,6 +1240,21 @@ class Connection:
         self.mapping, self.mapping_at = dict(binding.mapping), binding.at
         self.binding_error = None
         self.binding = binding
+        robot_hash = store.duid_hash(self.robot["device"]["duid"])
+        map_id = binding.map_id(robot_hash)
+        changes = {}
+        if map_id and map_id != self.map_id:
+            self.map_id = map_id
+            changes["map_id"] = map_id
+        if binding.names and any(self.room_names.get(k) != v for k, v in binding.names.items()):
+            # The robot's own names win (replaced, never edited in place).
+            self.room_names = {**self.room_names, **binding.names}
+            changes["rooms"] = self.room_names
+        if changes:
+            try:
+                store.update_cache(robot_hash, **changes)
+            except (OSError, ValueError):
+                pass
 
     def _unbind(self, reason):
         self.binding = None
@@ -1162,13 +1275,22 @@ class Connection:
     async def refresh_map(self):
         """Fetch the active map over the cloud map channel (the only way to get it).
 
+        While the local session is up the fetch is bracketed by two local
+        binding reads: the drawing is proof for the page's map taps
+        (``MapSnap.bind``) only if both reads give the same binding revision.
+        The robot builds the drawing in answer to this request, so a drawing
+        fetched between two equal bindings was made under that binding.
+        Without the local session the drawing is display-only.
+
         The drawing is labelled with the status flag read just before and
         after the fetch; on a mismatch or any failure the old drawing is
-        dropped too (nothing stale stays tappable). The drawing never
-        authorises a write: see :meth:`_read_binding`.
+        dropped too. The drawing never authorises a write: see
+        :meth:`_read_binding`.
         """
         async with self._map_lock:
-            before = current_map(self.status) if await self.refresh_status() else None
+            local = self._channel is not None and self._channel.is_local_connected
+            first = self.binding if local and await self.refresh_binding() else None
+            before = first.flag if first else (current_map(self.status) if await self.refresh_status() else None)
             try:
                 if before is None:
                     raise masks.Unsupported("no active map flag")
@@ -1180,11 +1302,13 @@ class Connection:
             except Exception as err:  # noqa: BLE001
                 self._drop_map(type(err).__name__)
                 return False
-            after = current_map(self.status) if await self.refresh_status() else None
+            second = self.binding if first and await self.refresh_binding() else None
+            after = second.flag if second else (current_map(self.status) if await self.refresh_status() else None)
             if after != before:
                 self._drop_map("MapChanged")
                 return False
-            self._map = MapSnap(bytes(raw), before, self._clock())
+            proof = first.rev if first and second and first.rev == second.rev else None
+            self._map = MapSnap(bytes(raw), before, self._clock(), proof)
             self.map_error = None
             return True
 
@@ -1192,26 +1316,28 @@ class Connection:
         self._map = NO_DRAWING
         self.map_error = reason
 
-    async def _refresh_names(self, user_data):
+    async def _check_account(self, user_data):
+        """Settle a doubted sign-in (MQTT said "not authorised", or it was revoked).
+
+        Only then does it ask the cloud anything, and the answer is used for
+        the sign-in state alone: room names come from the robot, never from
+        here (a cloud label must not reach a chip that can be chosen).
+        """
         from roborock.exceptions import RoborockInvalidCredentials
 
+        account = store.account() or {}
+        if not (account.get("checking") or account.get("revoked")):
+            return
         try:
-            names = await asyncio.wait_for(self._rooms_factory(self.robot, user_data), 15)
+            await asyncio.wait_for(self._rooms_factory(self.robot, user_data), 15)
         except RoborockInvalidCredentials:
             if not self.closed:
                 signin.mark_revoked()
             return
         except Exception:  # noqa: BLE001
             return
-        if self.closed:
-            return
-        signin.mark_ok()
-        if names:
-            self.room_names = {**self.room_names, **names}   # replaced, never edited in place
-            try:
-                store.update_cache(store.duid_hash(self.robot["device"]["duid"]), rooms=self.room_names)
-            except (OSError, ValueError):
-                pass
+        if not self.closed:
+            signin.mark_ok()
 
     def map_view(self, snap=None):
         """The parsed map for one drawing (parsed once per map revision).
@@ -1247,7 +1373,7 @@ class Connection:
         if snap.raw is None:
             return None
         names = ",".join(f"{seg}:{room_names.get(str(iot), '')}" for seg, iot in sorted(mapping.items()))
-        text = hashlib.sha256(snap.raw).hexdigest()[:16] + "|" + names
+        text = hashlib.sha256(snap.raw).hexdigest()[:16] + "|" + names + "|" + (snap.bind or "")
         return hashlib.sha256(text.encode()).hexdigest()[:16]
 
     # ---- writes ----------------------------------------------------------------

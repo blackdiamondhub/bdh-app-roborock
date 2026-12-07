@@ -10,8 +10,11 @@ import time
 
 from . import connection, masks, store
 
-COLORS = {1: "#f0b27a", 2: "#85c1e9", 3: "#d98880", 4: "#3498db", 5: "#cd6155", 6: "#f39c12",
-          7: "#58d68d", 8: "#f5b041", 9: "#fcd451", 10: "#48c9b0", 11: "#5499c7", 12: "#c39bd3"}
+# Room colours: consecutive entries come from different hue families (blue,
+# orange, green, purple, yellow, red, teal, ...), so rooms with neighbouring
+# segment ids never share a family; a family comes back at least six entries later.
+COLORS = {1: "#3498db", 2: "#f39c12", 3: "#58d68d", 4: "#c39bd3", 5: "#fcd451", 6: "#cd6155",
+          7: "#48c9b0", 8: "#b08968", 9: "#85c1e9", 10: "#e59866", 11: "#82e0aa", 12: "#e8a0bf"}
 
 CLEANING = {5, 11, 17, 18, 26, 34, 6301, 6302, 6303, 6304, 6305, 6306, 6307, 6308, 6309}
 RETURNING = {6, 15, 6310}
@@ -85,6 +88,8 @@ def rooms(conn, view=None, mapping=None, room_names=None):
     room_names = conn.room_names if room_names is None else room_names
     out = []
     for seg, iot in mapping.items():
+        if str(iot) == connection.PLACEHOLDER:
+            continue   # the robot's own "not a room" marker (cloud-read mapping)
         name = room_names.get(str(iot)) or ""
         out.append({"seg": seg, "name": name, "color": colour(seg), "unnamed": not name})
     unnamed = [r for r in out if r["unnamed"]]
@@ -97,6 +102,71 @@ def rooms(conn, view=None, mapping=None, room_names=None):
     for n, r in enumerate(sorted(unnamed, key=top), 1):
         r["name"] = f"Unnamed room {n}"
     return sorted(out, key=lambda r: (r["unnamed"], r["name"].lower()))
+
+
+def names_for(room_names, binding):
+    """Room names for the chips.
+
+    On a fresh binding (chips can be chosen) only the robot's own names count:
+    a room it gives no name becomes "Unnamed room N", never a cached or cloud
+    label. Without one the chips are display-only and the cached names show.
+    """
+    if binding is None:
+        return room_names
+    return dict(binding.names or {})
+
+
+def drawn_areas(conn, now=None):
+    """How many "Unnamed area"s the map really shows (0 unless the drawing is verified).
+
+    A robot "not a room" entry with no pixels on the drawing doesn't count.
+    """
+    now = time.time() if now is None else now
+    snap, binding = conn.map_snapshot(), conn.binding
+    bound = is_bound(conn, binding, now)
+    view = conn.map_view(snap)
+    if match(conn, snap, view, binding, bound) != "ok":
+        return 0
+    return len(binding.areas & set(view.rooms))
+
+
+def match(conn, snap, view, binding, bound):
+    """Whether map taps may select chips: ``ok``, ``unmatched`` or ``unproven``.
+
+    * ``unproven``: no fresh local binding, or this drawing wasn't fetched
+      between two reads of exactly this binding (``MapSnap.bind``), or the
+      robot/map layout isn't one checked against the robot's room list. The
+      map is a picture; the list works as always.
+    * ``unmatched``: the drawing was fetched under this binding but doesn't
+      agree with it: a drawn segment the robot doesn't list, listed with a
+      room id the mapping doesn't have, or a room that isn't drawn. The page
+      says so and leaves choosing to the list.
+    * ``ok``: every drawn segment is a bound room or one of the robot's
+      "not a room" areas, and every bound room is drawn.
+
+    Decided from robot data and the segment ids drawn, every time it is
+    asked: nothing decoded from the drawing feeds back into the binding.
+    """
+    if not (bound and binding is not None and view is not None and snap.raw is not None):
+        return "unproven"
+    if snap.bind != binding.rev or snap.index != binding.flag:
+        return "unproven"
+    model = ((conn.robot or {}).get("product") or {}).get("model")
+    if (model, view.version) not in masks.TESTED_LAYOUTS or view.boxes_only:
+        return "unproven"
+    listed = binding.listed
+    if not listed:
+        return "unmatched"
+    drawn = set(view.rooms)
+    for seg in drawn:
+        if seg in binding.mapping:
+            if listed.get(seg) != str(binding.mapping[seg]):
+                return "unmatched"
+        elif listed.get(seg) != connection.PLACEHOLDER:
+            return "unmatched"
+    if set(binding.mapping) - drawn:
+        return "unmatched"
+    return "ok"
 
 
 def build(conn, admin, now=None):
@@ -141,20 +211,25 @@ def build(conn, admin, now=None):
     # Rooms may be chosen only on a fresh room binding read from the robot
     # over local TCP. The map image is not needed: the list is the primary
     # way to choose rooms.
-    bound = binding is not None and conn.binding_ok(now, binding) and link != "unreachable"
+    bound = is_bound(conn, binding, now) and link != "unreachable"
     # Chips that can be chosen are labelled from the very mapping their
     # revision is derived from (binding.mapping -> binding.rev), never from a
     # separately read conn.mapping, which may belong to another binding.
     chips = dict(binding.mapping) if bound else mapping
-    room_list = rooms(conn, conn.map_view(snap), chips, room_names)
+    room_names = names_for(room_names, binding if bound else None)
+    view = conn.map_view(snap)
+    room_list = rooms(conn, view, chips, room_names)
     names = {r["seg"]: r["name"] for r in room_list}
     out["rooms"] = room_list
     out["rooms_ok"] = bound
     out["rooms_off"] = None if bound else (conn.binding_error if conn.binding_error == "floors" else "unverified")
     out["rev"] = binding.rev if bound else None
+    out["map_id"] = conn.map_id
+    drawn = match(conn, snap, view, binding, bound)
     out["map"] = {
         "available": snap.raw is not None and snap.index == index,
-        "rev": conn.map_key(snap, mapping, room_names),
+        "rev": map_rev(conn, snap, mapping, room_names, drawn),
+        "match": drawn,
         "at": fmt_time(snap.at),
         "stale": bool(snap.at and now - snap.at > connection.MAP_FRESH) or out["reauth"],
     }
@@ -282,31 +357,55 @@ def job_view(status, link, conn, names):
     return {"rooms": chips, "returning": returning}
 
 
-def map_json(conn):
+def is_bound(conn, binding, now=None):
+    """Rooms may be chosen on ``binding`` (one capture): fresh, local, robot online."""
+    return (binding is not None and conn.binding_ok(now, binding)
+            and (conn.status or {}).get("state") not in OFFLINE)
+
+
+def map_rev(conn, snap, mapping, room_names, drawn):
+    """What the page compares to decide whether to fetch the map again."""
+    key = conn.map_key(snap, mapping, room_names)
+    return None if key is None else f"{key}.{drawn}"
+
+
+def map_json(conn, now=None):
     """The map drawing for the page, or ``{"off": reason}``.
 
-    Built from one captured snapshot (bytes, room mapping, names), so the
-    ``key`` always names exactly the drawing returned; the page drops replies
-    whose key it didn't ask for. The drawing is display-only: nothing ties a
-    cloud map to the robot's current layout, so its shapes are never tappable
-    (rooms are chosen from the list, which comes from the robot itself).
+    Built from one capture of each moving part (drawing, binding, mapping,
+    names), so ``key`` names exactly the drawing returned and ``bind``/``gen``
+    the binding and link it was checked against; the page drops replies whose
+    key it didn't ask for and only lets a tap select a chip while ``bind`` and
+    ``gen`` equal its state's ``rev`` and ``gen``. A tap only ever selects the
+    same chip as the list (the send-time check is unchanged).
     """
-    snap, mapping, room_names = conn.map_snapshot(), conn.mapping, conn.room_names
-    key = conn.map_key(snap, mapping, room_names)
+    now = time.time() if now is None else now
+    snap, binding, mapping, room_names = conn.map_snapshot(), conn.binding, conn.mapping, conn.room_names
+    bound = is_bound(conn, binding, now)
+    room_names = names_for(room_names, binding if bound else None)
+    view = conn.map_view(snap)
+    drawn = match(conn, snap, view, binding, bound)
+    key = map_rev(conn, snap, mapping, room_names, drawn)
     if snap.raw is None:
         return {"off": "unavailable", "key": key}
-    view = conn.map_view(snap)
     if view is None:
         return {"off": "unsupported", "key": key}
     try:
         data = view.as_json(commandable=set())
     except masks.Unsupported:
         return {"off": "unsupported", "key": key}
-    names = {r["seg"]: r["name"] for r in rooms(conn, view, mapping, room_names)}
+    chips = dict(binding.mapping) if bound else mapping
+    names = {r["seg"]: r["name"] for r in rooms(conn, view, chips, room_names)}
+    areas = binding.areas if binding is not None and bound else frozenset()
     for room in data["rooms"]:
-        room["name"] = names.get(room["seg"], "")
-        room["color"] = colour(room["seg"])
-        room["tap"] = False
+        seg = room["seg"]
+        area = seg in areas and seg not in names
+        room["kind"] = "area" if area else "room"
+        room["name"] = "" if drawn == "unmatched" else "Unnamed area" if area else names.get(seg, "")
+        room["color"] = colour(seg)
+        room["tap"] = drawn == "ok" and not area and seg in names
     data["key"] = key
-    data["rev"] = None
+    data["match"] = drawn
+    data["bind"] = binding.rev if drawn == "ok" else None
+    data["gen"] = conn.gen
     return data

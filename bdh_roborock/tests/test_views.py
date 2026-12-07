@@ -146,12 +146,16 @@ class PageTests(fakes.Base, SimpleTestCase):
         self.assertIn(state["state"], ("charging", "charged", "docked"))
         self.assertEqual(state["link"], "live")
         self.assertTrue(state["rooms_ok"])
-        self.assertEqual(state["rev"], connection.topology(3, conn.mapping))
+        self.assertEqual(state["rev"], conn.binding.rev)
+        self.assertRegex(state["map_id"], r"^[0-9a-f]{16}$")
         names = [r["name"] for r in state["rooms"]]
         self.assertEqual(names, ["Atrium", "Gallery", "Pantry", "Studio", "Unnamed room 1"])
         mp = json.loads(self.get("map_data").content)
         self.assertEqual({r["seg"] for r in mp["rooms"]}, {16, 17, 18, 19, 20})
-        self.assertFalse(any(r["tap"] for r in mp["rooms"]), "the drawing is display-only")
+        # Fetched between two equal local bindings and every drawn room agrees: taps select chips.
+        self.assertEqual((mp["match"], mp["bind"], mp["gen"]), ("ok", state["rev"], state["gen"]))
+        self.assertEqual(state["map"]["match"], "ok")
+        self.assertTrue(all(r["tap"] for r in mp["rooms"]))
         page = self.get("index").content.decode()
         for text in (json.dumps(state), json.dumps(mp), page, homepage.status().text):
             no_secrets(self, text)
@@ -170,6 +174,7 @@ class PageTests(fakes.Base, SimpleTestCase):
         self.assertTrue(state["rooms"], "the list stays visible")
         mp = json.loads(self.get("map_data").content)
         self.assertFalse(any(r["tap"] for r in mp["rooms"]))
+        self.assertEqual((mp["match"], mp["bind"]), ("unproven", None))
         self.assertEqual(conn.command("whole")["result"], "ok")
 
     def test_stale_drawing_does_not_block_rooms(self):
@@ -192,7 +197,7 @@ class PageTests(fakes.Base, SimpleTestCase):
         fakes.ready(conn)
         mp = json.loads(self.get("map_data").content)
         self.assertNotIn("off", mp)
-        self.assertIsNone(mp["rev"])
+        self.assertEqual((mp["match"], mp["bind"]), ("unproven", None))
         self.assertFalse(any(r["tap"] for r in mp["rooms"]))
         self.assertTrue(ui.build(conn, False)["rooms_ok"], "rooms are chosen from the list")
 
@@ -261,6 +266,53 @@ class PageTests(fakes.Base, SimpleTestCase):
         self.assertEqual(out["email"], fakes.CANARY["email"], "the admin sees which account")
         for name in ("token", "rruid", "u", "s", "h", "k", "duid", "local_key"):
             self.assertNotIn(fakes.CANARY[name], json.dumps(out))
+        self.assertEqual((out["rooms"], out["areas"]), (5, 0))
+
+    def test_settings_counts_unnamed_areas_apart_from_rooms(self):
+        fakes.seed_account(revoked=None)
+        robot = fakes.FakeRobot()
+        robot.mapping = [[s, "-1" if s == 20 else i, t] for s, i, t in robot.mapping]
+        robot.listed_rooms = [{"id": s, "iot_name_id": i, "iot_name": fakes.ROOM_NAMES.get(i, ""), "tag": t}
+                              for s, i, t in robot.mapping]
+        conn = fakes.fake_connection(robot)
+        connection.set_manager(conn)
+        fakes.ready(conn)
+        fakes.wait_for(lambda: conn.binding is not None, what="the binding")
+        fakes.wait_for(lambda: conn.map_snapshot().bind == conn.binding.rev, what="a drawing under the binding")
+        out = json.loads(self.get("settings_state", user=ADMIN).content)
+        self.assertEqual((out["rooms"], out["areas"]), (4, 1))
+
+    def test_settings_ignores_a_not_a_room_entry_with_nothing_drawn(self):
+        # The robot can list a "-1" (not a room) entry with no pixels on the
+        # map: Settings must not say a grey area is shown.
+        fakes.seed_account(revoked=None)
+        robot = fakes.FakeRobot()
+        robot.mapping.append([30, "-1", 14])
+        robot.listed_rooms = [{"id": s, "iot_name_id": i, "iot_name": fakes.ROOM_NAMES.get(i, ""), "tag": t}
+                              for s, i, t in robot.mapping]
+        conn = fakes.fake_connection(robot)
+        connection.set_manager(conn)
+        fakes.ready(conn)
+        fakes.wait_for(lambda: conn.binding is not None, what="the binding")
+        fakes.wait_for(lambda: conn.map_snapshot().bind == conn.binding.rev, what="a drawing under the binding")
+        self.assertEqual(conn.binding.areas, {30})
+        self.assertEqual(ui.map_json(conn)["match"], "ok")
+        out = json.loads(self.get("settings_state", user=ADMIN).content)
+        self.assertEqual((out["rooms"], out["areas"]), (5, 0))
+
+    def test_settings_makes_no_area_claim_without_a_verified_drawing(self):
+        fakes.seed_account(revoked=None)
+        now = time.time()
+        conn = fakes.StaticConnection(
+            proven=False, status={"state": 8, "battery": 100, "error_code": 0, "in_cleaning": 0,
+                                  "map_status": (fakes.MAP_INDEX << 2) | 3},
+            status_at=now - 2, status_via="local", mapping={seg: iot for seg, iot, _ in fakes.MAPPING if seg != 20},
+            mapping_at=now - 5, room_names=dict(fakes.ROOM_NAMES), areas_listed={20: "-1"},
+            map_raw=fakes.ten_r_like(), map_index=fakes.MAP_INDEX, map_at=now - 30)
+        connection.set_manager(conn)
+        self.assertEqual(conn.binding.areas, {20})
+        self.assertEqual(ui.map_json(conn)["match"], "unproven")
+        self.assertEqual(json.loads(self.get("settings_state", user=ADMIN).content)["areas"], 0)
 
     def test_revoked_sign_in_shows_reauth_and_keeps_working(self):
         from roborock.exceptions import RoborockInvalidCredentials

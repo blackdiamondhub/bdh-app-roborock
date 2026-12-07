@@ -6,6 +6,7 @@ with ``RR_SHOTS=<dir>``, saved as ``<state>-<width>.png`` for the UX review.
 """
 
 import contextlib
+import dataclasses
 import os
 import pathlib
 import time
@@ -274,18 +275,37 @@ class ScreenTests(StaticLiveServerTestCase):
         self.assertNoProblems()
 
     def test_docked_robot_is_drawn_on_the_dock(self):
+        # The dock is drawn as the legend shows it (dark fill, white outline),
+        # at the same screen size and upright at every turn; a docked robot
+        # sits right above it, so both stay visible.
         fakes.seed_account()
         connection.set_manager(scene())
-        self.size(1920, 1080)
-        self.driver.get(self.live_server_url + reverse("roborock_index"))
-        self.until(lambda d: d.execute_script("return !!document.querySelector('svg.rr-map .robot')"), "robot marker")
-        where = self.driver.execute_script("""
-            const dock = document.querySelector('svg.rr-map rect').getBBox();
-            const t = document.querySelector('svg.rr-map .robot').getAttribute('transform');
-            const m = /translate\\(([-\\d.]+) ([-\\d.]+)\\)/.exec(t);
-            return [dock.x + dock.width / 2, dock.y + dock.height / 2, +m[1], +m[2]];""")
-        self.assertAlmostEqual(where[0], where[2], delta=0.5)
-        self.assertAlmostEqual(where[1], where[3], delta=0.5)
+        for width, height in SIZES:
+            sizes = []
+            for turn in (0, 90, 180, 270):
+                self.size(width, height)
+                self.driver.get(self.live_server_url + reverse("roborock_index") + f"?rot={turn}")
+                self.until(lambda d: d.execute_script("return !!document.querySelector('svg.rr-map .robot')"),
+                           "robot marker")
+                dock, robot, fill, stroke = self.driver.execute_script("""
+                    const box = e => { const b = e.getBoundingClientRect(); return [b.left, b.top, b.right, b.bottom]; };
+                    const r = document.querySelector('svg.rr-map .dock rect');
+                    const c = document.querySelector('svg.rr-map .robot circle[r="7.5"]');
+                    return [box(r), box(c), r.getAttribute('fill'), r.getAttribute('stroke')];""")
+                w, h = dock[2] - dock[0], dock[3] - dock[1]
+                self.assertGreater(w, h * 1.3, f"the dock stays upright (landscape) at {turn}° @{width}")
+                self.assertGreaterEqual(w, 24, f"the dock is big enough to see @{width}")
+                sizes.append((w, h))
+                self.assertEqual((fill.lower(), stroke.lower()), ("#0b0d10", "#fff"))
+                self.assertAlmostEqual((dock[0] + dock[2]) / 2, (robot[0] + robot[2]) / 2, delta=1)
+                self.assertLessEqual(robot[3], dock[1] + 1, f"the robot sits above the dock, not on top @{turn}°")
+                self.assertGreater(robot[3], dock[1] - 6, "right above it")
+            ws, hs = [s[0] for s in sizes], [s[1] for s in sizes]
+            self.assertLessEqual(max(ws) - min(ws) + max(hs) - min(hs), 2, f"one size at every turn @{width}: {sizes}")
+        legend = self.driver.execute_script(
+            "const r = [...document.querySelectorAll('.rr-legend span')].find(s => /Dock/.test(s.textContent)).querySelector('rect');"
+            "return [r.getAttribute('fill'), r.getAttribute('stroke')];")
+        self.assertEqual([v.lower() for v in legend], ["#0b0d10", "#fff"], "the legend shows the same marker")
 
     def test_choosing_rooms(self):
         from selenium.webdriver.common.by import By
@@ -587,19 +607,579 @@ class ScreenTests(StaticLiveServerTestCase):
         self.assertIn("choice changed", self.css("#clean-hold").text.lower())
         self.assertEqual(conn.commands, [])
 
-    def test_map_rooms_are_not_tappable(self):
+    # ---- the map: taps and rotation --------------------------------------------
+
+    # Screen points for drawing points, through the drawing's own transform.
+    TO_SCREEN = """
+        const g = document.querySelector('svg.rr-map .rr-draw'), svg = g.ownerSVGElement;
+        const m = g.getScreenCTM();
+        return arguments[0].map(([x, y]) => { const p = svg.createSVGPoint(); p.x = x; p.y = y;
+                                              const q = p.matrixTransform(m); return [q.x, q.y]; });"""
+    # Each drawn room's largest rectangle: [seg, x, y, w, h] in drawing units.
+    RECTS = """
+        return [...document.querySelectorAll('svg.rr-map .rr-draw path.room')].map(p => {
+          const re = /M(-?[\\d.]+) (-?[\\d.]+)h(-?[\\d.]+)v(-?[\\d.]+)h-?[\\d.]+z/g; let m, best = null;
+          while ((m = re.exec(p.getAttribute('d')))) { const r = [+m[1], +m[2], +m[3], +m[4]];
+            if (!best || r[2] * r[3] > best[2] * best[3]) best = r; }
+          return [+p.dataset.seg].concat(best); });"""
+
+    def map_page(self, conn, width=1920, height=1080, query="", clear=False):
+        """Open the app page on ``conn`` and bring the map into view (``clear``: forget saved turns first)."""
+        connection.set_manager(conn)
+        self.size(width, height)
+        self.driver.get(self.live_server_url + reverse("roborock_index") + query)
+        if clear:
+            self.driver.execute_script("localStorage.clear()")
+            self.driver.refresh()
+        self.until(lambda d: d.execute_script("return !!document.querySelector('svg.rr-map .rr-draw')"), "the map")
+        self.show_map()
+
+    def show_map(self):
+        self.driver.execute_script("document.querySelector('svg.rr-map').scrollIntoView({block:'center'})")
+        time.sleep(0.3)
+
+    def to_screen(self, points):
+        return self.driver.execute_script(self.TO_SCREEN, [list(p) for p in points])
+
+    def rects(self):
+        return {r[0]: r[1:] for r in self.driver.execute_script(self.RECTS)}
+
+    def click_at(self, x, y):
+        """A real mouse click at viewport point (x, y)."""
+        for kind in ("mousePressed", "mouseReleased"):
+            self.driver.execute_cdp_cmd("Input.dispatchMouseEvent", {
+                "type": kind, "x": x, "y": y, "button": "left", "clickCount": 1})
+        time.sleep(0.15)
+
+    def pressed(self):
+        return set(self.driver.execute_script(
+            "return [...document.querySelectorAll('.rr-room[aria-pressed=\"true\"]')].map(e => +e.dataset.seg)"))
+
+    def hit(self, x, y):
+        return self.driver.execute_script("return window.bdhRoborock.hitAt(arguments[0], arguments[1]);", x, y)
+
+    def rotation(self):
+        return self.driver.execute_script("return +document.querySelector('svg.rr-map').dataset.rot")
+
+    def rotate(self):
+        before = self.rotation()
+        self.tap("[data-rotate]")
+        self.until(lambda d: self.rotation() == (before + 90) % 360, "a quarter turn")
+        time.sleep(0.2)
+
+    def centre_of(self, seg):
+        x, y, w, h = self.rects()[seg]
+        return self.to_screen([(x + w / 2, y + h / 2)])[0]
+
+    def shared_edge(self, a, b):
+        """A point on the edge rooms ``a`` and ``b`` share, and one a unit inside ``a``.
+
+        The drawing may be the plan turned upright (portrait), so the edge can
+        run either way."""
+        ax, ay, aw, ah = a
+        bx, by, bw, bh = b
+        def mid(lo1, len1, lo2, len2):
+            lo, hi = max(lo1, lo2), min(lo1 + len1, lo2 + len2)
+            self.assertLess(lo, hi, "the rooms overlap along their shared edge")
+            return (lo + hi) / 2
+        if ay + ah == by:
+            m = mid(ax, aw, bx, bw); return (m, by), (m, by - 1)
+        if by + bh == ay:
+            m = mid(ax, aw, bx, bw); return (m, ay), (m, ay + 1)
+        if ax + aw == bx:
+            m = mid(ay, ah, by, bh); return (bx, m), (bx - 1, m)
+        self.assertEqual(bx + bw, ax, f"rooms share an edge: {a} {b}")
+        m = mid(ay, ah, by, bh); return (ax, m), (ax + 1, m)
+
+    def test_map_taps_select_the_same_chip_at_every_rotation(self):
         fakes.seed_account()
         conn = scene()
-        self.open_page(conn)
-        self.assertEqual(self.driver.execute_script("return document.querySelectorAll('svg.rr-map [data-tap]').length"), 0)
+        for width, height in SIZES:
+            self.map_page(conn, width, height, clear=True)
+            for turn in (0, 90, 180, 270):
+                self.assertEqual(self.rotation(), turn)
+                self.assertTrue(self.driver.execute_script("return window.bdhRoborock.tapOK()"))
+                for seg in (16, 17, 18, 19, 20):
+                    self.show_map()
+                    x, y = self.centre_of(seg)
+                    self.click_at(x, y)
+                    self.assertEqual(self.pressed(), {seg}, f"tap on {seg} at {turn}° @{width}")
+                    self.click_at(x, y)
+                    self.assertEqual(self.pressed(), set(), f"second tap clears {seg}")
+                # Either side of the 16 | 20 edge, one screen pixel away from it.
+                edge, inside = self.shared_edge(self.rects()[16], self.rects()[20])
+                (ex, ey), (ux, uy) = self.to_screen([edge, inside])
+                n = ((ux - ex) ** 2 + (uy - ey) ** 2) ** 0.5
+                dx, dy = (ux - ex) / n, (uy - ey) / n
+                self.assertEqual(self.hit(ex + dx, ey + dy), 16)
+                self.assertEqual(self.hit(ex - dx, ey - dy), 20)
+                # 20 is a thin strip with a 48 px disc reaching into 16: inside 16 the shape wins.
+                disc = self.driver.execute_script(
+                    "const c = document.querySelector('svg.rr-map circle.hit[data-seg=\"20\"]');"
+                    "if (!c) return null; const b = c.getBoundingClientRect();"
+                    "return [b.x + b.width / 2, b.y + b.height / 2, b.width / 2];")
+                if disc:
+                    # From the disc's centre: 18 px across the edge into 16 and 8 px along it, away from 17.
+                    wx, wy = ex - disc[0], ey - disc[1]
+                    along = wx * dx + wy * dy
+                    fx, fy = wx - along * dx, wy - along * dy
+                    fn = (fx ** 2 + fy ** 2) ** 0.5 or 1
+                    px, py = disc[0] + 18 * dx + 8 * fx / fn, disc[1] + 18 * dy + 8 * fy / fn
+                    self.assertLess(((px - disc[0]) ** 2 + (py - disc[1]) ** 2) ** 0.5, disc[2], "inside 20's disc")
+                    self.assertEqual(self.hit(px, py), 16, "the shape under the finger beats a neighbour's disc")
+                self.rotate()
+            self.assertEqual(self.rotation(), 0, "four quarter turns")
+        self.assertEqual(conn.commands, [], "a tap only chooses")
+
+    def test_overlapping_discs_choose_nothing(self):
+        fakes.seed_account()
+        tiny = fakes.plan({16: (1, 1, 60, 58), 17: (70, 10, 73, 13), 18: (76, 10, 79, 13), 19: (90, 30, 118, 58)})
+        conn = scene(map_raw=tiny, mapping={16: "9001", 17: "9002", 18: "9003", 19: "9004"})
+        for width, height in SIZES:
+            self.map_page(conn, width, height, clear=True)
+            discs = self.driver.execute_script(
+                "return [...document.querySelectorAll('svg.rr-map circle.hit')].map(c => +c.dataset.seg)")
+            self.assertEqual(sorted(discs), [17, 18])
+            small = self.driver.execute_script(
+                "return [...document.querySelectorAll('svg.rr-map circle.hit')].map(c => c.getBoundingClientRect().width)")
+            self.assertTrue(all(w >= 47.5 for w in small), small)
+            # The plan may be drawn turned upright: work from the drawn rectangles.
+            rs = self.rects()
+            r17, r18 = rs[17], rs[18]
+            c17 = (r17[0] + r17[2] / 2, r17[1] + r17[3] / 2)
+            c18 = (r18[0] + r18[2] / 2, r18[1] + r18[3] / 2)
+            mid = ((c17[0] + c18[0]) / 2, (c17[1] + c18[1]) / 2)
+            away = (2 * c17[0] - mid[0], 2 * c17[1] - mid[1])   # past 17, on the side away from 18
+            (mx, my), (lx, ly), (cx, cy) = self.to_screen([mid, away, c17])
+            self.assertIsNone(self.hit(mx, my), "between two small rooms whose discs overlap")
+            self.click_at(mx, my)
+            self.assertEqual(self.pressed(), set())
+            self.assertEqual(self.hit(lx, ly), 17, "off every shape, inside one disc")
+            self.assertEqual(self.hit(cx, cy), 17)
+            self.click_at(cx, cy)
+            self.assertEqual(self.pressed(), {17})
+
+    def test_rotation_is_remembered_per_map_and_a_preview_is_not(self):
+        fakes.seed_account()
+        conn = scene()
+        self.map_page(conn, clear=True)
+        self.assertEqual(self.rotation(), 0)
+        self.rotate()
+        self.assertEqual(self.rotation(), 90)
+        self.assertEqual(self.driver.execute_script("return document.activeElement.hasAttribute('data-rotate')"), True)
+        self.assertIn("90", self.css("#rot-live").get_attribute("textContent"))
+        key = "roborock.rot." + conn.map_id
+        self.assertEqual(self.driver.execute_script("return localStorage.getItem(arguments[0])", key), "90")
+        self.map_page(conn)
+        self.assertEqual(self.rotation(), 90, "after a reload")
+        self.assertIn("land", self.css(".rr-mapcard").get_attribute("class"))
+        # The app restarts or idle-stops: a new connection, the same robot map, the same turn.
+        again = scene()
+        self.assertEqual(again.map_id, conn.map_id)
+        self.map_page(again)
+        self.assertEqual(self.rotation(), 90)
+        # Another robot map starts upright.
+        other = scene()
+        other.map_id = "0123456789abcdef"
+        self.map_page(other)
+        self.assertEqual(self.rotation(), 0)
+        # ?rot= previews a turn and never saves it.
+        self.map_page(conn, query="?rot=180")
+        self.assertEqual(self.rotation(), 180)
+        self.rotate()
+        self.assertEqual(self.driver.execute_script("return localStorage.getItem(arguments[0])", key), "90")
+        self.map_page(conn)
+        self.assertEqual(self.rotation(), 90)
+
+    def test_rotate_and_taps_work_when_storage_throws(self):
+        fakes.seed_account()
+        added = self.driver.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {"source": """
+            Storage.prototype.getItem = function () { throw new Error('denied'); };
+            Storage.prototype.setItem = function () { throw new Error('denied'); };"""})
+        self.addCleanup(self.driver.execute_cdp_cmd, "Page.removeScriptToEvaluateOnNewDocument",
+                        {"identifier": added["identifier"]})
+        self.map_page(scene())
+        self.assertEqual(self.rotation(), 0)
+        self.rotate()
+        self.assertEqual(self.rotation(), 90)
+        x, y = self.centre_of(17)
+        self.click_at(x, y)
+        self.assertEqual(self.pressed(), {17})
+        errors = [e["message"] for e in self.driver.get_log("browser") if e["level"] == "SEVERE"
+                  and "/ws/hub/alerts/" not in e["message"] and "favicon.ico" not in e["message"]]
+        self.assertEqual(errors, [])
+
+    def test_unproven_map_is_not_tappable(self):
+        fakes.seed_account()
+        self.map_page(scene(proven=False))
+        self.assertFalse(self.driver.execute_script("return window.bdhRoborock.tapOK()"))
+        self.assertEqual(self.driver.execute_script("return document.querySelectorAll('svg.rr-map circle.hit').length"), 0)
+        x, y = self.centre_of(17)
+        self.click_at(x, y)
+        self.assertEqual(self.pressed(), set())
+        self.assertNotIn("tap rooms", self.css("#rr").text.lower())
+        self.tap('.rr-room[data-seg="17"]')
+        self.assertEqual(self.pressed(), {17}, "the list still works")
+
+    def test_a_map_reply_checked_against_another_binding_gives_no_taps(self):
+        # The drawing's reply names the binding it was proven against; the
+        # page's state has moved on (a rename): the map is a picture until a
+        # drawing proven for the page's binding arrives.
+        fakes.seed_account()
+        real = ui.map_json
+
+        def older_binding(conn, now=None):
+            return dict(real(conn, now), bind="0" * 12)
+        with patch.object(ui, "map_json", older_binding):
+            self.map_page(scene())
+            self.assertFalse(self.driver.execute_script("return window.bdhRoborock.tapOK()"))
+            x, y = self.centre_of(17)
+            self.click_at(x, y)
+            self.assertEqual(self.pressed(), set())
+            self.assertNotIn("tap rooms", self.css("#rr").text.lower())
+
+    def test_an_unnamed_area_says_why_it_cannot_be_chosen(self):
+        fakes.seed_account()
+        mapping = {seg: iot for seg, iot, _ in fakes.MAPPING if seg != 20}
+        conn = scene(mapping=mapping, areas_listed={20: "-1"})
+        for width, height in SIZES:
+            self.map_page(conn, width, height)
+            self.assertIn("not a room", self.css(".rr-legend").text.lower())
+            self.assertFalse(self.driver.find_elements("css selector", '.rr-room[data-seg="20"]'))
+            x, y = self.centre_of(20)
+            self.click_at(x, y)
+            self.until(lambda d: "unnamed area can't be chosen" in self.css("#rr-toast").text.lower(), "area toast")
+            self.assertEqual(self.pressed(), set())
+            self.tap("[data-whole]")
+            classes = self.driver.execute_script(
+                "return document.querySelector('svg.rr-map path.room[data-seg=\"20\"]').getAttribute('class')")
+            self.assertNotIn("sel", classes.split(), "Whole home outlines rooms, not unnamed areas")
+            self.assertIn("starts the robot's full clean", self.css("#rr").text.lower())
+            self.tap("[data-whole]")
+
+    def test_an_unmatched_map_says_so_and_the_list_still_works(self):
+        fakes.seed_account()
+        mapping = {**{seg: iot for seg, iot, _ in fakes.MAPPING}, 21: "9005"}   # 21 isn't drawn
+        conn = scene(mapping=mapping)
+        self.map_page(conn)
+        self.assertIn("doesn't match the robot's rooms", self.css(".rr-mapcard").text)
+        self.assertEqual(self.driver.execute_script("return document.querySelectorAll('svg.rr-map text').length"), 0)
+        x, y = self.centre_of(17)
+        self.click_at(x, y)
+        self.until(lambda d: "choose rooms from the list" in self.css("#rr-toast").text.lower(), "unmatched toast")
+        self.assertEqual(self.pressed(), set())
+        self.tap('.rr-room[data-seg="17"]')
+        self.assertEqual(self.pressed(), {17})
+
+    # ---- replies that arrive late, and what is drawn ---------------------------
+
+    HOLD_STATE = """
+        window.__held = []; window.__hold = false;
+        const real = window.fetch;
+        window.fetch = (url, opts) => {
+          if (!window.__hold || !/api\\/state/.test(String(url))) return real(url, opts);
+          return real(url, opts).then(r => r.text()).then(t => new Promise(done => window.__held.push(
+            () => done(new Response(t, {status: 200, headers: {'Content-Type': 'application/json'}})))));
+        };"""
+
+    def poll_now(self):
+        self.driver.execute_script("document.dispatchEvent(new Event('visibilitychange'))")
+
+    def tap_ok(self):
+        return self.driver.execute_script("return window.bdhRoborock.tapOK()")
+
+    def test_a_late_state_reply_never_brings_taps_back(self):
+        # A poll is still out when the page polls again (back from the
+        # background). The newer reply loses the binding; the older one,
+        # arriving after it, must not bring the old tap targets back.
+        fakes.seed_account()
+        conn = scene()
+        self.map_page(conn)
+        self.assertTrue(self.tap_ok())
+        self.driver.execute_script(self.HOLD_STATE + "window.__hold = true;")
+        self.poll_now()
+        self.until(lambda d: d.execute_script("return window.__held.length") == 1, "the older reply held back")
+        self.driver.execute_script("window.__hold = false;")
+        conn.binding = None                               # the newer reply: rooms can't be checked,
+        conn.status = status(battery=41)                  # and the battery has dropped
+        self.poll_now()
+        self.until(lambda d: not self.tap_ok(), "the newer reply turns taps off")
+        self.until(lambda d: "41%" in self.css(".rr-batt").text, "the newer battery")
+        self.driver.execute_script("window.__held[0]()")  # the older reply lands last
+        time.sleep(0.6)
+        self.assertIn("41%", self.css(".rr-batt").text, "a late reply must not overwrite a newer one")
+        self.assertFalse(self.tap_ok(), "a late reply must not turn taps back on")
+        x, y = self.centre_of(17)
+        self.click_at(x, y)
+        self.assertEqual(self.pressed(), set())
+
+    def test_a_restart_with_the_same_drawing_fetches_it_again_and_taps_come_back(self):
+        # An idle-stop or restart mints a new link for the very same drawing
+        # (same key): the page must fetch it again for the new link.
+        fakes.seed_account()
+        old = scene()
+        self.map_page(old)
+        self.assertTrue(self.tap_ok())
+        again = scene()
+        self.assertNotEqual(again.gen, old.gen)
+        self.assertEqual(ui.map_json(again)["key"], ui.map_json(old)["key"], "the same drawing, the same key")
+        connection.set_manager(again)
+        self.poll_now()
+        self.until(lambda d: self.tap_ok(), "taps back on the new link")
+        self.show_map()
+        x, y = self.centre_of(17)
+        self.click_at(x, y)
+        self.assertEqual(self.pressed(), {17})
+
+    def test_a_map_that_arrives_during_a_hold_is_not_hit_tested_until_drawn(self):
+        # A hold keeps the page from redrawing. A new drawing that arrives
+        # meanwhile (rooms 16 and 18 swapped places) must not be used for taps
+        # while the old one is still on screen.
+        fakes.seed_account()
+        conn = scene()
+        self.map_page(conn)
+        self.choose(17)
+        self.press("#clean-hold")
+        time.sleep(0.2)
+        before = self.rects()
+        x16, y16 = self.centre_of(16)
+        self.assertEqual(self.hit(x16, y16), 16)
+        conn.map_raw = fakes.plan({18: (1, 1, 60, 28), 17: (61, 1, 119, 28), 16: (1, 32, 60, 59),
+                                   19: (61, 32, 119, 59), 20: (1, 28, 119, 32)})
+        self.poll_now()
+        self.until(lambda d: d.execute_script("return window.bdhRoborock.mapCurrent()") is False,
+                   "the new drawing in, not yet drawn")
+        self.assertEqual(self.rects(), before, "still the old drawing on screen")
+        self.assertIn(self.hit(x16, y16), (16, None), "never the room the new drawing puts there")
+        self.assertFalse(self.tap_ok(), "no taps until the new drawing is on screen")
+        self.release()                                    # let go early: nothing is sent
+        self.until(lambda d: d.execute_script("return window.bdhRoborock.mapCurrent()") is True, "redrawn")
+        self.until(lambda d: self.rects() != before, "the new drawing on screen")
+        self.show_map()
+        x, y = self.centre_of(16)
+        self.assertEqual(self.hit(x, y), 16)
+
+    def ring_pixel(self, seg=16, other=20, out=1.5):
+        """The screen colour just outside ``seg``'s edge with ``other``."""
+        import io
+
+        from PIL import Image
+
+        edge, inside = self.shared_edge(self.rects()[seg], self.rects()[other])
+        (ex, ey), (ux, uy) = self.to_screen([edge, inside])
+        n = ((ux - ex) ** 2 + (uy - ey) ** 2) ** 0.5
+        px, py = ex - (ux - ex) / n * out, ey - (uy - ey) / n * out
+        # Labels and markers may sit on the edge: hide them for the sample.
+        self.driver.execute_script(
+            "const s = document.createElement('style'); s.id = 'rr-sample';"
+            "s.textContent = '.rr-map text, .rr-map .robot, .rr-map .dock { visibility: hidden }';"
+            "document.head.appendChild(s);")
+        shot = Image.open(io.BytesIO(self.driver.get_screenshot_as_png())).convert("RGB")
+        self.driver.execute_script("document.getElementById('rr-sample').remove()")
+        return shot.getpixel((int(round(px)), int(round(py))))
+
+    def test_the_chosen_room_has_a_white_ring_at_every_rotation(self):
+        fakes.seed_account()
+        conn = scene()
+        for night, ring in ((False, (255, 255, 255)), (True, (255, 243, 224))):
+            if night:
+                self.night()
+            for width, height in SIZES:
+                for turn in (0, 90, 180, 270):
+                    self.map_page(conn, width, height, query=f"?rot={turn}")
+                    self.assertEqual(self.driver.execute_script(
+                        "return document.body.classList.contains('theme-night')"), night)
+                    plain = self.ring_pixel()
+                    self.assertGreater(max(abs(a - b) for a, b in zip(plain, ring)), 40, f"not white unchosen: {plain}")
+                    self.tap('.rr-room[data-seg="16"]')
+                    time.sleep(0.25)
+                    got = self.ring_pixel()
+                    where = f"{'night' if night else 'day'} {turn}° @{width}"
+                    self.assertLessEqual(max(abs(a - b) for a, b in zip(got, ring)), 14, f"ring at {where}: {got}")
+                    self.tap('.rr-room[data-seg="16"]')
+                    time.sleep(0.25)
+                    self.assertGreater(max(abs(a - b) for a, b in zip(self.ring_pixel(), ring)), 40, "gone when cleared")
+
+    def test_unnamed_room_chips_are_full_contrast(self):
+        fakes.seed_account()
+        names = {k: v for k, v in fakes.ROOM_NAMES.items() if k != "9002"}
+        self.map_page(scene(room_names=names))
+        named, unnamed = self.driver.execute_script("""
+            const st = s => { const c = getComputedStyle(document.querySelector(s)); return [c.color, c.fontStyle]; };
+            return [st('.rr-room[data-seg="16"] .nm'), st('.rr-room[data-seg="17"] .nm')];""")
+        self.assertIn("un", self.css('.rr-room[data-seg="17"]').get_attribute("class").split())
+        self.assertRegex(self.css('.rr-room[data-seg="17"] .nm').get_attribute("textContent"), r"^Unnamed room\u00a0\d+$")
+        self.assertEqual(unnamed[0], named[0], "the same full-contrast text as a named room")
+        self.assertEqual(unnamed[1], "italic")
+        self.tap('.rr-room[data-seg="17"]')
+        self.assertEqual(self.pressed(), {17}, "and it can be chosen")
+
+    def test_a_state_that_unproves_the_drawing_stops_taps_before_the_new_map_arrives(self):
+        # The binding stays; only the drawing loses its proof (say the map
+        # refresh ran across a Wi-Fi drop). The map reply is held back: taps
+        # and the tap hint stop with the state reply, the list still works,
+        # and taps come back only when a proven drawing is on screen.
+        fakes.seed_account()
+        conn = scene()
+        self.map_page(conn)
+        self.assertTrue(self.tap_ok())
+        self.assertTrue(self.driver.find_elements("css selector", ".rr-mapcard .hint"))
         self.driver.execute_script("""
-            document.querySelector('svg.rr-map .room[data-seg="17"]')
-              .dispatchEvent(new MouseEvent('click', {bubbles: true}));""")
-        time.sleep(0.3)
-        self.assertEqual(self.driver.execute_script(
-            "return document.querySelectorAll('.rr-room[aria-pressed=\"true\"]').length"), 0)
-        self.assertIn("choose rooms first", self.css("#clean-hold").text.lower())
-        self.assertNotIn("tap rooms on the map", self.css("#rr").text.lower())
+            window.__held = []; const real = window.fetch;
+            window.fetch = (url, opts) => /api\\/map/.test(String(url)) && window.__holdMap
+              ? new Promise(done => window.__held.push(() => real(url, opts).then(done))) : real(url, opts);
+            window.__holdMap = true;""")
+        proven = conn._map
+        conn._map = dataclasses.replace(proven, bind=None)
+        self.poll_now()
+        self.until(lambda d: not self.tap_ok(), "taps off with the state reply")
+        self.until(lambda d: d.execute_script("return window.__held.length") >= 1, "the new map held back")
+        self.assertTrue(self.driver.execute_script("return window.bdhRoborock.mapCurrent()"), "the old drawing still shown")
+        self.assertFalse(self.driver.find_elements("css selector", ".rr-mapcard .hint"))
+        self.show_map()
+        x, y = self.centre_of(17)
+        self.click_at(x, y)
+        self.assertEqual(self.pressed(), set(), "a tap on the old drawing chooses nothing")
+        self.tap('.rr-room[data-seg="16"]')
+        self.assertEqual(self.pressed(), {16}, "the list still works")
+        self.tap('.rr-room[data-seg="16"]')
+        # The unproven drawing arrives: still no taps.
+        self.driver.execute_script("window.__holdMap = false; window.__held.forEach(f => f());")
+        time.sleep(0.6)
+        self.assertFalse(self.tap_ok())
+        # Proven again: taps are back once that drawing is the one on screen.
+        conn._map = proven
+        self.poll_now()
+        self.until(lambda d: self.tap_ok(), "taps back on a proven drawing")
+        self.show_map()
+        x, y = self.centre_of(17)
+        self.click_at(x, y)
+        self.assertEqual(self.pressed(), {17})
+
+    def test_room_names_wrap_without_an_ellipsis_or_a_lone_number(self):
+        fakes.seed_account()
+        names = {k: v for k, v in fakes.ROOM_NAMES.items() if k != "9002"}
+        conn = scene(room_names=names)
+        for width, height in ((390, 844), (1280, 800), (1440, 900), (1680, 1050), (1920, 1080)):
+            self.map_page(conn, width, height)
+            rows = self.driver.execute_script("""
+                return [...document.querySelectorAll('.rr-room .nm')].map(el => {
+                  const node = el.firstChild, text = node.textContent, r = document.createRange();
+                  const tops = [];
+                  for (let i = 0; i < text.length; i++) {
+                    if (/\\s/.test(text[i])) continue;
+                    r.setStart(node, i); r.setEnd(node, i + 1);
+                    const top = Math.round(r.getClientRects()[0].top);
+                    if (!tops.length || Math.abs(tops[tops.length - 1][0] - top) > 3) tops.push([top, '']);
+                    tops[tops.length - 1][1] += text[i];
+                  }
+                  const cs = getComputedStyle(el);
+                  return {name: text, lines: tops.map(t => t[1]), clipped: el.scrollHeight > el.clientHeight + 1,
+                          overflow: cs.textOverflow, clamp: cs.webkitLineClamp};
+                });""")
+            self.assertTrue(any(r["name"].startswith("Unnamed") for r in rows))
+            for row in rows:
+                where = f"{row['name']!r} @{width}: {row['lines']}"
+                self.assertLessEqual(len(row["lines"]), 2, where)
+                self.assertFalse(row["clipped"], where)
+                self.assertNotEqual(row["overflow"], "ellipsis", where)
+                self.assertIn(row["clamp"], ("none", "", None), where)
+                self.assertFalse(any(line.isdigit() for line in row["lines"]), f"a line with only the number: {where}")
+
+    def label_boxes(self):
+        return self.driver.execute_script("""
+            const out = {};
+            for (const t of document.querySelectorAll('svg.rr-map text')) {
+              const seg = t.dataset.seg, b = t.getBoundingClientRect();
+              let room = null;
+              for (const p of document.querySelectorAll('svg.rr-map .rr-draw path.room[data-seg="' + seg + '"]')) {
+                const q = p.getBoundingClientRect();
+                room = room ? [Math.min(room[0], q.left), Math.min(room[1], q.top), Math.max(room[2], q.right), Math.max(room[3], q.bottom)]
+                            : [q.left, q.top, q.right, q.bottom];
+              }
+              out[seg] = {text: t.textContent, lines: t.querySelectorAll('tspan').length || 1,
+                          box: [b.left, b.top, b.right, b.bottom], room: room};
+            }
+            return out;""")
+
+    def test_map_labels_fit_their_room_or_yield(self):
+        fakes.seed_account()
+        names = {k: v for k, v in fakes.ROOM_NAMES.items() if k != "9002"}
+        conn = scene(room_names=names)
+        wrapped = []
+        for width, height in SIZES:
+            for turn in (0, 90):
+                self.map_page(conn, width, height, query=f"?rot={turn}")
+                labels = self.label_boxes()
+                self.assertTrue(labels, "some labels drawn")
+                for seg, lab in labels.items():
+                    where = f"{lab['text']!r} at {turn}° @{width}"
+                    self.assertGreaterEqual(lab["box"][0], lab["room"][0] - 1, f"runs out of its room on the left: {where}")
+                    self.assertLessEqual(lab["box"][2], lab["room"][2] + 1, f"runs out of its room on the right: {where}")
+                    if lab["lines"] > 1:
+                        wrapped.append(where)
+                        lines = self.driver.execute_script(
+                            "return [...document.querySelectorAll('svg.rr-map text[data-seg=\"' + arguments[0] + '\"] tspan')]"
+                            ".map(t => t.textContent)", seg)
+                        self.assertEqual(len(lines), 2, where)
+                        self.assertFalse(any(line.isdigit() for line in lines), f"a lone number: {where}")
+                        self.assertTrue(lines[1].endswith("\u00a02") or not lines[1].startswith("2"), where)
+                    boxes = [l["box"] for s, l in labels.items() if s != seg]
+                    for o in boxes:
+                        b = lab["box"]
+                        self.assertFalse(b[0] < o[2] - 1 and b[2] > o[0] + 1 and b[1] < o[3] - 1 and b[3] > o[1] + 1,
+                                         f"labels overlap: {where}")
+        self.assertTrue(wrapped, "a label too wide for its room wraps somewhere")
+
+    def test_map_screens(self):
+        """Shots for the UX review: 0° and 90°, a tap selection, an unnamed area, an unmatched map."""
+        fakes.seed_account()
+        drawn = "return !!document.querySelector('svg.rr-map .rr-draw')"
+        url = reverse("roborock_index")
+        connection.set_manager(scene())
+        self.screens("map-rot0", url + "?rot=0", "#rr", "docked", ready=drawn, scroll=".rr-mapcard")
+        self.screens("map-rot90", url + "?rot=90", "#rr", "docked", ready=drawn, scroll=".rr-mapcard")
+        mapping = {seg: iot for seg, iot, _ in fakes.MAPPING if seg != 20}
+        connection.set_manager(scene(mapping=mapping, areas_listed={20: "-1"}))
+        self.screens("map-area", url, "#rr", "not a room", ready=drawn, scroll=".rr-mapcard")
+        connection.set_manager(scene(mapping={**{seg: iot for seg, iot, _ in fakes.MAPPING}, 21: "9005"}))
+        self.screens("map-unmatched", url, "#rr", "doesn't match", ready=drawn, scroll=".rr-mapcard")
+        conn = scene()
+        for width, height in SIZES:
+            for turn in (0, 90):
+                self.map_page(conn, width, height, query=f"?rot={turn}")
+                x, y = self.centre_of(17)
+                self.click_at(x, y)
+                self.assertEqual(self.pressed(), {17})
+                small = self.driver.execute_script(SMALL, "#rr")
+                if small:
+                    self.problems.append(f"map-tap @{width}: controls under 48 px: {small}")
+                if SHOTS:
+                    self.driver.save_screenshot(str(pathlib.Path(SHOTS) / f"map-tap{turn}-{width}.png"))
+        # An unnamed room's chip (full-contrast italic), chosen on the map.
+        names = {k: v for k, v in fakes.ROOM_NAMES.items() if k != "9002"}
+        unnamed = scene(room_names=names)
+        for width, height in SIZES + ((1440, 900),):
+            self.map_page(unnamed, width, height, query="?rot=0")
+            x, y = self.centre_of(17)
+            self.click_at(x, y)
+            self.assertEqual(self.pressed(), {17})
+            if SHOTS:
+                self.driver.save_screenshot(str(pathlib.Path(SHOTS) / f"map-unnamed-{width}.png"))
+        self.map_page(scene(), 1440, 900, query="?rot=90")
+        if SHOTS:
+            self.driver.save_screenshot(str(pathlib.Path(SHOTS) / "map-rot90-1440.png"))
+        # Night: a room chosen on the map (warm-white ring).
+        self.night()
+        for width, height in SIZES:
+            self.map_page(conn, width, height, query="?rot=0")
+            self.assertTrue(self.driver.execute_script("return document.body.classList.contains('theme-night')"))
+            x, y = self.centre_of(17)
+            self.click_at(x, y)
+            self.assertEqual(self.pressed(), {17})
+            if SHOTS:
+                self.driver.save_screenshot(str(pathlib.Path(SHOTS) / f"night-map-sel-{width}.png"))
+        self.assertNoProblems()
 
     # ---- only documented replies count ----------------------------------------
 
@@ -687,7 +1267,18 @@ class NotReadyScreenTests(ScreenTests):
     test_relink_before_the_hold_sends_nothing = test_relink_during_the_hold_sends_nothing = None
     test_relink_the_page_has_not_seen_is_refused_by_the_server = None
     test_a_tap_drawn_for_the_old_link_sends_nothing = None
-    test_changing_passes_during_the_hold_sends_nothing = test_map_rooms_are_not_tappable = None
+    test_changing_passes_during_the_hold_sends_nothing = None
+    test_map_taps_select_the_same_chip_at_every_rotation = test_overlapping_discs_choose_nothing = None
+    test_rotation_is_remembered_per_map_and_a_preview_is_not = test_rotate_and_taps_work_when_storage_throws = None
+    test_unproven_map_is_not_tappable = test_a_map_reply_checked_against_another_binding_gives_no_taps = None
+    test_an_unnamed_area_says_why_it_cannot_be_chosen = test_an_unmatched_map_says_so_and_the_list_still_works = None
+    test_map_screens = None
+    test_a_state_that_unproves_the_drawing_stops_taps_before_the_new_map_arrives = None
+    test_room_names_wrap_without_an_ellipsis_or_a_lone_number = test_map_labels_fit_their_room_or_yield = None
+    test_a_late_state_reply_never_brings_taps_back = None
+    test_a_restart_with_the_same_drawing_fetches_it_again_and_taps_come_back = None
+    test_a_map_that_arrives_during_a_hold_is_not_hit_tested_until_drawn = None
+    test_the_chosen_room_has_a_white_ring_at_every_rotation = test_unnamed_room_chips_are_full_contrast = None
     test_reply_decoding = test_a_contradictory_reply_after_a_real_send_is_not_confirmed = None
 
 
@@ -746,5 +1337,16 @@ class SettingsScreenTests(ScreenTests):
     test_relink_before_the_hold_sends_nothing = test_relink_during_the_hold_sends_nothing = None
     test_relink_the_page_has_not_seen_is_refused_by_the_server = None
     test_a_tap_drawn_for_the_old_link_sends_nothing = None
-    test_changing_passes_during_the_hold_sends_nothing = test_map_rooms_are_not_tappable = None
+    test_changing_passes_during_the_hold_sends_nothing = None
+    test_map_taps_select_the_same_chip_at_every_rotation = test_overlapping_discs_choose_nothing = None
+    test_rotation_is_remembered_per_map_and_a_preview_is_not = test_rotate_and_taps_work_when_storage_throws = None
+    test_unproven_map_is_not_tappable = test_a_map_reply_checked_against_another_binding_gives_no_taps = None
+    test_an_unnamed_area_says_why_it_cannot_be_chosen = test_an_unmatched_map_says_so_and_the_list_still_works = None
+    test_map_screens = None
+    test_a_state_that_unproves_the_drawing_stops_taps_before_the_new_map_arrives = None
+    test_room_names_wrap_without_an_ellipsis_or_a_lone_number = test_map_labels_fit_their_room_or_yield = None
+    test_a_late_state_reply_never_brings_taps_back = None
+    test_a_restart_with_the_same_drawing_fetches_it_again_and_taps_come_back = None
+    test_a_map_that_arrives_during_a_hold_is_not_hit_tested_until_drawn = None
+    test_the_chosen_room_has_a_white_ring_at_every_rotation = test_unnamed_room_chips_are_full_contrast = None
     test_reply_decoding = test_a_contradictory_reply_after_a_real_send_is_not_confirmed = None
