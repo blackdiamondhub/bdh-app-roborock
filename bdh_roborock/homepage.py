@@ -97,6 +97,9 @@ def run_shortcut(shortcut_id):
     conn = connection.manager()
     if not conn.ensure_started():
         raise ToolError("Try again")
+    # A tap can wake the app from idle stop: wait for the local session, keeping the send reserve.
+    if not conn.wait_local(deadline - connection.SEND_RESERVE - 0.2):
+        raise ToolError("Still connecting, try again")
     result = conn.command(shortcut_id, gen=conn.gen, deadline=deadline, shortcut=True)
     if result["result"] == connection.NOT_SENT:
         if result.get("reason") == "stale":

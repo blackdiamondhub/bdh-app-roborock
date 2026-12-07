@@ -52,7 +52,7 @@ SAY = {
     "busy": "The robot is still handling the last request. Ask again in a moment.",
     "not_set_up": "The robot vacuum isn't set up on this hub yet.",
     "relinked": "The robot connection just restarted, so nothing was sent. Please ask again.",
-    "pick": "I still can't tell which room you mean. You can pick it on the Vacuum screen.",
+    "pick": "I still can't tell which room you mean. You can choose it in the Roborock app.",
 }
 
 # Command refusal codes -> line. Anything not listed can't reach the robot.
@@ -67,9 +67,9 @@ _DESCRIBE_SAY = " Speak the reply's 'say' text as written."
 
 TOOLS = (
     Tool("clean_rooms", "Clean rooms",
-         "Start the robot vacuum on one or more rooms, by the room names the user said. If the reply has "
-         "'candidates', ask which one using its 'say' text, then call again with that exact name and "
-         "clarifying=true." + _DESCRIBE_SAY,
+         "Start the robot vacuum on the rooms the user named. If the reply has 'candidates', ask using its "
+         "'say', then call again with the full original list, the unclear room replaced by the chosen name, "
+         "the same passes and clarifying=true." + _DESCRIBE_SAY,
          params={"type": "object", "properties": {
              "rooms": {"type": "string", "minLength": 1, "maxLength": MAX_ROOMS_TEXT,
                        "description": "The rooms as the user said them, separated by commas."},
@@ -136,6 +136,10 @@ def _within(said, name):
                          for i in range(len(said) - n + 1))
 
 
+def _digits(key):
+    return [w for w in key.split() if w.isdigit()]
+
+
 def match_one(piece, rooms):
     """``piece`` against ``{seg: name}``: ``(seg, None)`` or ``(None, candidates)``.
 
@@ -158,19 +162,34 @@ def match_one(piece, rooms):
         return part[0], None
     if part:
         return None, part
-    close = [seg for seg, n in norm.items() if difflib.SequenceMatcher(None, key, n).ratio() >= FUZZY]
+    numbers = _digits(key)
+    close = [seg for seg, n in norm.items()
+             if _digits(n) == numbers and difflib.SequenceMatcher(None, key, n).ratio() >= FUZZY]
     if len(close) == 1:
         return close[0], None
     return None, close
 
 
+def _pieces(text, names):
+    """``text`` split at commas and semicolons, except where consecutive pieces
+    together are exactly one room's full name ("Living, Dining")."""
+    pieces = [p.strip() for p in re.split(r"[,;]", text) if p.strip()]
+    out, i = [], 0
+    while i < len(pieces):
+        for j in range(len(pieces), i, -1):
+            if j == i + 1 or normalise(" ".join(pieces[i:j])) in names:
+                out.append(" ".join(pieces[i:j]))
+                i = j
+                break
+    return out
+
+
 def match_rooms(text, rooms):
     """Every room in ``text`` -> ``{"segs": [...]}``, or the first problem:
-    ``{"ambiguous": piece, "candidates": [seg...]}`` / ``{"unknown": piece}``."""
+    ``{"ambiguous": piece, "candidates": [seg...]}`` / ``{"unknown": piece}``, with
+    the rooms that did resolve as ``resolved`` (never sendable: no ``segs``)."""
     segs, problems = [], []
-    for piece in (p.strip() for p in re.split(r"[,;]", text)):
-        if not piece:
-            continue
+    for piece in _pieces(text, {normalise(n) for n in rooms.values()}):
         key = normalise(piece)
         if re.search(r"\b(and|plus)\b", key) and key not in {normalise(n) for n in rooms.values()}:
             # "studio and pantry" (or "studio & pantry"): split unless the whole
@@ -191,7 +210,7 @@ def match_rooms(text, rooms):
     for kind in ("ambiguous", "unknown"):
         for problem in problems:
             if kind in problem:
-                return problem
+                return dict(problem, resolved=segs)
     return {"segs": segs}
 
 
@@ -235,9 +254,7 @@ class _Call:
         end = time.monotonic() + max(0.0, min(wait, self.left() - connection.SEND_RESERVE))
         while True:
             self.check()
-            channel = self.conn._channel
-            if channel is not None and channel.is_local_connected and self.conn._write_lock is not None \
-                    and self.conn.status is not None:
+            if self.conn.local_ready():
                 return
             if time.monotonic() >= end:
                 raise _Gone("not_ready")
@@ -327,7 +344,9 @@ def clean_rooms(args):
             if len(names) < 2:
                 # Two rooms with the same name: only the room list can tell them apart.
                 return _say("pick", result="pick_on_screen")
-            return {"result": "ambiguous", "candidates": names, "say": f"Which one: {_or_list(names)}?"}
+            resolved = [rooms[s] for s in found["resolved"]]
+            return {"result": "ambiguous", "candidates": names, "resolved": resolved,
+                    "say": f"Which one: {_or_list(names)}?"}
         names = sorted(rooms.values(), key=str.casefold)
         piece = found["unknown"]
         if len(names) <= 6:
@@ -358,6 +377,10 @@ def _simple(action):
     return _say("sent", result="sent")
 
 
+def _first_lower(text):
+    return text[:1].lower() + text[1:]
+
+
 def status(args):
     call = _Call()
     conn = call.conn
@@ -371,14 +394,15 @@ def status(args):
         except Exception:  # noqa: BLE001
             pass
     current = conn.status
-    if current is None or conn._clock() - (conn.status_at or 0) > connection.UNREACHABLE_AFTER:
+    if current is None or conn._clock() - (conn.status_at or 0) > connection.STALE_AFTER:
+        # The refresh failed: an older sample is not the robot's state now.
         return {"result": "unknown", "say": "I can't reach the robot right now."}
     state = current.get("state")
     battery = current.get("battery")
     tail = f", battery {battery} percent." if isinstance(battery, int) else "."
     error = current.get("error_code")
     if error or state in ui.ERROR:
-        say = f"The robot needs help: {ui.ERRORS.get(error, 'it has an error').lower()}."
+        say = f"The robot needs help: {_first_lower(ui.ERRORS.get(error, 'it has an error'))}."
     elif state in ui.OFFLINE:
         say = "I can't reach the robot right now."
     elif state in ui.CLEANING:

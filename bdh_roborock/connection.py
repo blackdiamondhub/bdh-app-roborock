@@ -1444,6 +1444,20 @@ class Connection:
             if not future.done():
                 future.cancel()
 
+    def local_ready(self):
+        """Local TCP is up and writes can be admitted (a cold start takes a few seconds)."""
+        channel = self._channel
+        return (channel is not None and channel.is_local_connected and self._write_lock is not None
+                and self.status is not None)
+
+    def wait_local(self, until):
+        """Wait until :meth:`local_ready` or ``until`` (``time.monotonic()``); True if ready."""
+        while not self.local_ready():
+            if self.closed or time.monotonic() >= until:
+                return False
+            time.sleep(0.1)
+        return True
+
     def command(self, action, segments=None, rev=None, passes=1, gen=None, *, deadline=None, shortcut=False):
         """Run a write from a request thread. Returns ``{"result", "reason"}``.
 
@@ -1716,6 +1730,8 @@ def stale_tap(action, status):
     state, in_cleaning = status.get("state"), status.get("in_cleaning")
     busy = bool(in_cleaning) or state in CLEANING_STATES | RETURNING_STATES | {PAUSED}
     if action == "whole":
+        if _returning(status):
+            return "Going home"
         if busy:
             return "Already cleaning"
         raise Refused("busy_robot")

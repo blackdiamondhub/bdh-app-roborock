@@ -3,6 +3,7 @@
 Every room name here is made up.
 """
 
+import asyncio
 import json
 import time
 from unittest.mock import patch
@@ -70,8 +71,8 @@ class MatcherTests(SimpleTestCase):
 
     def test_one_unresolved_piece_fails_the_whole_request(self):
         self.assertEqual(voice.match_rooms("studio, gallery", NAMES),
-                         {"ambiguous": "gallery", "candidates": [18, 19]})
-        self.assertEqual(voice.match_rooms("studio, garage", NAMES), {"unknown": "garage"})
+                         {"ambiguous": "gallery", "candidates": [18, 19], "resolved": [16]})
+        self.assertEqual(voice.match_rooms("studio, garage", NAMES), {"unknown": "garage", "resolved": [16]})
         # Ambiguity is asked about before an unknown room.
         self.assertIn("ambiguous", voice.match_rooms("garage, gallery", NAMES))
         # Joined by "and" or run together, every room must resolve: never just the one that did.
@@ -132,7 +133,7 @@ class VoiceTests(LiveBase, SimpleTestCase):
 
     def test_ambiguous_room_returns_candidates_and_sends_nothing(self):
         out = self.run_tool("clean_rooms", {"rooms": "gallery"})
-        self.assertEqual(out, {"result": "ambiguous", "candidates": ["Gallery 1", "Gallery 2"],
+        self.assertEqual(out, {"result": "ambiguous", "candidates": ["Gallery 1", "Gallery 2"], "resolved": [],
                                "say": "Which one: Gallery 1 or Gallery 2?"})
         self.nothing_sent()
 
@@ -285,6 +286,52 @@ class VoiceTests(LiveBase, SimpleTestCase):
         self.assertEqual(self.run_tool("status")["say"], "The robot is cleaning, battery 64 percent.")
         self.assertEqual(self.robot.writes, [])
 
+    def hook_tool(self, rooms, **args):
+        status, body = endpoints.hook(spec, {"hook": "run_tool", "tool_id": "clean_rooms",
+                                             "args": dict(args, rooms=rooms)})
+        self.assertEqual(status, 200)
+        return body["result"].get("_bdh", {}).get("answer", body["result"])
+
+    def test_a_number_is_never_fuzzed_into_another_room(self):
+        """"Gallery 3" when only Gallery 1 and 2 exist is unknown, never Gallery 2."""
+        name_rooms(self.robot, {**NAMES, 18: "Studio 2"})
+        for said in ("gallery 3", "studio 3", "galery 3"):
+            self.assertEqual(self.hook_tool(said)["result"], "unknown_room", said)
+        self.nothing_sent()
+
+    def test_an_exact_full_name_wins_over_splitting(self):
+        """A room called "Studio, Pantry" beside rooms "Studio" and "Pantry"."""
+        self.assertEqual(voice.match_rooms("bed and bath, studio", NAMES), {"segs": [20, 16]})
+        name_rooms(self.robot, {**NAMES, 20: "Studio, Pantry"})
+        out = self.hook_tool("studio, pantry")
+        self.assertEqual(out["result"], "sent", out)
+        self.assertEqual(self.robot.writes, [("app_segment_clean", [{"segments": [20]}])])
+
+    def test_a_clarification_keeps_the_other_rooms(self):
+        """Both calls, as the tool's instructions tell the assistant to make them."""
+        first = self.hook_tool("studio, gallery", passes=2)
+        self.assertEqual((first["result"], first["candidates"], first["resolved"]),
+                         ("ambiguous", ["Gallery 1", "Gallery 2"], ["Studio"]))
+        self.nothing_sent()
+        self.assertIn("full original list", voice.TOOLS[0].description)
+        second = self.hook_tool("studio, Gallery 2", passes=2, clarifying=True)
+        self.assertEqual(second["result"], "sent")
+        self.assertEqual(self.robot.writes, [("app_segment_clean", [{"segments": [16, 19], "repeat": 2}])])
+
+    def test_status_after_a_failed_refresh_is_not_given_as_current(self):
+        self.cleaning()
+        self.poll()
+        self.assertEqual(self.run_tool("status")["say"], "The robot is cleaning, battery 100 percent.")
+        self.conn.status_at -= connection.STALE_AFTER + 5        # the last sample is old...
+        self.local.is_connected = False                         # ...and the robot dropped off Wi-Fi
+        self.assertEqual(self.run_tool("status"), {"result": "unknown", "say": "I can't reach the robot right now."})
+
+    def test_the_error_line_keeps_its_own_capitals(self):
+        self.robot.status.update(error_code=3)
+        self.poll()
+        with patch.dict("bdh_roborock.ui.ERRORS", {3: "Wheel stuck near the TV"}):
+            self.assertEqual(self.run_tool("status")["say"], "The robot needs help: wheel stuck near the TV.")
+
     def test_tools_are_for_everyone_and_need_no_tap(self):
         status, body = endpoints.hook(spec, {"hook": "tools"})
         self.assertEqual(status, 200)
@@ -346,6 +393,35 @@ class ShortcutTests(LiveBase, SimpleTestCase):
         self.robot.status.update(state=6)
         self.assertEqual(homepage.run_shortcut("home"), "Going home")
         self.assertEqual(self.robot.writes, [])
+
+    def test_a_whole_home_tap_while_returning_says_going_home(self):
+        self.robot.status.update(state=6, in_cleaning=0)
+        self.assertEqual(homepage.run_shortcut("whole"), "Going home")
+        self.assertEqual(self.robot.writes, [])
+
+    def cold(self, delay):
+        """A fresh process woken by the tap: local session comes up after ``delay`` s."""
+        cold = fakes.fake_connection()
+        factory = cold._factory
+
+        async def slow(*a):
+            await asyncio.sleep(delay)
+            return await factory(*a)
+        cold._factory = slow
+        connection.set_manager(cold)
+        self.addCleanup(cold.close)
+        return cold
+
+    def test_the_first_tap_after_idle_stop_waits_for_the_connection(self):
+        cold = self.cold(0.8)
+        self.assertEqual(homepage.run_shortcut("whole"), homepage.SENT)
+        self.assertEqual(cold.fake_robot.writes, [("app_start", [])])
+
+    def test_a_cold_start_slower_than_the_budget_sends_nothing(self):
+        cold = self.cold(homepage.SHORTCUT_BUDGET + 1)
+        with self.assertRaisesMessage(ToolError, "Still connecting"):
+            homepage.run_shortcut("whole")
+        self.assertEqual(cold.fake_robot.writes, [])
 
     def test_a_robot_error_is_a_failure_not_a_stale_tap(self):
         self.robot.status.update(error_code=3)
