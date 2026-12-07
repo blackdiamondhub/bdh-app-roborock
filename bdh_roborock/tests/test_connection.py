@@ -954,13 +954,16 @@ class LocalSocketsTests(SimpleTestCase):
     class Handshake:
         """Like the library's LocalChannel: TCP connects, then a handshake that may hang."""
 
-        def __init__(self, port, hang=True, gate=None):
-            self.port, self.hang, self.gate = port, hang, gate
+        def __init__(self, port, hang=True, gate=None, direct=False):
+            self.port, self.hang, self.gate, self.direct = port, hang, gate, direct
             self._transport = None
             self.is_connected = False
 
         async def connect(self):
-            loop = asyncio.get_running_loop()
+            from roborock.devices.transport import local_channel
+            # Like LocalChannel, through the library's loop accessor; ``direct``
+            # stands for a library version that no longer uses it.
+            loop = asyncio.get_running_loop() if self.direct else local_channel.get_running_loop()
             if self.gate is not None:
                 await self.gate.wait()          # e.g. still resolving, or in the SYN
             self._transport, _ = await loop.create_connection(asyncio.Protocol, "127.0.0.1", self.port)
@@ -1014,6 +1017,29 @@ class LocalSocketsTests(SimpleTestCase):
             self.assertTrue(await self.eof(peers), "the robot side saw the socket close")
             self.assertTrue(await ledger.close_all(1.0))
         self.run_server(body)
+
+    def test_a_transport_opened_past_the_hook_fails_the_ledger(self):
+        # A library version whose connect no longer goes through the loop
+        # accessor: the ledger didn't own that socket from birth, so it can't
+        # vouch for it. It still closes it.
+        async def body(port, peers):
+            failed = []
+            ledger = connection.LocalSockets(timeout=1.0)
+            ledger.on_fail(lambda: failed.append(1))
+            channel = ledger.track(self.Handshake(port, hang=False, direct=True))
+            await channel.connect()
+            self.assertEqual(failed, [1])
+            self.assertTrue(await ledger.close_all(1.0))
+            self.assertTrue(await self.eof(peers))
+        self.run_server(body)
+
+    def test_the_loop_hook_only_acts_inside_a_tracked_connect(self):
+        from roborock.devices.transport import local_channel
+
+        async def body():
+            connection.LocalSockets().track(self.Handshake(0))     # installs the hook
+            self.assertIs(local_channel.get_running_loop(), asyncio.get_running_loop())
+        asyncio.run(body())
 
     def test_a_channel_that_drops_its_transport_without_closing_it(self):
         async def body(port, peers):
@@ -1206,10 +1232,22 @@ class LibraryRetryTests(fakes.Base, SimpleTestCase):
 
         async def hello(channel):
             test.hellos.append(channel)
+            if len(test.hellos) == 2 and "first_sock" in test.__dict__:
+                test.first_fd_at_retry = test.first_sock.fileno()
             if len(test.hellos) == 1:
                 if first_attempt == "stuck":
                     channel._transport.abort = lambda: None
                     channel._transport.close = lambda: None
+                if first_attempt == "draining":
+                    # Output queued to a peer that never reads; then the
+                    # library's own error, which it handles with a graceful
+                    # close() that drops its transport reference.
+                    transport = channel._transport
+                    test.first_sock = transport.get_extra_info("socket")
+                    transport.write(b"x" * (32 << 20))
+                    await asyncio.sleep(0.05)
+                    test.backed_up = transport.get_write_buffer_size()
+                    raise RoborockException("negotiation failed")
                 if first_attempt == "roborock":
                     raise RoborockException("negotiation failed")
                 raise RuntimeError("unexpected negotiation error")
@@ -1273,6 +1311,20 @@ class LibraryRetryTests(fakes.Base, SimpleTestCase):
         self.assertEqual(conn.command("whole"), {"result": "not_sent", "reason": "restart"})
         self.assertEqual(conn.command("rooms", [16], conn.binding.rev), {"result": "not_sent", "reason": "restart"})
         self.assertEqual(conn.fake_robot.writes, [])
+
+    def test_a_handled_handshake_error_with_a_draining_close_is_released_before_the_retry(self):
+        # Round-7: the library handles its own RoborockException with close():
+        # a graceful drain to a stalled peer, and its transport reference is
+        # gone before connect() returns. The ledger owned the transport from
+        # connection_made, so the first socket is released before the retry.
+        conn, log = self.connection("draining")
+        self.assertGreater(self.backed_up, 0, "output was backed up to the stalled peer")
+        self.assertEqual(log["failed"], ["RoborockException"])
+        self.assertEqual(self.first_fd_at_retry, -1, "released before the retry's handshake")
+        self.assertTrue(log["real"].is_connected, "the retry connected")
+        self.assertFalse(log["blocked_after_failure"])
+        self.assertFalse(connection.writes_blocked())
+        self.assertEqual(conn.command("whole")["result"], "ok")
 
     def test_the_initial_fallback_to_mqtt_survives_when_nothing_stays_open(self):
         conn, log = self.connection("roborock", retry=False)

@@ -44,6 +44,7 @@ to have the same room ids.
 import asyncio
 import concurrent.futures
 import contextlib
+import contextvars
 import dataclasses
 import hashlib
 import json
@@ -266,6 +267,83 @@ def _socket_closed(transport):
         return False
 
 
+# Set by LocalSockets around one tracked connect: called with each transport
+# the connect creates, from the protocol's ``connection_made``.
+_ACQUIRE = contextvars.ContextVar("roborock_local_acquire", default=None)
+
+
+class _AcquiringProtocol(asyncio.Protocol):
+    """Forwards every callback to the channel's protocol; hands the transport
+    to the ledger first, in ``connection_made``."""
+
+    def __init__(self, inner, acquire):
+        self._inner, self._acquire = inner, acquire
+
+    def connection_made(self, transport):
+        self._acquire(transport)
+        self._inner.connection_made(transport)
+
+    def connection_lost(self, exc):
+        self._inner.connection_lost(exc)
+
+    def data_received(self, data):
+        self._inner.data_received(data)
+
+    def eof_received(self):
+        return self._inner.eof_received()
+
+    def pause_writing(self):
+        self._inner.pause_writing()
+
+    def resume_writing(self):
+        self._inner.resume_writing()
+
+
+class _AcquiringLoop:
+    """The running loop, except that ``create_connection`` hands each new
+    transport to the ledger from ``connection_made``: before ``create_connection``
+    returns and before any library code holds it."""
+
+    def __init__(self, loop, acquire):
+        self._loop, self._acquire = loop, acquire
+
+    def __getattr__(self, name):
+        return getattr(self._loop, name)
+
+    async def create_connection(self, protocol_factory, *args, **kwargs):
+        acquire = self._acquire
+
+        def factory():
+            protocol = protocol_factory()
+            if isinstance(protocol, asyncio.BufferedProtocol):
+                # Not forwarded by the wrapper: refuse rather than open a
+                # socket the ledger can't own.
+                raise TypeError("buffered protocols are not supported")
+            return _AcquiringProtocol(protocol, acquire)
+        transport, protocol = await self._loop.create_connection(factory, *args, **kwargs)
+        return transport, protocol._inner          # the caller gets its own protocol back
+
+
+def _hook_library_loop():
+    """Route the library's local connects through :class:`_AcquiringLoop`.
+
+    ``LocalChannel.connect`` gets its loop from the module-level
+    ``get_running_loop()``. Outside a tracked connect the real loop comes
+    back unchanged. Idempotent.
+    """
+    from roborock.devices.transport import local_channel as lc
+    if getattr(lc.get_running_loop, "_bdh_acquiring", False):
+        return
+    original = lc.get_running_loop
+
+    def get_running_loop():
+        loop = original()
+        acquire = _ACQUIRE.get()
+        return _AcquiringLoop(loop, acquire) if acquire is not None else loop
+    get_running_loop._bdh_acquiring = True
+    lc.get_running_loop = get_running_loop
+
+
 class LocalSockets:
     """Every local TCP channel the library opens for one connection.
 
@@ -273,24 +351,31 @@ class LocalSockets:
     background reconnect loop) and can leave one open without closing it: a
     ``connect`` cancelled or failing mid-handshake with an error it doesn't
     handle, a failed subscribe, a graceful close still draining. Each channel
-    is made through :meth:`wrap`, so it is on this list from birth, and:
+    is made through :meth:`wrap`, so it is on this list from birth; each
+    transport it creates is acquired from the protocol's ``connection_made``
+    (see :class:`_AcquiringLoop`), before the library holds it, so a later
+    loss of the library's reference doesn't hide it. Then:
 
-    * an attempt that fails or is cancelled has its socket aborted and proven
+    * an attempt that fails or is cancelled has its sockets aborted and proven
       closed before ``connect`` returns, or the ledger fails;
     * a new attempt first aborts and proves closed every earlier channel (the
       library only reconnects to replace one), or the ledger fails;
+    * a connect that leaves the channel holding a transport the ledger did
+      not acquire fails the ledger (the hook no longer sees the library's
+      connects);
     * :meth:`close_all` waits for any connect in flight, seals the ledger (no
       later connect may open a socket), and aborts and proves closed every
-      transport ever seen.
+      transport not yet proven closed.
 
     "Proven closed" means the socket's descriptor was released within the
-    deadline (see :func:`_socket_closed`). A failure calls the ``on_fail``
+    deadline (see :func:`_socket_closed`); proven channels and transports
+    are then dropped from the ledger. A failure calls the ``on_fail``
     callback at once (the connection taints itself and blocks writes).
     """
 
     def __init__(self, timeout=None):
         self._channels = []
-        self._transports = []        # (channel, transport), every transport ever seen
+        self._transports = []        # (channel, transport) acquired and not yet proven closed
         self._connecting = set()
         self._sealed = False
         self._timeout = timeout
@@ -315,6 +400,7 @@ class LocalSockets:
         return make
 
     def track(self, channel):
+        _hook_library_loop()
         self._channels.append(channel)
         connect = channel.connect
 
@@ -325,6 +411,8 @@ class LocalSockets:
             done = asyncio.get_running_loop().create_future()
             self._connecting.add(done)
             try:
+                if not any(c is channel for c in self._channels):
+                    self._channels.append(channel)       # pruned earlier, connecting again
                 # The library only connects again to replace a channel: the
                 # earlier ones must be shut before this one can carry a write.
                 earlier = [c for c in self._channels if c is not channel]
@@ -333,14 +421,22 @@ class LocalSockets:
                 if self._sealed:
                     raise RoborockConnectionException("connection closed")
                 ok = False
+                token = _ACQUIRE.set(lambda transport: self._acquire(channel, transport))
                 try:
                     await connect()
                     ok = True
                 finally:
-                    self._seen(channel)
+                    _ACQUIRE.reset(token)
+                    held = getattr(channel, "_transport", None)
+                    if held is not None and not self._owns(held):
+                        # Opened past the hook: owned from here on, but the
+                        # ledger can no longer vouch for what it didn't see.
+                        self._acquire(channel, held)
+                        self._fail()
                     if not ok:
-                        # Failed or cancelled, maybe after TCP opened: abort it
-                        # and prove it closed, or fail now.
+                        # Failed or cancelled, maybe after TCP opened and the
+                        # library let go of it: abort it and prove it closed,
+                        # or fail now.
                         try:
                             if not await self._shut([channel]):
                                 self._fail()
@@ -353,9 +449,11 @@ class LocalSockets:
         channel.connect = tracked_connect
         return channel
 
-    def _seen(self, channel):
-        transport = getattr(channel, "_transport", None)
-        if transport is not None and not any(t is transport for _c, t in self._transports):
+    def _owns(self, transport):
+        return any(t is transport for _c, t in self._transports)
+
+    def _acquire(self, channel, transport):
+        if not self._owns(transport):
             self._transports.append((channel, transport))
 
     def _limit(self, timeout=None):
@@ -364,11 +462,13 @@ class LocalSockets:
         return self._timeout if self._timeout is not None else CLOSE_TIMEOUT
 
     async def _shut(self, channels, timeout=None):
-        """Close and abort ``channels``; ``True`` once every socket of theirs is released."""
+        """Close and abort ``channels``; ``True`` once every socket of theirs is released.
+
+        Proven channels and their transports are dropped from the ledger.
+        """
         if not channels:
             return True
         for channel in channels:
-            self._seen(channel)
             if channel.is_connected or getattr(channel, "_transport", None) is not None:
                 with contextlib.suppress(Exception):
                     channel.close()
@@ -382,6 +482,8 @@ class LocalSockets:
         deadline = loop.time() + self._limit(timeout)
         while True:
             if all(_socket_closed(t) for t in transports) and not any(c.is_connected for c in channels):
+                self._channels = [c for c in self._channels if not any(c is x for x in channels)]
+                self._transports = [(c, t) for c, t in self._transports if not any(t is x for x in transports)]
                 return True
             if loop.time() >= deadline:
                 return False
