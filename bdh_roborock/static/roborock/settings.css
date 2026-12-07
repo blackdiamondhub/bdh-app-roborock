@@ -1,6 +1,5 @@
 /* Roborock settings page: the SDK hub_settings look, with 48 px controls
    (the SDK's are 44) and the note/kv styles from the approved mockup. */
-.hst-main{max-width:900px}
 .hst-btn{height:48px;min-height:48px;padding:0 22px;border-radius:12px;border:0;font-size:15px;font-weight:600;display:inline-flex;align-items:center;gap:8px;white-space:nowrap}
 .hst-btn.ghost{background:rgba(255,255,255,.06);color:var(--mut,#a9b8cc)}
 .hst-btn:disabled{opacity:.55;cursor:default}
