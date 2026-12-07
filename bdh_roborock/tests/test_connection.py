@@ -1233,21 +1233,42 @@ class LibraryRetryTests(fakes.Base, SimpleTestCase):
     def connection(self, first_attempt, retry=True):
         """``first_attempt``: how the first handshake fails: ``unexpected`` (an error the
         library doesn't handle), ``stuck`` (unexpected, and its socket can't be released),
-        or ``roborock`` (the library's own error; it then closes gracefully)."""
+        or ``roborock`` (the library's own error; it then closes gracefully);
+        ``draining`` is ``roborock`` with output backed up to the stalled peer,
+        ``bypass`` is ``draining`` by a library that no longer uses the hooked
+        loop accessor, ``unreachable`` has nothing listening on the robot's
+        port (no socket at all)."""
+        from roborock.devices.transport import local_channel
         from roborock.devices.transport.local_channel import LocalChannel, create_local_session
         from roborock.exceptions import RoborockException
 
         test = self
+        if first_attempt == "bypass":
+            for target, name, value in ((connection, "_hook_library_loop", lambda: None),
+                                        (local_channel, "get_running_loop", asyncio.get_running_loop)):
+                bypass = patch.object(target, name, value)
+                bypass.start()
+                self.addCleanup(bypass.stop)
+        if first_attempt == "unreachable":
+            import socket
+            spare = socket.create_server(("127.0.0.1", 0))
+            port = spare.getsockname()[1]
+            spare.close()                                     # nothing listens there now
+            moved = patch.object(local_channel, "_PORT", port)
+            moved.start()
+            self.addCleanup(moved.stop)
 
         async def hello(channel):
             test.hellos.append(channel)
             if len(test.hellos) == 2 and "first_sock" in test.__dict__:
                 test.first_fd_at_retry = test.first_sock.fileno()
             if len(test.hellos) == 1:
+                # Whatever is left open is closed for good after the test.
+                test.addCleanup(channel._transport._sock.close)
                 if first_attempt == "stuck":
                     channel._transport.abort = lambda: None
                     channel._transport.close = lambda: None
-                if first_attempt == "draining":
+                if first_attempt in ("draining", "bypass"):
                     # Output queued to a peer that never reads; then the
                     # library's own error, which it handles with a graceful
                     # close() that drops its transport reference.
@@ -1335,12 +1356,167 @@ class LibraryRetryTests(fakes.Base, SimpleTestCase):
         self.assertFalse(connection.writes_blocked())
         self.assertEqual(conn.command("whole")["result"], "ok")
 
+    def test_a_bypassed_hook_and_a_dropped_reference_still_taint_before_the_retry(self):
+        # Round-8: a library that neither uses the hooked accessor nor keeps
+        # its transport after a handled error. The ledger never sees the
+        # socket; the kernel scan does, and the attempt taints at once.
+        conn, log = self.connection("bypass")
+        self.assertGreater(self.backed_up, 0, "output was backed up to the stalled peer")
+        self.assertNotEqual(self.first_sock.fileno(), -1, "the forgotten socket is really still open")
+        self.assertEqual(log["failed"], ["RoborockException"])
+        self.assertTrue(log["blocked_after_failure"], "tainted when the attempt ended")
+        self.assertIn("local", conn._unclean)
+        self.assertEqual(conn.command("whole"), {"result": "not_sent", "reason": "restart"})
+        self.assertEqual(conn.fake_robot.writes, [])
+
+    def test_an_unreachable_robot_falls_back_to_mqtt_untainted(self):
+        conn, log = self.connection("unreachable", retry=False)
+        self.assertEqual(log["failed"], ["RoborockConnectionException"])
+        self.assertEqual(self.hellos, [], "no socket ever opened")
+        self.assertFalse(log["blocked_after_failure"])
+        self.assertFalse(connection.writes_blocked(), "an unreachable robot doesn't taint")
+        self.assertIsNotNone(conn._channel, "established on the fallback")
+
     def test_the_initial_fallback_to_mqtt_survives_when_nothing_stays_open(self):
         conn, log = self.connection("roborock", retry=False)
         self.assertEqual(log["failed"], ["RoborockException"])
         self.assertTrue(self.peer.closed(0))
         self.assertFalse(connection.writes_blocked(), "an ordinary local failure doesn't taint")
         self.assertIsNotNone(conn._channel, "established on the fallback")
+
+
+class SocketScanTests(SimpleTestCase):
+    """The kernel backstop (/proc/self/fd + /proc/net/tcp*): only sockets to the robot count."""
+
+    def setUp(self):
+        import socket
+        self.socket = socket
+        self.servers = []
+        self.clients = []
+
+    def tearDown(self):
+        for s in self.clients + self.servers:
+            s.close()
+
+    def listen(self, host="127.0.0.1", port=0, family=None):
+        server = self.socket.create_server((host, port), family=family or self.socket.AF_INET)
+        self.servers.append(server)
+        return server.getsockname()[1]
+
+    def dial(self, host, port):
+        client = self.socket.create_connection((host, port))
+        self.clients.append(client)
+        return client
+
+    def test_decode(self):
+        self.assertEqual(connection._decode_endpoint("0100007F:1F90", False), ("127.0.0.1", 8080))
+        self.assertEqual(connection._decode_endpoint("0000000000000000FFFF00000100007F:E5B3", True),
+                         ("127.0.0.1", 58803))
+        self.assertEqual(connection._decode_endpoint("00000000000000000000000001000000:0050", True), ("::1", 80))
+
+    def test_only_sockets_to_the_robot_are_counted(self):
+        robot = self.listen()
+        broker = self.listen()                    # stands for MQTT / the cloud
+        other_host = self.listen("127.0.0.2", robot)   # the robot's port on another address
+        self.dial("127.0.0.1", broker)
+        self.dial("127.0.0.2", other_host)
+        endpoints = {connection._endpoint("127.0.0.1", robot)}
+        self.assertEqual(connection._open_sockets_to(endpoints), 0)
+        mine = self.dial("127.0.0.1", robot)
+        self.assertEqual(connection._open_sockets_to(endpoints), 1)
+        mine.close()
+        self.assertEqual(connection._open_sockets_to(endpoints), 0, "a closed socket no longer counts")
+
+    def test_ipv6_sockets_are_seen(self):
+        try:
+            port = self.listen("::1", family=self.socket.AF_INET6)
+        except OSError:
+            self.skipTest("no IPv6 loopback")
+        self.dial("::1", port)
+        self.assertEqual(connection._open_sockets_to({connection._endpoint("::1", port)}), 1)
+
+    def test_a_clean_close_all_ignores_unrelated_sockets(self):
+        robot = self.listen()
+        broker = self.listen()
+        self.dial("127.0.0.1", broker)
+        ledger = connection.LocalSockets(timeout=0.3, endpoints=[connection._endpoint("127.0.0.1", robot)])
+        self.assertTrue(asyncio.run(ledger.close_all()))
+
+    def test_an_untracked_socket_to_the_robot_fails_close_all(self):
+        robot = self.listen()
+        self.dial("127.0.0.1", robot)             # opened by nothing the ledger knows
+        failed = []
+        ledger = connection.LocalSockets(timeout=0.3, endpoints=[connection._endpoint("127.0.0.1", robot)])
+        ledger.on_fail(lambda: failed.append(1))
+        self.assertFalse(asyncio.run(ledger.close_all()))
+
+    def test_a_new_attempt_with_an_untracked_robot_socket_open_fails_first(self):
+        robot = self.listen()
+        self.dial("127.0.0.1", robot)             # left by something the ledger never saw
+        failed = []
+        ledger = connection.LocalSockets(timeout=0.3, endpoints=[connection._endpoint("127.0.0.1", robot)])
+        ledger.on_fail(lambda: failed.append(1))
+
+        class Quiet:
+            _transport = None
+            is_connected = False
+
+            async def connect(self):
+                self.is_connected = True        # opens nothing
+
+            def close(self):
+                self.is_connected = False
+        asyncio.run(ledger.track(Quiet()).connect())
+        self.assertEqual(failed, [1], "failed before the new attempt")
+
+    def test_an_unreadable_scan_is_unproven(self):
+        self.assertIsNone(connection._open_sockets_to({connection._endpoint("robot.local", 58867)}))
+        with patch.object(connection.os, "listdir", side_effect=PermissionError):
+            self.assertIsNone(connection._open_sockets_to({("127.0.0.1", 58867)}))
+        ledger = connection.LocalSockets(timeout=0.3, endpoints=[("127.0.0.1", 58867)])
+        with patch.object(connection.os, "listdir", side_effect=PermissionError):
+            self.assertFalse(asyncio.run(ledger.close_all()))
+
+
+class LibraryContractTests(SimpleTestCase):
+    """Fails CI if the pinned library changes in a way the socket ledger relies on."""
+
+    def test_the_library_is_pinned_exactly_and_installed_at_the_pin(self):
+        import importlib.metadata
+        import pathlib
+        import re
+        pyproject = pathlib.Path(connection.__file__).resolve().parents[1] / "pyproject.toml"
+        pins = re.findall(r'"python-roborock==([^"]+)"', pyproject.read_text())
+        self.assertEqual(len(pins), 1, "python-roborock is pinned with == exactly once")
+        self.assertEqual(importlib.metadata.version("python-roborock"), pins[0])
+
+    def test_local_connect_goes_through_the_hooked_accessor(self):
+        import inspect
+        from roborock.devices.transport import local_channel
+        source = inspect.getsource(local_channel.LocalChannel.connect)
+        self.assertIn("get_running_loop()", source)
+        self.assertNotIn("asyncio.get_running_loop", source)
+        self.assertIn("create_connection", source)
+
+        async def body(port):
+            ledger = connection.LocalSockets(timeout=1.0)
+            failed = []
+            ledger.on_fail(lambda: failed.append(1))
+            with patch.object(local_channel, "_PORT", port), \
+                    patch.object(local_channel.LocalChannel, "_hello", lambda _self: asyncio.sleep(0)):
+                channel = ledger.wrap(local_channel.create_local_session("k" * 16, "duid"))("127.0.0.1")
+                await channel.connect()
+            self.assertTrue(ledger._owns(channel._transport), "acquired from connection_made")
+            self.assertEqual(failed, [])
+            self.assertTrue(await ledger.close_all())
+
+        async def main():
+            server = await asyncio.start_server(lambda _r, _w: None, "127.0.0.1", 0)
+            try:
+                await body(server.sockets[0].getsockname()[1])
+            finally:
+                server.close()
+        asyncio.run(main())
 
 
 class GuardTests(SimpleTestCase):

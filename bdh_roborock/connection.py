@@ -311,17 +311,77 @@ class _AcquiringLoop:
         return getattr(self._loop, name)
 
     async def create_connection(self, protocol_factory, *args, **kwargs):
-        acquire = self._acquire
+        # Build and check the protocol before any socket is opened.
+        protocol = protocol_factory()
+        if isinstance(protocol, asyncio.BufferedProtocol):
+            # Not forwarded by the wrapper: refuse rather than open a socket
+            # the ledger can't own.
+            raise TypeError("buffered protocols are not supported")
+        wrapped = _AcquiringProtocol(protocol, self._acquire)
+        transport, _ = await self._loop.create_connection(lambda: wrapped, *args, **kwargs)
+        return transport, protocol                 # the caller gets its own protocol back
 
-        def factory():
-            protocol = protocol_factory()
-            if isinstance(protocol, asyncio.BufferedProtocol):
-                # Not forwarded by the wrapper: refuse rather than open a
-                # socket the ledger can't own.
-                raise TypeError("buffered protocols are not supported")
-            return _AcquiringProtocol(protocol, acquire)
-        transport, protocol = await self._loop.create_connection(factory, *args, **kwargs)
-        return transport, protocol._inner          # the caller gets its own protocol back
+
+def _decode_endpoint(field, v6):
+    """``ip, port`` from a /proc/net/tcp(6) address field such as ``0100007F:1F90``."""
+    import ipaddress
+    addr, port = field.split(":")
+    raw = bytes.fromhex(addr)
+    raw = b"".join(raw[i:i + 4][::-1] for i in range(0, len(raw), 4))   # per 32-bit word, host order
+    ip = ipaddress.ip_address(raw)
+    if v6 and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return str(ip), int(port, 16)
+
+
+def _endpoint(host, port):
+    """A comparable ``(ip, port)``, or ``None`` when ``host`` isn't an IP literal."""
+    import ipaddress
+    try:
+        ip = ipaddress.ip_address(str(host).strip("[]"))
+    except ValueError:
+        return None
+    if getattr(ip, "ipv4_mapped", None) is not None:
+        ip = ip.ipv4_mapped
+    return str(ip), int(port)
+
+
+def _open_sockets_to(endpoints):
+    """How many of this process's TCP sockets are connected to any of ``endpoints``.
+
+    Read from the kernel, not from any library: the socket inodes behind
+    /proc/self/fd, matched against the remote address in /proc/net/tcp and
+    tcp6. ``None`` when that can't be read (unproven).
+    """
+    if not endpoints:
+        return 0
+    if any(e is None for e in endpoints):
+        return None
+    try:
+        inodes = set()
+        for name in os.listdir("/proc/self/fd"):
+            try:
+                link = os.readlink(f"/proc/self/fd/{name}")
+            except OSError:
+                continue                       # closed while we looked
+            if link.startswith("socket:["):
+                inodes.add(link[8:-1])
+        found = 0
+        read = False
+        for table, v6 in (("/proc/net/tcp", False), ("/proc/net/tcp6", True)):
+            try:
+                with open(table, encoding="ascii") as fh:
+                    next(fh)
+                    read = True
+                    for line in fh:
+                        parts = line.split()
+                        if len(parts) > 9 and parts[9] in inodes and _decode_endpoint(parts[2], v6) in endpoints:
+                            found += 1
+            except FileNotFoundError:
+                continue                       # no IPv6 table
+        return found if read else None
+    except Exception:  # noqa: BLE001 - anything unexpected is unproven
+        return None
 
 
 def _hook_library_loop():
@@ -369,16 +429,26 @@ class LocalSockets:
 
     "Proven closed" means the socket's descriptor was released within the
     deadline (see :func:`_socket_closed`); proven channels and transports
-    are then dropped from the ledger. A failure calls the ``on_fail``
-    callback at once (the connection taints itself and blocks writes).
+    are then dropped from the ledger.
+
+    The backstop, independent of the library: each of those three points
+    (a failed attempt, before a new attempt, ``close_all``) also asks the
+    kernel whether this process still holds any TCP socket to the robot's
+    address (see :func:`_open_sockets_to`). Any such socket left past the
+    deadline, or a scan that can't be read, fails the ledger: that covers a
+    library that bypasses the hook and drops its reference too.
+
+    A failure calls the ``on_fail`` callback at once (the connection taints
+    itself and blocks writes).
     """
 
-    def __init__(self, timeout=None):
+    def __init__(self, timeout=None, endpoints=()):
         self._channels = []
         self._transports = []        # (channel, transport) acquired and not yet proven closed
         self._connecting = set()
         self._sealed = False
         self._timeout = timeout
+        self._endpoints = set(endpoints)   # (ip, port) of the robot: what the backstop looks for
         self.failed = False
         self._on_fail = None
 
@@ -396,8 +466,22 @@ class LocalSockets:
     def wrap(self, session):
         """A local-session factory whose channels are all tracked."""
         def make(host):
+            from roborock.devices.transport import local_channel
+            self._endpoints.add(_endpoint(host, local_channel._PORT))
             return self.track(session(host))
         return make
+
+    async def _none_open(self, timeout=None):
+        """``True`` once the kernel shows no socket of ours to the robot (within the deadline)."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self._limit(timeout)
+        while True:
+            count = _open_sockets_to(self._endpoints)
+            if count == 0:
+                return True
+            if count is None or loop.time() >= deadline:
+                return False
+            await asyncio.sleep(0.01)
 
     def track(self, channel):
         _hook_library_loop()
@@ -416,7 +500,7 @@ class LocalSockets:
                 # The library only connects again to replace a channel: the
                 # earlier ones must be shut before this one can carry a write.
                 earlier = [c for c in self._channels if c is not channel]
-                if not await self._shut(earlier):
+                if not await self._shut(earlier) or not await self._none_open():
                     self._fail()
                 if self._sealed:
                     raise RoborockConnectionException("connection closed")
@@ -438,7 +522,7 @@ class LocalSockets:
                         # library let go of it: abort it and prove it closed,
                         # or fail now.
                         try:
-                            if not await self._shut([channel]):
+                            if not await self._shut([channel]) or not await self._none_open():
                                 self._fail()
                         except asyncio.CancelledError:
                             self._fail()
@@ -455,6 +539,8 @@ class LocalSockets:
     def _acquire(self, channel, transport):
         if not self._owns(transport):
             self._transports.append((channel, transport))
+            with contextlib.suppress(Exception):
+                self._endpoints.add(_endpoint(*transport.get_extra_info("peername")[:2]))
 
     def _limit(self, timeout=None):
         if timeout is not None:
@@ -496,7 +582,11 @@ class LocalSockets:
             await asyncio.wait(list(self._connecting), timeout=self._limit(timeout))
             if self._connecting:
                 return False
-        return await self._shut(list(self._channels), timeout)
+        if not await self._shut(list(self._channels), timeout):
+            return False
+        # The backstop: nothing the ledger never saw is still open either.
+        return await self._none_open(timeout)
+
 
 async def _real_channel(robot, user_data, on_unauthorized):
     """Build the selected robot's V1Channel, an async MQTT closer and its local-socket ledger.
