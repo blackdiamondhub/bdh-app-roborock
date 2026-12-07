@@ -1,3 +1,79 @@
-# bdh-app-roborock
+# Roborock
 
-A BlackDiamondHub app for Roborock robot vacuums: it shows each robot's status, rooms, map, consumables and dock state on the hub, and runs cleaning from the hub. It talks to the robot over the local network where possible and through the Roborock cloud where it has to. Design and status: [issue #1](https://github.com/blackdiamondhub/bdh-app-roborock/issues/1).
+A BlackDiamondHub app for a Roborock robot vacuum (built for a Saros 10R). It
+shows what the robot is doing, draws the map, and lets anyone at the lodge
+pause it, resume it, send it home or clean chosen rooms. An admin signs in to
+the Roborock account once in hub Settings. Design: issue #1.
+
+## How it works
+
+- **One robot, one connection.** The container keeps one lazy, shared
+  connection to the robot picked at sign-in (`connection.py`). It builds that
+  robot's channel directly instead of the library's device manager, which
+  would connect every device on the account.
+- **Commands go over the home network only.** Pause, resume, home and room
+  cleaning are sent over the local TCP session, after a liveness check, and
+  never through the cloud. They are sent once, never replayed. If the robot
+  doesn't answer, the page says "Not confirmed - check the robot".
+- **A fail-closed allowlist** (`guard.py`) sits under the library: every
+  frame it would publish is checked, and only known reads (status, room
+  mapping, map) and the five slice-1 writes pass, and the writes only on
+  the local channel. Cloud write APIs (scenes, routines, firmware) are blocked.
+- **Rooms come from the robot's map.** Segment ids are checked against the
+  active map just before sending. If the map can't be verified (old, a
+  different floor, or its rooms changed), choosing rooms is disabled and
+  Whole home still works. Saved per-room settings (suction, mop, passes) are
+  never written.
+- **The map is only an aid.** The upstream parser handles framing and
+  decompression; `masks.py` adds room outlines for tapping. Maps in an
+  untested format fall back to the room list.
+- **Passes 1/2/3** apply to this clean only; saved per-room settings are
+  never written.
+
+## Data and secrets
+
+- The tokens, the chosen robot and the sign-in challenge live in the hub
+  secret store (`bdh_sdk.secrets`), never in files.
+- `/data/roborock-cache.json` is a small, versioned, schema-checked JSON
+  cache (no pickle) with no tokens, keys or ids. It is written atomically and
+  discarded if corrupt.
+- A log filter is installed before the library is first used. It redacts
+  tokens, keys, device ids, emails and codes, including in tracebacks.
+- Sign-in codes are throttled across processes: 3 an hour, 8 a day, 5 tries
+  per code. Signing out wipes everything. A revoked sign-in keeps working
+  locally and asks the admin to sign in again.
+
+## Not in this version
+
+Voice tools and shortcuts (slice 2), the maintenance and routines tabs
+(slice 3), the cleaning path overlay and night theme.
+
+## Develop and test
+
+Use builder.mi, not a production hub. CI (`app-ci@v0.65.0b3`) runs the tests inside
+the real hub, plus a Selenium job.
+
+TODO: `ci.yml` and `release.yml` call the SDK workflows at `@v0.65.0b3` with
+`sdk_ref: v0.65.0b3`, because hub main needs SDK 0.65. Go back to `@v0` (and
+drop `sdk_ref`) once 0.65.0 is final.
+
+To run the tests by hand in a hub checkout:
+
+```sh
+pip install -r requirements.txt bdh-sdk-wheel -e /path/to/bdh-app-roborock
+python manage.py test bdh_roborock --settings=BlackDiamondHub.settings_test --exclude-tag=selenium
+python manage.py test bdh_roborock --tag=selenium      # needs Chrome; RR_SHOTS=<dir> keeps screenshots
+python -m bdh_sdk.lint /path/to/bdh-app-roborock
+```
+
+Tests use synthetic robots and maps (`tests/fakes.py`) and the public
+fixtures in `tests/fixtures`. Never commit real room names, maps, ids or
+network data.
+
+## Plugin
+
+`network=lan`, `lifecycle=on_demand`, `memory_mb=192`. Pins
+`python-roborock==7.38.0` and `vacuum-map-parser-roborock==0.1.5`. Version
+`0.1.0b1` ships to the beta catalog: after a release, run the catalog
+`build.yml` for `roborock` and install through hub Settings on Mercer Island.
+Promotion to stable is a separate decision, not part of this release.

@@ -1,0 +1,254 @@
+/* Roborock: dark touchscreen UI matching Gemstone (1920x1080 wall, phone <= 700 px).
+   Ported from the approved mockups. Classes are prefixed rr- so Bootstrap names can't leak in. */
+.rr-page *{box-sizing:border-box}
+html,body{margin:0;height:100%}
+body.rr-page{background:#0B0D10;color:rgba(255,255,255,.92);font:24px/1.3 system-ui,"Segoe UI",Roboto,Arial,sans-serif;-webkit-text-size-adjust:100%}
+/* Element-only reset: anything with a class (rooms, hold bar) must be able to override it. */
+button{font:inherit;color:inherit;border:0;background:none;padding:0;cursor:pointer}
+.rr a{color:inherit;text-decoration:none}
+[hidden]{display:none!important}
+:root,.rr,.rr-bare{--bg:#0B0D10;--s1:#15181D;--s2:#1E2229;--s3:#2A2F38;--t:rgba(255,255,255,.92);--t2:rgba(255,255,255,.66);--t3:rgba(255,255,255,.5);
+  --acc:#5ba4e6;--acc2:#7cc4ff;--acc-l:#b5ddff;--ok:#15803d;--warn:#b45309;--bad:#b91c1c;--slate:#475569;
+  --ok-t:#7fd8a4;--warn-t:#fbbf5a;--bad-t:#ff9a9a;
+  --bdh-hold-muted:#9aa3b2;--bdh-hold-danger-fg:#ff9a9a}
+.rr{position:fixed;left:0;right:0;bottom:0;top:0;z-index:1040;color:var(--t);font:24px/1.3 system-ui,"Segoe UI",Roboto,Arial,sans-serif;display:flex;background:var(--bg);overflow:hidden}
+/* Night (18:00-06:00, rule 6): near-black surfaces, warm dimmed text, amber accent. */
+body.theme-night .rr,body.theme-night .rr-bare{--bg:#050506;--s1:#0e0f12;--s2:#17191d;--s3:#22252b;
+  --t:rgba(255,238,220,.84);--t2:rgba(255,238,220,.6);--t3:rgba(255,238,220,.42);
+  --acc:#f2a65a;--acc2:#ffc489;--acc-l:#ffd3a3;--ok-t:#8fcf9f;--warn-t:#f0b45a;--bad-t:#f39a8f}
+body.theme-night.rr-page{background:#050506}
+
+.rr-main{flex:1;min-width:0;position:relative;display:flex}
+.rr-pg{flex:1;min-width:0;padding:28px 40px;display:flex;gap:28px;overflow-y:auto;scrollbar-width:none}
+.rr-pg::-webkit-scrollbar{display:none}
+
+/* ── Cards ── */
+.rr-card{background:var(--s1);border-radius:24px;padding:24px 28px;position:relative}
+.rr-h{display:flex;align-items:center;gap:16px;min-height:48px}
+.rr-h h2{font-size:28px;font-weight:600;margin:0}
+.rr-h .grow{flex:1}
+
+/* ── Status strip (compact: the room picker is the main thing) ── */
+.rr-strip{padding:18px 24px}
+.rr-status{display:flex;gap:20px;align-items:center}
+.rr-sico{width:72px;height:72px;border-radius:20px;flex:none;display:grid;place-items:center;background:var(--s2);color:var(--acc2)}
+.rr-sico svg{width:42px;height:42px}
+.rr-sico.ok{background:rgba(21,128,61,.22);color:var(--ok-t)}
+.rr-sico.bad{background:var(--bad);color:#fff}
+.rr-sico.warn{background:var(--warn);color:#fff}
+.rr-sico.busy{background:rgba(91,164,230,.18);color:var(--acc2)}
+body.theme-night .rr-sico.busy{background:rgba(242,166,90,.18)}
+.rr-sinfo{flex:1;min-width:0}
+.rr-stitle{font-size:32px;font-weight:600;line-height:1.15;display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.rr-facts{display:flex;flex-wrap:wrap;gap:4px 22px;margin-top:6px;font-size:20px;color:var(--t2)}
+.rr-facts .f{display:flex;align-items:center;gap:8px;min-height:32px}
+.rr-facts .f svg{width:22px;height:22px;flex:none}
+.rr-facts b{color:var(--t);font-weight:600}
+.rr-facts a.f{color:var(--warn-t);position:relative}
+.rr-facts a.f::after{content:"";position:absolute;left:-6px;right:-6px;top:50%;height:48px;transform:translateY(-50%)}
+.rr-batt{display:inline-flex;align-items:center;gap:8px;height:40px;padding:0 14px;border-radius:999px;background:var(--s2);font-size:20px;font-weight:600;color:var(--t)}
+.rr-batt svg{width:28px;height:20px}
+.rr-pill{display:inline-flex;align-items:center;gap:8px;height:36px;padding:0 14px;border-radius:999px;font-size:18px;font-weight:700;letter-spacing:.02em;color:#fff;white-space:nowrap}
+.rr-pill svg{width:18px;height:18px}
+.rr-pill.ok{background:var(--ok)}.rr-pill.warn{background:var(--warn)}.rr-pill.bad{background:var(--bad)}.rr-pill.slate{background:var(--slate)}
+.rr-pill.voice{background:var(--s3);color:var(--t)}
+.rr-prog{height:12px;border-radius:6px;background:var(--s3);margin-top:16px;overflow:hidden}
+.rr-prog i{display:block;height:100%;border-radius:6px;background:var(--acc)}
+.rr-ctl{display:flex;gap:14px;flex-wrap:wrap;flex:none}
+.rr-stale{display:inline-flex;align-items:center;gap:6px}
+.rr-stale svg{width:.8em;height:.8em;flex:none}
+.rr-btn{height:72px;min-width:72px;padding:0 30px;border-radius:20px;background:var(--s2);font-size:22px;font-weight:600;display:inline-flex;align-items:center;justify-content:center;gap:12px;white-space:nowrap}
+.rr-btn svg{width:28px;height:28px;flex:none}
+.rr-btn.pri{background:#1d6fc0;color:#fff}
+body.theme-night .rr-btn.pri{background:#2a211a;color:#ffcf9e;box-shadow:inset 0 0 0 2px #f2a65a}
+.rr-btn:disabled{color:var(--t3);cursor:default}
+.rr-btn.sm{height:56px;padding:0 22px;font-size:20px;border-radius:16px}
+
+/* ── Notes (rule 40): every note sits in a tinted box ── */
+.rr-note{display:flex;gap:14px;align-items:flex-start;border-radius:18px;padding:18px 22px;font-size:21px;line-height:1.35;background:rgba(71,85,105,.28);color:var(--t)}
+.rr-note svg{width:26px;height:26px;flex:none;margin-top:1px}
+.rr-note.warn{background:rgba(180,83,9,.22)}.rr-note.warn svg{color:var(--warn-t)}
+.rr-note.bad{background:rgba(185,28,28,.22)}.rr-note.bad svg{color:var(--bad-t)}
+.rr-note.ok{background:rgba(21,128,61,.2)}.rr-note.ok svg{color:var(--ok-t)}
+.rr-note .lnk,.rr-lnk{color:var(--acc2);font-weight:600;position:relative;white-space:nowrap}
+.rr-note .lnk::after,.rr-lnk::after{content:"";position:absolute;left:50%;top:50%;width:calc(100% + 16px);min-width:48px;height:48px;transform:translate(-50%,-50%)}
+.rr-note.small{font-size:19px;padding:14px 18px}
+
+/* ── Clean page layout: strip on top, then room picker (wide, first) + map (secondary) ── */
+.rr-cleanpg{flex-direction:column;gap:20px;padding-top:24px}
+.rr-row{display:flex;gap:24px;align-items:flex-start}
+.rr-core{flex:1;min-width:0}
+.rr-core .rr-h h2{font-size:32px}
+
+/* ── Map ── */
+.rr-mapcard{flex:0 0 520px;width:520px;display:flex;flex-direction:column;padding:16px 18px 14px}
+@media (max-width:1500px){.rr-mapcard{flex-basis:400px;width:400px}}
+.rr-maphd{display:flex;align-items:center;gap:12px;min-height:40px;padding:0 6px}
+.rr-maphd .floor{font-size:22px;font-weight:600}
+.rr-maphd .grow{flex:1}
+.rr-maphd .hint{font-size:17px;color:var(--t2)}
+.rr-mapwrap{position:relative;display:flex;align-items:center;justify-content:center}
+.rr-map{width:100%;height:auto;max-height:calc(100vh - 400px);display:block;touch-action:manipulation}
+.rr-mapoff{width:100%;aspect-ratio:316/455;border:2px dashed var(--s3);border-radius:18px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;text-align:center;padding:24px;color:var(--t2);font-size:19px}
+.rr-mapoff svg{width:64px;height:64px;color:var(--t3)}
+.rr-mapoff b{font-size:24px;color:var(--t)}
+.rr-skmap{width:100%;aspect-ratio:316/455;border-radius:18px}
+.rr-skroom{height:72px;border-radius:18px}
+.rr-map .room{cursor:pointer;transition:opacity .15s}
+.rr-map.has-sel .room:not(.sel){opacity:.35}
+.rr-map .room.sel{stroke:#fff;stroke-width:calc(1.6px * var(--k,1));paint-order:stroke}
+body.theme-night .rr-map .room.sel{stroke:#fff3e0}
+/* Night: dim the room colours so the map doesn't glare in a dark room. */
+body.theme-night .rr-map .room{fill-opacity:.68}
+.rr-map .room.done{opacity:.55}
+.rr-map .room.now{stroke:#fff;stroke-width:calc(1.6px * var(--k,1));paint-order:stroke;opacity:1}
+.rr-map.locked .room{cursor:default}
+.rr-map text{font:600 9px system-ui,"Segoe UI",Roboto,Arial,sans-serif;fill:#fff;stroke:rgba(8,10,14,.85);stroke-width:calc(2.4px * var(--k,1));paint-order:stroke;stroke-linejoin:round;text-anchor:middle;pointer-events:none}
+.rr-map text.un{font-style:italic;fill:#e6ebf2}
+.rr-map .robot{pointer-events:none}
+.rr-mapstale{position:absolute;left:8px;bottom:8px;display:flex;align-items:center;gap:8px;background:rgba(16,20,28,.9);border-radius:12px;padding:8px 14px;font-size:18px}
+.rr-mapstale svg{width:18px;height:18px}
+.rr-legend{display:flex;gap:18px;font-size:17px;color:var(--t2);padding:10px 6px 0;flex-wrap:wrap}
+.rr-legend span{display:inline-flex;align-items:center;gap:8px}
+.rr-legend svg{width:20px;height:20px}
+
+/* ── Room picker ── */
+.rr-sets{display:flex;flex-wrap:wrap;gap:12px;margin-top:12px}
+.rr-rooms{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin-top:16px}
+@media (max-width:1500px){.rr-rooms{grid-template-columns:repeat(3,minmax(0,1fr))}}
+.rr-rooms.job{grid-template-columns:repeat(3,minmax(0,1fr))}
+.rr-room{height:72px;border-radius:18px;background:var(--s2);display:flex;align-items:center;gap:14px;padding:0 16px 0 14px;font-size:21px;font-weight:600;text-align:left;min-width:0;position:relative}
+.rr-room .sw{width:16px;height:40px;border-radius:6px;flex:none}
+.rr-room .nm{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;line-height:1.15}
+.rr-room .ck{width:32px;height:32px;border-radius:50%;border:2px solid var(--t3);flex:none;display:grid;place-items:center;color:transparent}
+.rr-room .ck svg{width:20px;height:20px}
+.rr-room.sel{background:#22344c;box-shadow:inset 0 0 0 3px var(--acc)}
+body.theme-night .rr-room.sel{background:#3a2a1a}
+.rr-room.sel .ck{background:var(--acc);border-color:var(--acc);color:#fff}
+body.theme-night .rr-room.sel .ck{color:#2a1a08}
+.rr-room.un .nm{font-style:italic;font-weight:500;color:var(--t2)}
+.rr-room:disabled,.rr-room[aria-disabled="true"]{cursor:default}
+.rr-core .rr-room[aria-disabled="true"]:not(.job){opacity:.5}
+.rr-room .tag{font-size:16px;font-weight:700;padding:4px 10px;border-radius:999px;flex:none;display:inline-flex;gap:6px;align-items:center}
+.rr-room .tag svg{width:16px;height:16px}
+.rr-room .tag.done{background:rgba(21,128,61,.3);color:var(--ok-t)}
+.rr-room .tag.now{background:#1d6fc0;color:#fff}
+body.theme-night .rr-room .tag.now{background:#f2a65a;color:#2a1a08}
+.rr-room .tag.next{background:var(--s3);color:var(--t2)}
+.rr-room.job{box-shadow:inset 0 0 0 2px var(--s3)}
+.rr-ghost{height:56px;min-width:56px;padding:0 20px;border-radius:16px;background:var(--s2);font-size:19px;font-weight:600;color:var(--t2)}
+.rr-ghost:disabled{opacity:.45}
+.rr-opts{display:flex;align-items:center;gap:14px;margin-top:16px;flex-wrap:wrap}
+.rr-opts .lbl{font-size:20px;color:var(--t2)}
+.rr-optnote{display:inline-flex;align-items:center;gap:8px;font-size:18px;color:var(--t2);margin-left:auto}
+.rr-optnote svg{width:20px;height:20px;flex:none}
+.rr-seg{display:flex;gap:6px;background:var(--bg);border-radius:18px;padding:6px}
+.rr-seg button{height:56px;min-width:72px;padding:0 18px;border-radius:14px;font-size:20px;font-weight:600;color:var(--t2)}
+.rr-seg button.on{background:var(--s3);color:var(--t);box-shadow:inset 0 0 0 2px var(--acc)}
+.rr-actbar{margin-top:18px}
+/* Wall: the Clean hold stays in view when notes push the card past the fold. */
+.rr-actbar.dock{position:sticky;bottom:0;z-index:5;background:var(--s1);padding:14px 0 18px;margin-top:4px;box-shadow:0 -14px 18px -6px var(--s1)}
+.rr-actbar .bdh-hold{width:100%}
+
+
+.rr-empty{display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;gap:16px;padding:40px 28px;color:var(--t2)}
+.rr-empty svg{width:72px;height:72px;color:var(--t3)}
+.rr-empty b{font-size:28px;color:var(--t)}
+.rr-empty p{margin:0;font-size:21px;max-width:620px}
+
+/* Resets are secondary: neutral hold, not the primary blue. */
+
+/* ── Full-page states ── */
+.rr-center{flex:1;display:flex;align-items:center;justify-content:center;padding:40px}
+.rr-center .rr-card{max-width:860px;width:100%}
+.rr-skel{background:linear-gradient(90deg,var(--s2),var(--s3),var(--s2));background-size:200% 100%;animation:rrsk 1.4s linear infinite;border-radius:12px}
+@keyframes rrsk{from{background-position:200% 0}to{background-position:0 0}}
+@media (prefers-reduced-motion:reduce){.rr-skel{animation:none}}
+
+/* ── Toast (rule 24) & confirm look ── */
+.rr-toast{position:fixed;left:50%;bottom:32px;transform:translateX(-50%);z-index:1100;display:flex;align-items:center;gap:12px;max-width:min(900px,calc(100% - 32px));
+  background:#1f2937;color:#fff;border-radius:16px;padding:16px 24px;font-size:21px;box-shadow:0 14px 40px rgba(0,0,0,.5)}
+.rr-toast.success{background:var(--ok)}.rr-toast.warning{background:var(--warn)}.rr-toast.error{background:var(--bad)}
+
+/* ── Phone (<= 700 px, like Gemstone) ── */
+@media (max-width:700px){
+  body{font-size:17px}
+  .rr{font-size:17px}
+  .rr-main{min-height:0;flex:1}
+  .rr-pg{flex-direction:column;padding:14px 14px 24px;gap:14px}
+  .rr-card{border-radius:20px;padding:16px}
+  .rr-h h2{font-size:21px}
+  .rr-status{gap:12px;flex-wrap:wrap;align-items:flex-start}
+  .rr-strip{padding:14px}
+  .rr-sico{width:52px;height:52px;border-radius:16px}
+  .rr-sico svg{width:30px;height:30px}
+  .rr-stitle{font-size:22px;gap:8px}
+  .rr-facts{font-size:15px;gap:2px 14px;margin-top:4px}
+  .rr-ctl{width:100%}
+  .rr-row{flex-direction:column;gap:14px;align-items:stretch}
+  .rr-cleanpg{gap:14px;padding-top:14px}
+  .rr-core .rr-h h2{font-size:21px}
+  .rr-sets{gap:8px;margin-top:6px}
+  .rr-optnote{font-size:14px;margin-left:0;width:100%}
+  .rr-optnote svg{width:16px;height:16px}
+  .rr-maphd .hint{font-size:14px}
+  .rr-mapoff{font-size:15px}.rr-mapoff b{font-size:18px}.rr-mapoff svg{width:44px;height:44px}
+  .rr-skroom{height:56px}
+  .rr-facts .f svg{width:18px;height:18px}
+  .rr-batt{height:32px;font-size:15px;padding:0 10px}
+  .rr-batt svg{width:22px;height:16px}
+  .rr-pill{height:28px;font-size:14px;padding:0 10px}
+  .rr-btn{height:56px;font-size:17px;padding:0 18px;border-radius:16px;flex:1}
+  .rr-btn svg{width:22px;height:22px}
+  .rr-ctl{gap:10px}
+  .rr-mapcard{height:auto;padding:12px;flex:none;width:auto}
+  .rr-mapwrap{flex:none}
+  .rr-maphd .floor{font-size:17px}
+  .rr-legend{font-size:14px;gap:12px}
+  .rr-mapstale{font-size:14px;padding:6px 10px}
+  .rr-rooms{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin-top:10px}
+  .rr-rooms.job{grid-template-columns:1fr}
+  .rr-room{height:56px;font-size:16px;border-radius:14px;gap:10px;padding:0 10px}
+  .rr-room .sw{width:10px;height:30px}
+  .rr-room .ck{width:26px;height:26px}
+  .rr-room .ck svg{width:16px;height:16px}
+  .rr-room .tag{font-size:12px;padding:3px 7px}
+  .rr-ghost{height:48px;min-width:56px;font-size:15px;padding:0 14px;border-radius:14px}
+  .rr-opts .lbl{font-size:15px}
+  .rr-seg button{height:48px;min-width:56px;font-size:16px}
+  .rr-note{font-size:16px;padding:14px 16px;border-radius:14px;gap:10px}
+  .rr-note svg{width:20px;height:20px}
+  .rr-note.small{font-size:15px}
+  .rr-empty .rr-btn{flex:none;white-space:normal;text-align:center;max-width:100%}
+  .rr-empty b{font-size:20px}.rr-empty p{font-size:16px}.rr-empty svg{width:52px;height:52px}
+  .rr-center{padding:16px;align-items:flex-start}
+  .rr-toast{left:0;right:0;transform:none;max-width:none;border-radius:0;bottom:0;justify-content:center;font-size:16px}
+  /* the Clean hold sits fixed above the tab bar */
+  /* Solid, so nothing shows through; the page pads by the bar's height to scroll clear of it. */
+  .rr-actbar.dock{position:fixed;left:0;right:0;bottom:0;margin:0;padding:10px 12px calc(10px + env(safe-area-inset-bottom,0px));box-shadow:0 -1px 0 var(--s3);background:var(--bg);z-index:20}
+  .rr-pg.has-dockbar{padding-bottom:calc(var(--rr-bar,96px) + 16px)}
+}
+
+/* App additions (not in the mockup) */
+.rr-pg{scroll-padding-bottom:120px}
+.rr-picker{display:flex;flex-direction:column;gap:12px;margin-top:12px}
+.rr-home{min-height:64px;padding:8px 24px 8px 18px;border-radius:999px;background:var(--s2);box-shadow:inset 0 0 0 2px var(--s3);font-size:21px;font-weight:600;display:inline-flex;align-items:center;gap:10px;align-self:flex-start}
+.rr-home svg{width:26px;height:26px;flex:none;color:var(--acc2)}
+.rr-home.on{background:#22344c;box-shadow:inset 0 0 0 3px var(--acc)}
+.rr-home:disabled{color:var(--t3);box-shadow:inset 0 0 0 2px var(--s2);cursor:default}
+.rr-home:disabled svg{color:var(--t3)}
+.rr-map .walls{fill:#cfd6e2}
+body.theme-night .rr-map .walls{fill:#8d8a86}
+body.theme-night .rr-map .floor{fill:#1a1c20}
+body.theme-night .rr-map .grey{fill:#2a2c31}
+body.theme-night .rr-home.on{background:#3a2a1a}
+body.theme-night .rr-btn.pri{background:#2a211a}
+body.theme-night .rr-toast{filter:brightness(.85)}
+.rr-map .grey{fill:#3a414d}
+.rr-map .floor{fill:#2a2f38}
+.rr-map .box{fill-opacity:.55}
+.rr-err{margin:0}
+@media (max-width:700px){
+  .rr-home{min-height:48px;font-size:15px;padding:6px 14px 6px 12px;gap:8px}
+  .rr-home svg{width:20px;height:20px}
+}

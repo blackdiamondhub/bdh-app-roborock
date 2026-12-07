@@ -1,0 +1,23 @@
+{% extends "base.html" %}
+{% load static %}
+{% block title %}Roborock{% endblock %}
+{% block body_class %}rr-page{% endblock %}
+{% block extra_head %}
+<meta name="bdh-screensaver" content="off">
+<link rel="stylesheet" href="{% static 'roborock/app.css' %}">
+{% endblock %}
+{% block content %}
+<h1 class="visually-hidden">Roborock</h1>
+<div class="rr" id="rr"
+     data-state-url="{% url 'roborock_state' %}"
+     data-map-url="{% url 'roborock_map' %}"
+     data-command-url="{% url 'roborock_command' %}"
+     data-settings-url="{% url 'roborock_settings' %}"
+     data-admin="{{ admin|yesno:'1,0' }}">
+  {% csrf_token %}
+  <main class="rr-main" id="rr-main"></main>
+</div>
+<div class="rr-toast" id="rr-toast" role="status" hidden></div>
+{{ initial|json_script:"rr-initial" }}
+<script src="{% static 'roborock/app.js' %}" defer></script>
+{% endblock %}

@@ -1,0 +1,14 @@
+name: Release
+on:
+  push:
+    branches: [main]
+jobs:
+  release:
+    uses: blackdiamondhub/bdh-sdk/.github/workflows/app-release.yml@v0.65.0b3
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    # Same SDK as CI (hub main needs 0.65). Back to @v0 once 0.65.0 is final.
+    with:
+      sdk_ref: v0.65.0b3

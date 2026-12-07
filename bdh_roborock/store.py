@@ -1,0 +1,260 @@
+"""Where the app keeps what it knows.
+
+Two places, never mixed:
+
+* ``bdh_sdk.secrets`` (the hub's encrypted store) holds everything that can
+  operate the robot or the account: the Roborock ``UserData`` (tokens, MQTT
+  credentials), the home data scoped to the chosen robot (it carries the
+  robot's local key) and the sign-in challenge between "send code" and
+  "verify".
+* ``/data/roborock-cache.json`` holds a scrubbed, versioned summary: room
+  names, the robot's LAN address, the product, the last status for the tile.
+  No tokens, no keys, no DUID (only a hash of it, to notice a different
+  robot). It is JSON, written atomically, and anything unreadable or from
+  another version is thrown away and rebuilt.
+"""
+
+import hashlib
+import json
+import os
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+from bdh_sdk import secrets
+
+from . import redact
+
+APP_ID = "roborock"
+CACHE_VERSION = 1
+CACHE_FILE = "roborock-cache.json"
+MAX_CACHE_BYTES = 256 * 1024
+
+# Secret names (all ``[a-z0-9_]``, values at most 8192 characters).
+S_USER_DATA = "user_data"
+S_ACCOUNT = "account"
+S_HOME = "home_data"
+S_CHALLENGE = "signin_challenge"
+S_PENDING = "pending_robots"
+ALL_SECRETS = (S_USER_DATA, S_ACCOUNT, S_HOME, S_CHALLENGE, S_PENDING)
+
+_lock = threading.RLock()
+
+
+def data_dir():
+    from django.conf import settings
+
+    configured = getattr(settings, "ROBOROCK_DATA_DIR", None)
+    return Path(configured or os.environ.get("BDH_DATA_DIR", "/data"))
+
+
+def duid_hash(duid):
+    return hashlib.sha256(("bdh-roborock:" + str(duid)).encode()).hexdigest()[:20]
+
+
+# ---- secrets ---------------------------------------------------------------
+
+def _get_json(name):
+    raw = secrets.get(name, app=APP_ID)
+    if not raw:
+        return None
+    try:
+        value = json.loads(raw)
+    except ValueError:
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def _set_json(name, value):
+    text = json.dumps(value, separators=(",", ":"), sort_keys=True)
+    if len(text) > secrets.MAX_LENGTH:
+        raise ValueError(f"{name} is too large for the secret store")
+    secrets.set(name, text, app=APP_ID)
+
+
+def account():
+    """``{"email", "base_url", "duid", "since", "revoked"}`` or ``None``."""
+    value = _get_json(S_ACCOUNT)
+    if value:
+        redact.remember(value.get("email"), value.get("duid"))
+    return value
+
+
+def save_account(value):
+    redact.remember(value.get("email"), value.get("duid"))
+    _set_json(S_ACCOUNT, value)
+
+
+def user_data():
+    value = _get_json(S_USER_DATA)
+    if value:
+        remember_user_data(value)
+    return value
+
+
+def remember_user_data(value):
+    rriot = value.get("rriot") or {}
+    redact.remember(value.get("token"), value.get("rruid"), value.get("uid"),
+                    rriot.get("u"), rriot.get("s"), rriot.get("h"), rriot.get("k"))
+
+
+def save_user_data(value):
+    remember_user_data(value)
+    _set_json(S_USER_DATA, value)
+
+
+def home_data():
+    value = _get_json(S_HOME)
+    if value:
+        remember_home(value)
+    return value
+
+
+def remember_home(value):
+    """``value`` is the compact robot record from :func:`signin.candidates`."""
+    device = value.get("device") or {}
+    redact.remember(device.get("duid"), device.get("local_key"))
+
+
+def save_home_data(value):
+    remember_home(value)
+    _set_json(S_HOME, value)
+
+
+def challenge():
+    return _get_json(S_CHALLENGE)
+
+
+def save_challenge(value):
+    _set_json(S_CHALLENGE, value)
+
+
+def clear_challenge():
+    secrets.delete(S_CHALLENGE, app=APP_ID)
+
+
+def save_pending_robots(robots):
+    """Robots offered after sign-in when the account has more than one."""
+    rooms = robots[0].get("rooms", {}) if robots else {}
+    for robot in robots:
+        remember_home(robot)
+    _set_json(S_PENDING, {"rooms": rooms, "robots": [
+        {k: v for k, v in robot.items() if k != "rooms"} for robot in robots]})
+
+
+def pending_robots():
+    value = _get_json(S_PENDING)
+    if not value:
+        return None
+    for robot in value.get("robots", []):
+        remember_home(robot)
+    return [dict(robot, rooms=value.get("rooms", {})) for robot in value.get("robots", [])]
+
+
+def clear_pending_robots():
+    secrets.delete(S_PENDING, app=APP_ID)
+
+
+def clear_home_data():
+    """Forget the selected robot (its local key) and its cached facts.
+
+    Used when a sign-in hasn't settled on a robot yet: nothing from the old
+    account may stay usable meanwhile.
+    """
+    with _lock:
+        secrets.delete(S_HOME, app=APP_ID)
+        try:
+            (data_dir() / CACHE_FILE).unlink()
+        except FileNotFoundError:
+            pass
+        except OSError:
+            write_cache({})
+
+
+def wipe_all():
+    """Sign-out / unlink: forget every credential, key and cached fact."""
+    with _lock:
+        for name in ALL_SECRETS:
+            secrets.delete(name, app=APP_ID)
+        try:
+            (data_dir() / CACHE_FILE).unlink()
+        except FileNotFoundError:
+            pass
+        except OSError:
+            # A cache we can't delete must at least be unusable.
+            write_cache({})
+
+
+# ---- scrubbed cache ----------------------------------------------------------
+
+_CACHE_KEYS = {"v", "robot", "product", "model", "ip", "rooms", "map", "status", "updated"}
+
+
+def read_cache(robot=None):
+    """The cache for ``robot`` (a :func:`duid_hash`), or ``{}`` when missing,
+    corrupt, from another version or for another robot."""
+    path = data_dir() / CACHE_FILE
+    try:
+        if path.stat().st_size > MAX_CACHE_BYTES:
+            raise ValueError("cache too large")
+        value = json.loads(path.read_text("utf-8"))
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError, UnicodeDecodeError):
+        _discard(path)
+        return {}
+    if not isinstance(value, dict) or value.get("v") != CACHE_VERSION or set(value) - _CACHE_KEYS:
+        _discard(path)
+        return {}
+    if robot is not None and value.get("robot") != robot:
+        return {}
+    rooms = value.get("rooms")
+    if rooms is not None and not (isinstance(rooms, dict)
+                                  and all(isinstance(k, str) and isinstance(v, str) for k, v in rooms.items())):
+        _discard(path)
+        return {}
+    return value
+
+
+def _discard(path):
+    try:
+        path.unlink()
+    except OSError:
+        pass
+
+
+def write_cache(value):
+    """Atomically replace the cache file (write a temp file, fsync, rename)."""
+    value = {k: v for k, v in value.items() if k in _CACHE_KEYS}
+    if value:
+        value["v"] = CACHE_VERSION
+        value["updated"] = int(time.time())
+    text = json.dumps(value, separators=(",", ":"), sort_keys=True)
+    if len(text) > MAX_CACHE_BYTES:
+        raise ValueError("cache too large")
+    directory = data_dir()
+    directory.mkdir(parents=True, exist_ok=True)
+    with _lock:
+        fd, tmp = tempfile.mkstemp(prefix=".rr-cache-", dir=directory)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(text)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp, directory / CACHE_FILE)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+
+
+def update_cache(robot, **changes):
+    with _lock:
+        current = read_cache(robot) or {"robot": robot}
+        current.update(changes)
+        current["robot"] = robot
+        write_cache(current)
+        return current

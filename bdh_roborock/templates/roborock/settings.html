@@ -1,0 +1,32 @@
+{% extends 'hub_settings/_layout.html' %}
+{% load static %}
+
+{% block title %}Roborock account · Settings{% endblock %}
+
+{% block extra_head %}
+{{ block.super }}
+<link rel="stylesheet" href="{% static 'roborock/settings.css' %}">
+{% endblock %}
+
+{% block section %}
+<a class="hst-back" href="#" data-bdh-nav="hub_settings_apps">‹ Apps</a>
+<div class="hst-head">
+  <div>
+    <h2>Roborock</h2>
+    <p>Connects the hub to the robot vacuum, so it can be watched and started from the wall screen and phones.</p>
+  </div>
+</div>
+<div id="rrs"
+     data-state-url="{% url 'roborock_settings_state' %}"
+     data-send-url="{% url 'roborock_signin_send' %}"
+     data-verify-url="{% url 'roborock_signin_verify' %}"
+     data-choose-url="{% url 'roborock_signin_choose' %}"
+     data-cancel-url="{% url 'roborock_signin_cancel' %}"
+     data-signout-url="{% url 'roborock_signout' %}">
+  {% csrf_token %}
+  <div id="rrs-body"></div>
+</div>
+<div class="rr-toast" id="rr-toast" role="status" hidden></div>
+{{ initial|json_script:"rrs-initial" }}
+<script src="{% static 'roborock/settings.js' %}" defer></script>
+{% endblock %}
