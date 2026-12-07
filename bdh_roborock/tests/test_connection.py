@@ -1072,6 +1072,31 @@ class LocalSocketsTests(SimpleTestCase):
             self.assertEqual(sock.fileno(), -1, "the socket was really released")
         self.run_server(body)
 
+    def test_the_ledger_proof_stands_without_the_kernel_scan(self):
+        # The ledger is the primary layer; the /proc scan is only a backstop
+        # behind it. With an abort that can't release the socket (stalled
+        # peer, graceful close draining), the ledger itself must say
+        # "unproven" and keep the transport on its books.
+        async def body(port, _peers):
+            ledger = connection.LocalSockets()
+            channel = ledger.track(self.Handshake(port, hang=False))
+            await channel.connect()
+            transport = channel._transport
+            sock = transport.get_extra_info("socket")
+            self.addCleanup(transport._sock.close)
+            transport.write(b"x" * (32 << 20))
+            await asyncio.sleep(0.05)
+            transport.abort = lambda: None                   # an abort that doesn't
+            channel.close()
+            await asyncio.sleep(0.1)
+            self.assertTrue(transport.is_closing())
+            self.assertNotEqual(sock.fileno(), -1)
+            self.assertFalse(await ledger._shut([channel], 0.3), "closing is not closed")
+            self.assertTrue(any(t is transport for _c, t in ledger._transports),
+                            "an unproven transport stays on the books")
+            self.assertFalse(await ledger.close_all(0.3))
+        self.run_server(body)
+
     def test_a_new_attempt_first_releases_every_earlier_socket(self):
         # The library replaces a channel by making a new one; an earlier one it
         # dropped without closing (its socket draining to a stalled peer) is
