@@ -994,21 +994,25 @@ class LocalSocketsTests(SimpleTestCase):
             await asyncio.sleep(0.02)
         return await asyncio.wait_for(peers[0].read(), 2) == b""
 
-    def test_a_cancelled_handshake_leaves_tcp_open_until_the_ledger_closes_it(self):
+    def test_a_cancelled_handshake_is_aborted_and_proven_closed_at_once(self):
         async def body(port, peers):
-            ledger = connection.LocalSockets()
+            failed = []
+            ledger = connection.LocalSockets(timeout=1.0)
+            ledger.on_fail(lambda: failed.append(1))
             channel = ledger.track(self.Handshake(port))
             task = asyncio.ensure_future(channel.connect())
             for _ in range(100):
                 if channel._transport is not None:
                     break
                 await asyncio.sleep(0.01)
+            sock = channel._transport.get_extra_info("socket")
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await task
-            self.assertTrue(channel.is_connected, "cancelled mid-handshake: the socket is still open")
-            self.assertTrue(await ledger.close_all(1.0))
+            self.assertEqual(sock.fileno(), -1, "released before connect() returned")
+            self.assertEqual(failed, [])
             self.assertTrue(await self.eof(peers), "the robot side saw the socket close")
+            self.assertTrue(await ledger.close_all(1.0))
         self.run_server(body)
 
     def test_a_channel_that_drops_its_transport_without_closing_it(self):
@@ -1019,6 +1023,27 @@ class LocalSocketsTests(SimpleTestCase):
             channel._transport, channel.is_connected = None, False   # forgotten, not closed
             self.assertTrue(await ledger.close_all(1.0))
             self.assertTrue(await self.eof(peers), "the transport seen at connect was aborted")
+        self.run_server(body)
+
+    def test_a_draining_close_with_a_stalled_peer_is_forced_and_proven(self):
+        # Round-6 item 1: close() starts a graceful close that waits on
+        # buffered output; the peer stopped reading. is_closing() is True while
+        # the socket is still open: only its release counts.
+        async def body(port, peers):
+            ledger = connection.LocalSockets()
+            channel = ledger.track(self.Handshake(port, hang=False))
+            await channel.connect()
+            transport = channel._transport
+            sock = transport.get_extra_info("socket")
+            transport.write(b"x" * (32 << 20))             # far more than the socket buffers hold
+            await asyncio.sleep(0.05)
+            self.assertGreater(transport.get_write_buffer_size(), 0, "output is backed up")
+            channel.close()                                  # what the library's unsubscribe does
+            await asyncio.sleep(0.2)
+            self.assertTrue(transport.is_closing())
+            self.assertNotEqual(sock.fileno(), -1, "closing, but the socket is still open")
+            self.assertTrue(await ledger.close_all(1.0))
+            self.assertEqual(sock.fileno(), -1, "the socket was really released")
         self.run_server(body)
 
     def test_a_connect_still_in_flight_is_unproven(self):
@@ -1038,21 +1063,25 @@ class LocalSocketsTests(SimpleTestCase):
             channel.close()
         self.run_server(body)
 
-    def test_unproven_cases_return_false(self):
+    def test_a_socket_that_cannot_be_released_fails_the_ledger_at_once(self):
         async def body(port, _peers):
-            stuck = connection.LocalSockets()
-            channel = stuck.track(self.Handshake(port))
+            failed = []
+            ledger = connection.LocalSockets(timeout=0.2)
+            ledger.on_fail(lambda: failed.append(1))
+            channel = ledger.track(self.Handshake(port))
             channel.close = lambda: None                      # close() that doesn't
             task = asyncio.ensure_future(channel.connect())
-            await asyncio.sleep(0.1)
-            self.assertFalse(await stuck.close_all(0.2), "a connect still in flight is unproven")
+            for _ in range(100):
+                if channel._transport is not None:
+                    break
+                await asyncio.sleep(0.01)
+            channel._transport.abort = lambda: None           # and nothing can close it
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await task
-            channel._transport.abort = lambda: None              # and nothing can close it
-            self.assertFalse(await stuck.close_all(0.2))
+            self.assertEqual(failed, [1], "failed when the attempt ended, not at teardown")
+            self.assertFalse(await ledger.close_all(0.2))
         self.run_server(body)
-
     def test_sealed_after_close_all(self):
         async def body(port, peers):
             ledger = connection.LocalSockets()
@@ -1077,6 +1106,150 @@ class LocalSocketsTests(SimpleTestCase):
                 await closer()
         with fakes.environment():
             asyncio.run(body())
+
+
+class LibraryRetryTests(fakes.Base, SimpleTestCase):
+    """The pinned library's own local connect attempts, over loopback, under the ledger.
+
+    The channel's subscribe stands in for V1Channel's: it makes local
+    channels with the real ``LocalChannel`` through the ledger, swallows a
+    failed attempt (as the library's initial fallback and background loop
+    do) and retries. Only the handshake is replaced.
+    """
+
+    class Peer:
+        """A loopback "robot" that accepts and never answers."""
+
+        def __init__(self):
+            import socket
+            self.server = socket.create_server(("127.0.0.1", 0))
+            self.port = self.server.getsockname()[1]
+            self.conns = []
+            self.server.settimeout(0.2)
+            self.stop = threading.Event()
+            self.thread = threading.Thread(target=self.accept, daemon=True)
+            self.thread.start()
+
+        def accept(self):
+            while not self.stop.is_set():
+                try:
+                    conn, _addr = self.server.accept()
+                except OSError:
+                    continue
+                self.conns.append(conn)
+
+        def closed(self, i, timeout=2.0):
+            fakes.wait_for(lambda: len(self.conns) > i, what="the connection arrived")
+            conn = self.conns[i]
+            conn.settimeout(timeout)
+            try:
+                return conn.recv(1) == b""
+            except ConnectionResetError:
+                return True
+            except OSError:
+                return False
+
+        def close(self):
+            self.stop.set()
+            self.thread.join(2)
+            for conn in self.conns + [self.server]:
+                conn.close()
+
+    def setUp(self):
+        super().setUp()
+        from roborock.devices.transport import local_channel
+        self.peer = self.Peer()
+        self.addCleanup(self.peer.close)
+        patcher = patch.object(local_channel, "_PORT", self.peer.port)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.hellos = []
+
+    def connection(self, first_attempt, retry=True):
+        """``first_attempt``: how the first handshake fails: ``unexpected`` (an error the
+        library doesn't handle), ``stuck`` (unexpected, and its socket can't be released),
+        or ``roborock`` (the library's own error; it then closes gracefully)."""
+        from roborock.devices.transport.local_channel import LocalChannel, create_local_session
+        from roborock.exceptions import RoborockException
+
+        test = self
+
+        async def hello(channel):
+            test.hellos.append(channel)
+            if len(test.hellos) == 1:
+                if first_attempt == "stuck":
+                    channel._transport.abort = lambda: None
+                    channel._transport.close = lambda: None
+                if first_attempt == "roborock":
+                    raise RoborockException("negotiation failed")
+                raise RuntimeError("unexpected negotiation error")
+        patcher = patch.object(LocalChannel, "_hello", hello)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        short = patch.object(connection, "CLOSE_TIMEOUT", 0.5)   # the stuck socket's deadline
+        short.start()
+        self.addCleanup(short.stop)
+
+        fakes.seed_account()
+        robot = fakes.FakeRobot()
+        log = {}
+
+        async def factory(_robot, _user_data, _hook):
+            channel = fakes.FakeChannel(robot)
+            # Only the real attempts are on this ledger; the fake session that
+            # carries the test's commands stands apart.
+            channel.sockets = connection.LocalSockets()
+            make = channel.sockets.wrap(create_local_session("k" * 16, "duid"))
+
+            async def subscribe(_callback):
+                for attempt in range(2 if retry else 1):
+                    real = make("127.0.0.1")
+                    try:
+                        await real.connect()
+                    except Exception as err:  # noqa: BLE001 - the library swallows these
+                        log.setdefault("failed", []).append(type(err).__name__)
+                        log["blocked_after_failure"] = connection.writes_blocked()
+                        continue
+                    log["real"] = real
+                return lambda: None
+            channel.subscribe = subscribe
+            return channel, fakes._noop, channel.sockets
+
+        async def rooms(_robot, _user_data):
+            return {}
+
+        conn = connection.Connection(channel_factory=factory, rooms_factory=rooms)
+        conn.fake_robot = robot
+        connection.set_manager(conn)
+        fakes.ready(conn)
+        return conn, log
+
+    def test_a_failed_handshake_is_aborted_before_the_retry_and_writes_stay_open(self):
+        conn, log = self.connection("unexpected")
+        self.assertEqual(log["failed"], ["RuntimeError"])
+        self.assertTrue(self.peer.closed(0), "the failed attempt's socket was released")
+        self.assertTrue(log["real"].is_connected, "the retry connected")
+        self.assertFalse(connection.writes_blocked())
+        self.assertEqual(conn.command("whole")["result"], "ok")
+
+    def test_a_failed_handshake_whose_socket_stays_open_taints_before_the_retry(self):
+        # Round-6 item 2: the library swallows the error and retries; the
+        # first socket can't be released. Writes are blocked at that moment,
+        # before the retry and before any account teardown.
+        conn, log = self.connection("stuck")
+        self.assertTrue(log["blocked_after_failure"], "tainted when the attempt ended")
+        self.assertTrue(log["real"].is_connected, "the retry connected")
+        self.assertIn("local", conn._unclean)
+        self.assertEqual(conn.command("whole"), {"result": "not_sent", "reason": "restart"})
+        self.assertEqual(conn.command("rooms", [16], conn.binding.rev), {"result": "not_sent", "reason": "restart"})
+        self.assertEqual(conn.fake_robot.writes, [])
+
+    def test_the_initial_fallback_to_mqtt_survives_when_nothing_stays_open(self):
+        conn, log = self.connection("roborock", retry=False)
+        self.assertEqual(log["failed"], ["RoborockException"])
+        self.assertTrue(self.peer.closed(0))
+        self.assertFalse(connection.writes_blocked(), "an ordinary local failure doesn't taint")
+        self.assertIsNotNone(conn._channel, "established on the fallback")
 
 
 class GuardTests(SimpleTestCase):

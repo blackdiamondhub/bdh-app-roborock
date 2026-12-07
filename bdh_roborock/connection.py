@@ -250,23 +250,63 @@ class _Cache:
                 store.update_cache(self._robot, ip=ip)
 
 
+def _socket_closed(transport):
+    """Whether the transport's socket is really closed (its file descriptor released).
+
+    asyncio closes the socket right after the protocol's ``connection_lost``
+    runs, so this is proof that callback fired. ``is_closing()`` is not: a
+    graceful close keeps the socket open while buffered output drains.
+    """
+    sock = transport.get_extra_info("socket")
+    if sock is None:
+        return False            # can't tell, so not proven
+    try:
+        return sock.fileno() == -1
+    except Exception:  # noqa: BLE001
+        return False
+
+
 class LocalSockets:
     """Every local TCP channel the library opens for one connection.
 
     The library creates local channels itself (at subscribe and from its
-    background reconnect task) and can drop one without closing it (a
-    cancelled ``connect`` mid-handshake, a failed subscribe). Each channel is
-    made through :meth:`wrap`, so it is on this list from birth, and
-    :meth:`close_all` is the proof that none is open: it waits for any
-    connect in flight, seals the list (no later connect may open a socket),
-    closes every channel and aborts every transport ever seen.
+    background reconnect loop) and can leave one open without closing it: a
+    ``connect`` cancelled or failing mid-handshake with an error it doesn't
+    handle, a failed subscribe, a graceful close still draining. Each channel
+    is made through :meth:`wrap`, so it is on this list from birth, and:
+
+    * an attempt that fails or is cancelled has its socket aborted and proven
+      closed before ``connect`` returns, or the ledger fails;
+    * a new attempt first aborts and proves closed every earlier channel (the
+      library only reconnects to replace one), or the ledger fails;
+    * :meth:`close_all` waits for any connect in flight, seals the ledger (no
+      later connect may open a socket), and aborts and proves closed every
+      transport ever seen.
+
+    "Proven closed" means the socket's descriptor was released within the
+    deadline (see :func:`_socket_closed`). A failure calls the ``on_fail``
+    callback at once (the connection taints itself and blocks writes).
     """
 
-    def __init__(self):
+    def __init__(self, timeout=None):
         self._channels = []
-        self._transports = []
+        self._transports = []        # (channel, transport), every transport ever seen
         self._connecting = set()
         self._sealed = False
+        self._timeout = timeout
+        self.failed = False
+        self._on_fail = None
+
+    def on_fail(self, callback):
+        """Call ``callback`` when a socket can't be proven closed (now, if one already couldn't)."""
+        self._on_fail = callback
+        if self.failed:
+            callback()
+
+    def _fail(self):
+        self.failed = True
+        if self._on_fail is not None:
+            self._on_fail()
 
     def wrap(self, session):
         """A local-session factory whose channels are all tracked."""
@@ -279,15 +319,35 @@ class LocalSockets:
         connect = channel.connect
 
         async def tracked_connect():
+            from roborock.exceptions import RoborockConnectionException
             if self._sealed:
-                from roborock.exceptions import RoborockConnectionException
                 raise RoborockConnectionException("connection closed")
             done = asyncio.get_running_loop().create_future()
             self._connecting.add(done)
             try:
-                await connect()
+                # The library only connects again to replace a channel: the
+                # earlier ones must be shut before this one can carry a write.
+                earlier = [c for c in self._channels if c is not channel]
+                if not await self._shut(earlier):
+                    self._fail()
+                if self._sealed:
+                    raise RoborockConnectionException("connection closed")
+                ok = False
+                try:
+                    await connect()
+                    ok = True
+                finally:
+                    self._seen(channel)
+                    if not ok:
+                        # Failed or cancelled, maybe after TCP opened: abort it
+                        # and prove it closed, or fail now.
+                        try:
+                            if not await self._shut([channel]):
+                                self._fail()
+                        except asyncio.CancelledError:
+                            self._fail()
+                            raise
             finally:
-                self._seen(channel)
                 self._connecting.discard(done)
                 done.set_result(None)
         channel.connect = tracked_connect
@@ -295,27 +355,46 @@ class LocalSockets:
 
     def _seen(self, channel):
         transport = getattr(channel, "_transport", None)
-        if transport is not None and transport not in self._transports:
-            self._transports.append(transport)
+        if transport is not None and not any(t is transport for _c, t in self._transports):
+            self._transports.append((channel, transport))
 
-    async def close_all(self, timeout):
-        """Close everything; ``True`` only when nothing is connecting or open."""
-        self._sealed = True
-        if self._connecting:
-            await asyncio.wait(list(self._connecting), timeout=timeout)
-            if self._connecting:
-                return False
-        for channel in self._channels:
+    def _limit(self, timeout=None):
+        if timeout is not None:
+            return timeout
+        return self._timeout if self._timeout is not None else CLOSE_TIMEOUT
+
+    async def _shut(self, channels, timeout=None):
+        """Close and abort ``channels``; ``True`` once every socket of theirs is released."""
+        if not channels:
+            return True
+        for channel in channels:
             self._seen(channel)
             if channel.is_connected or getattr(channel, "_transport", None) is not None:
-                channel.close()
-        for transport in self._transports:
-            if not transport.is_closing():
+                with contextlib.suppress(Exception):
+                    channel.close()
+        transports = [t for c, t in self._transports if any(c is x for x in channels)]
+        for transport in transports:
+            # Even when a graceful close already started: it may be waiting on
+            # buffered output to a peer that stopped reading.
+            with contextlib.suppress(Exception):
                 transport.abort()
-        await asyncio.sleep(0)
-        return (not any(c.is_connected or getattr(c, "_transport", None) is not None for c in self._channels)
-                and all(t.is_closing() for t in self._transports))
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self._limit(timeout)
+        while True:
+            if all(_socket_closed(t) for t in transports) and not any(c.is_connected for c in channels):
+                return True
+            if loop.time() >= deadline:
+                return False
+            await asyncio.sleep(0.01)
 
+    async def close_all(self, timeout=None):
+        """Seal and shut everything; ``True`` only when nothing is connecting or open."""
+        self._sealed = True
+        if self._connecting:
+            await asyncio.wait(list(self._connecting), timeout=self._limit(timeout))
+            if self._connecting:
+                return False
+        return await self._shut(list(self._channels), timeout)
 
 async def _real_channel(robot, user_data, on_unauthorized):
     """Build the selected robot's V1Channel, an async MQTT closer and its local-socket ledger.
@@ -541,6 +620,9 @@ class Connection:
             # The factory may have opened something we hold no handle to.
             self._taint("open")
             raise
+        # A local socket the ledger can't prove closed (a failed handshake in
+        # the library's own retry loop, say) taints at that moment.
+        sockets.on_fail(lambda: self._taint("local"))
         try:
             unsub = await channel.subscribe(lambda _message: None)
         except BaseException:
