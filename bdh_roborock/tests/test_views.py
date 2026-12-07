@@ -34,6 +34,85 @@ class PluginTests(SimpleTestCase):
         self.assertFalse(getattr(spec, "tools", None))
 
 
+class RoleTests(fakes.Base, SimpleTestCase):
+    """Guests (the app is shared with them) use the robot; only admins touch the account.
+
+    Every route the app serves is checked, so a new one (a maintenance reset,
+    a schedule) that forgets its admin gate fails here.
+    """
+
+    GUEST_ROUTES = {"roborock_index", "roborock_state", "roborock_map", "roborock_command"}
+
+    def call(self, view, method, user, body=None):
+        factory = RequestFactory()
+        if method == "get":
+            request = factory.get("/")
+        else:
+            request = factory.post("/", json.dumps(body or {}), content_type="application/json")
+            request._dont_enforce_csrf_checks = True
+        request.user = user
+        request.session = {}
+        return view(request)
+
+    def routes(self):
+        from bdh_roborock import urls
+        return {p.name: p.callback for p in urls.urlpatterns}
+
+    def test_the_tile_is_offered_to_guests(self):
+        from bdh_sdk.plugins import ADMIN as ADMIN_MODE, GUEST as GUEST_MODE
+        for tile in spec.tiles:
+            self.assertIn(GUEST_MODE, tile.modes)
+            self.assertIn(ADMIN_MODE, tile.modes)
+
+    def test_every_other_route_is_admin_only(self):
+        fakes.seed_account()
+        connection.set_manager(fakes.StaticConnection())
+        routes = self.routes()
+        self.assertLessEqual(self.GUEST_ROUTES, set(routes))
+        for name, view in routes.items():
+            if name in self.GUEST_ROUTES:
+                continue
+            for method in ("get", "post"):
+                with self.subTest(route=name, method=method):
+                    try:
+                        response = self.call(view, method, GUEST)
+                    except Http404:
+                        continue
+                    self.assertEqual(response.status_code, 405, "a guest got past the admin gate")
+        self.assertIsNotNone(store.user_data(), "nothing was wiped by a guest")
+        self.assertIsNotNone(store.account())
+        # And an admin does get in.
+        for name in ("roborock_settings", "roborock_settings_state"):
+            self.assertEqual(self.call(routes[name], "get", ADMIN).status_code, 200, name)
+
+    def test_guests_and_admins_use_the_robot_alike(self):
+        fakes.seed_account()
+        conn = fakes.StaticConnection()
+        connection.set_manager(conn)
+        routes = self.routes()
+        for user in (GUEST, ADMIN):
+            for name in ("roborock_index", "roborock_state", "roborock_map"):
+                self.assertEqual(self.call(routes[name], "get", user).status_code, 200, name)
+            for body in ({"action": "whole"}, {"action": "home"}, {"action": "pause"}, {"action": "resume"},
+                         {"action": "rooms", "segments": [16], "rev": "abc", "passes": 2}):
+                reply = self.call(routes["roborock_command"], "post", user, dict(body, gen=conn.gen))
+                self.assertEqual(reply.status_code, 200, body)
+                self.assertNotEqual(json.loads(reply.content)["reason"], "bad_request", body)
+        self.assertEqual([c[0] for c in conn.commands], ["whole", "home", "pause", "resume", "rooms"] * 2)
+
+    def test_a_guest_sees_no_account_details(self):
+        fakes.seed_account()
+        conn = fakes.fake_connection()
+        connection.set_manager(conn)
+        fakes.ready(conn)
+        page = self.call(self.routes()["roborock_index"], "get", GUEST).content.decode()
+        state = self.call(self.routes()["roborock_state"], "get", GUEST).content.decode()
+        for text in (page, state):
+            self.assertNotIn(fakes.CANARY["email"], text)
+            no_secrets(self, text)
+        self.assertFalse(json.loads(state)["admin"])
+
+
 class PageTests(fakes.Base, SimpleTestCase):
     databases = {"default"}  # the test client's session
     def setUp(self):

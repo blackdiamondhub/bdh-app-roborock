@@ -1550,6 +1550,93 @@ class LibraryContractTests(SimpleTestCase):
                 server.close()
         asyncio.run(main())
 
+    def test_hello_tries_a_preset_protocol_first(self):
+        # The protocol memory presets this private attribute; if the pinned
+        # library renames it or stops honouring it, V1 goes first again (5 s).
+        from roborock.devices.transport import local_channel
+        from roborock.protocols.v1_protocol import LocalProtocolVersion
+
+        channel = local_channel.create_local_session("k" * 16, "duid")("192.0.2.1")
+        self.assertTrue(hasattr(channel, "_local_protocol_version"))
+        self.assertIsNone(channel._local_protocol_version)
+        robot = _Robot(speaks="L01", silence=5.0)
+        robot.attach(channel)
+        channel._local_protocol_version = LocalProtocolVersion.L01
+        started = time.monotonic()
+        asyncio.run(channel._hello())
+        self.assertEqual(robot.tried, ["L01"])
+        self.assertLess(time.monotonic() - started, 1.0)
+        self.assertEqual(channel.protocol_version, LocalProtocolVersion.L01)
+
+
+class _Robot:
+    """Answers the local hello in one protocol; leaves any other unanswered for ``silence`` s."""
+
+    def __init__(self, speaks, silence):
+        self.speaks, self.silence, self.tried = speaks, silence, []
+
+    def attach(self, channel):
+        from roborock.exceptions import RoborockException
+
+        async def send(roborock_message, request_id, response_protocol):
+            version = roborock_message.version.decode()
+            self.tried.append(version)
+            if version == self.speaks:
+                return SimpleNamespace(random=4321)
+            await asyncio.sleep(self.silence)
+            raise RoborockException("Command timed out")
+        channel._send_message = send
+        channel.connect = channel._hello      # the handshake only: no TCP here
+        return channel
+
+
+class ProtocolMemoryTests(fakes.Base, SimpleTestCase):
+    robot_hash = store.duid_hash("duid-p")
+
+    def session(self, robot):
+        from roborock.devices.transport import local_channel
+        made = local_channel.create_local_session("k" * 16, "duid-p")
+        return connection._remember_protocol(lambda host: robot.attach(made(host)), self.robot_hash)
+
+    def connect(self, robot):
+        channel = self.session(robot)("192.0.2.1")
+        started = time.monotonic()
+        asyncio.run(channel.connect())
+        return time.monotonic() - started
+
+    def test_a_cached_l01_goes_first_with_no_wait(self):
+        robot = _Robot(speaks="L01", silence=0.3)
+        self.connect(robot)                               # cold: the library's own order
+        self.assertEqual(robot.tried, ["1.0", "L01"])
+        self.assertEqual(store.read_cache(self.robot_hash)["proto"], "L01")
+        robot.tried.clear()
+        self.assertLess(self.connect(robot), 0.2)         # a new channel (reconnect, restart)
+        self.assertEqual(robot.tried, ["L01"])
+
+    def test_a_wrong_cached_value_falls_back_and_is_corrected(self):
+        for cached in ("1.0", "L99"):
+            with self.subTest(cached=cached):
+                store.update_cache(self.robot_hash, proto=cached)
+                robot = _Robot(speaks="L01", silence=0.05)
+                self.connect(robot)
+                self.assertEqual(robot.tried, ["1.0", "L01"])
+                self.assertEqual(store.read_cache(self.robot_hash)["proto"], "L01")
+
+    def test_a_failed_connect_keeps_the_cache(self):
+        from roborock.exceptions import RoborockException
+        store.update_cache(self.robot_hash, proto="L01")
+        robot = _Robot(speaks="none", silence=0.01)       # offline, or answering neither
+        with self.assertRaises(RoborockException):
+            self.connect(robot)
+        self.assertEqual(robot.tried, ["L01", "1.0"])
+        self.assertEqual(store.read_cache(self.robot_hash)["proto"], "L01")
+
+    def test_an_unwritable_cache_never_fails_the_connect(self):
+        robot = _Robot(speaks="L01", silence=0.01)
+        with patch.object(store, "update_cache", side_effect=OSError):
+            self.connect(robot)
+        self.assertEqual(robot.tried, ["1.0", "L01"])
+
 
 class GuardTests(SimpleTestCase):
     def frame(self, method, protocol=None):
