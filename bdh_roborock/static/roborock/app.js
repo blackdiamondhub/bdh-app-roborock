@@ -363,7 +363,7 @@
     unsupported: 'This robot doesn\'t support that.',
     signedout: 'The Roborock account changed. Reload the page.',
     relinked: 'The robot changed. Choose again.',
-    recovering: 'The hub is still closing the old connection. Try again in a minute.',
+    restart: 'Restart the Roborock app to send commands.',
     changed: 'The choice changed during the hold. Hold again.',
     notready: 'The app isn\'t ready yet.'
   };

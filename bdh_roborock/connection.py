@@ -72,6 +72,7 @@ MAP_FRESH = 600.0              # a drawing older than this gets the "Map from" m
 BINDING_EVERY = 60.0           # re-read the room binding this often while local
 BINDING_TTL = 300.0            # ...and stop offering rooms if it is older than this
 CLOSE_TIMEOUT = 5.0            # one transport close; longer is a failed close
+SHUTDOWN_TIMEOUT = WRITE_DEADLINE + 12   # the whole teardown; longer is unproven
 NO_MAP = 63
 
 OK, MAYBE, NOT_SENT = "ok", "maybe", "not_sent"
@@ -309,8 +310,7 @@ class Connection:
         self._wake = None
         self._identity = None
         self._gen = secrets.token_urlsafe(12)
-        self.transport_clean = True
-        self._stray = []  # transport closers that still have to succeed
+        self._unclean = set()  # teardown steps that failed: "local", "mqtt" (never cleared)
         self.closed = closed
         self.robot = None
         self.started = None
@@ -436,28 +436,42 @@ class Connection:
             await self._close_transport(closer)
             raise
         if self.closed:
-            try:
-                unsub()
-            except Exception:  # noqa: BLE001
-                self.transport_clean = False
+            self._unsubscribe(unsub)
             await self._close_transport(closer)
             return
         self._channel, self._closer, self._unsub = channel, closer, unsub
 
+    # Teardown is proven or it isn't. Each failure below is recorded for good
+    # (never cleared, never retried): the local TCP session is owned by the
+    # library's unsubscribe and MQTT by the session close, and neither can be
+    # shown closed after a failure. Any recorded failure blocks writes until
+    # the app restarts (see close() and writes_blocked()).
+
+    def _unsubscribe(self, unsub):
+        """Release the subscription, which also closes the local TCP session."""
+        try:
+            unsub()
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.warning("Roborock unsubscribe failed: %s", type(err).__name__)
+            self._unclean.add("local")
+
     async def _close_transport(self, closer):
-        """Close one transport; a failure or timeout keeps it for a retry. Returns success."""
+        """Close the MQTT session within CLOSE_TIMEOUT. Returns success."""
         try:
             await asyncio.wait_for(closer(), CLOSE_TIMEOUT)
         except asyncio.CancelledError:
-            self._stray.append(closer)
-            self.transport_clean = False
+            self._unclean.add("mqtt")
             raise
         except Exception as err:  # noqa: BLE001
             _LOGGER.warning("Roborock transport close failed: %s", type(err).__name__)
-            self._stray.append(closer)
-            self.transport_clean = False
+            self._unclean.add("mqtt")
             return False
         return True
+
+    @property
+    def transport_clean(self):
+        """No local or MQTT cleanup has failed (so far)."""
+        return not self._unclean
 
     def call(self, coro, timeout):
         """Run ``coro`` on the loop from a request thread."""
@@ -478,19 +492,20 @@ class Connection:
         not held across those waits.
 
         Returns ``True`` (also kept in :attr:`quiesced`) only when every task
-        stopped *and* every transport closed. A transport close that raises or
-        times out is not a clean teardown: :attr:`transport_clean` stays
-        ``False``, the connection is registered as unsafe (writes are refused
-        process-wide, see :func:`writes_blocked`) and the close is retried in
-        the background on the still-running loop until it succeeds.
+        stopped, the local session was released and the MQTT session closed,
+        all within the deadline. Anything less (an unsubscribe or close that
+        raised, a close that timed out or ignored cancellation, a task that
+        would not stop) is not a clean teardown: the connection is registered
+        as unsafe and writes are refused process-wide until the app restarts
+        (:func:`writes_blocked`). Nothing is retried in the background.
         """
         self.closed = True
         with self._lock:
             loop, thread, start_future = self._loop, self._thread, self._start_future
         if loop is None:
             return self.transport_clean and self not in _unsafe
-        if loop.is_closed() or self in _unsafe:
-            return False  # an earlier close already failed; its recovery owns the rest
+        if loop.is_closed():
+            return self.quiesced
 
         async def shutdown():
             me = asyncio.current_task()
@@ -506,66 +521,37 @@ class Connection:
                 await asyncio.wait([write], timeout=WRITE_DEADLINE + 2)
             if self._unsub:
                 unsub, self._unsub = self._unsub, None
-                try:
-                    unsub()
-                except Exception as err:  # noqa: BLE001
-                    _LOGGER.warning("Roborock unsubscribe failed: %s", type(err).__name__)
-                    self.transport_clean = False
+                self._unsubscribe(unsub)
             if self._closer:
                 closer, self._closer = self._closer, None
-                self._stray.append(closer)
+                await self._close_transport(closer)
             self._channel = None
-            transport = await self._close_strays()
             # Anything else still on the loop (a read for a request thread): cancel it.
             rest = [t for t in asyncio.all_tasks() if t is not me and not t.done()]
             for task in rest:
                 task.cancel()
             if rest:
                 await asyncio.wait(rest, timeout=2)
-            tasks = not [t for t in owned + rest + ([write] if write else []) if not t.done()]
-            return tasks, transport
+            return not [t for t in owned + rest + ([write] if write else []) if not t.done()]
 
-        tasks_ok = transport_ok = False
+        tasks_ok = False
         if start_future is not None and not start_future.done() and self._start_task is None:
             start_future.cancel()  # not running yet: never let it start
         try:
-            tasks_ok, transport_ok = asyncio.run_coroutine_threadsafe(shutdown(), loop).result(
-                WRITE_DEADLINE + 12)
+            tasks_ok = asyncio.run_coroutine_threadsafe(shutdown(), loop).result(SHUTDOWN_TIMEOUT)
         except Exception as err:  # noqa: BLE001
+            # Timed out (e.g. a close that ignores cancellation): unproven.
             _LOGGER.warning("Roborock shutdown did not finish: %s", type(err).__name__)
         with self._lock:
-            self._channel = None
+            self._loop = self._thread = self._channel = None
             self.binding = None
-        if tasks_ok and not transport_ok and thread.is_alive():
-            # Tasks are gone but a transport may still be open: keep the loop
-            # (the transport lives on it) and retry the close in the background.
-            _mark_unsafe(self)
-            threading.Thread(target=self._recover, args=(loop, thread), name="roborock-recover",
-                             daemon=True).start()
-            _LOGGER.warning("Roborock transport did not close; writes blocked until it does")
-            self.quiesced = False
-            return False
-        with self._lock:
-            self._loop = self._thread = None
         self._stop_loop(loop, thread)
-        ok = tasks_ok and transport_ok and not thread.is_alive()
+        ok = tasks_ok and self.transport_clean and not thread.is_alive()
         if not ok:
-            # Tasks would not stop or the close itself hung: nothing proves the
-            # old link is gone, so writes stay blocked for this process.
             _mark_unsafe(self)
-            _LOGGER.warning("Roborock connection did not stop cleanly; writes blocked")
+            _LOGGER.warning("Roborock connection did not stop cleanly (%s); writes blocked until restart",
+                            ",".join(sorted(self._unclean)) or "tasks")
         self.quiesced = ok
-        return ok
-
-    async def _close_strays(self):
-        """Close every transport still waiting to be closed; ``True`` when none is left."""
-        pending, self._stray = list(self._stray), []
-        ok = True
-        for closer in pending:
-            if not await self._close_transport(closer):
-                ok = False
-        if ok:
-            self.transport_clean = True
         return ok
 
     def _stop_loop(self, loop, thread):
@@ -575,28 +561,6 @@ class Connection:
         if not thread.is_alive():
             with contextlib.suppress(Exception):
                 loop.close()
-
-    def _recover(self, loop, thread):
-        """Retry the transport close until it succeeds, then finish the teardown."""
-        for delay in _recover_delays():
-            time.sleep(delay)
-            try:
-                ok = asyncio.run_coroutine_threadsafe(self._close_strays(), loop).result(
-                    CLOSE_TIMEOUT * (len(self._stray) + 1) + 5)
-            except Exception as err:  # noqa: BLE001
-                _LOGGER.warning("Roborock close retry failed: %s", type(err).__name__)
-                continue
-            if not ok:
-                continue
-            with self._lock:
-                self._loop = self._thread = None
-            self._stop_loop(loop, thread)
-            if thread.is_alive():
-                return  # the loop is wedged: stays unsafe until the process restarts
-            self.quiesced = True
-            _mark_safe(self)
-            _LOGGER.info("Roborock transport closed on retry; writes allowed again")
-            return
 
     def _unauthorized(self):
         # MQTT said "not authorised": could be a revoked token or a blip.
@@ -935,9 +899,9 @@ class Connection:
         if not lan_granted():
             return {"result": NOT_SENT, "reason": "notready"}
         if writes_blocked():
-            # An earlier link's transport may still be open: nothing is sent
-            # until its close is proven (see Connection.close).
-            return {"result": NOT_SENT, "reason": "recovering"}
+            # An earlier link's local or MQTT session may still be open:
+            # nothing is sent until the app restarts (see Connection.close).
+            return {"result": NOT_SENT, "reason": "restart"}
         if self.closed or not self.ensure_started(check_identity=True) or self._loop is None:
             return {"result": NOT_SENT, "reason": "signedout"}
         if gen is not None and gen != self.gen:
@@ -1018,7 +982,7 @@ class Connection:
         if self.closed:
             raise Refused("signedout")
         if writes_blocked():
-            raise Refused("recovering")
+            raise Refused("restart")
         # From here close() lets the write finish instead of cancelling it.
         self._dispatched = True
         try:
@@ -1156,17 +1120,10 @@ _manager = None
 _manager_lock = threading.Lock()
 _account_lock = threading.RLock()
 _admitting = True
-# Connections whose teardown is not proven: an old transport may still be
-# open, so no write is admitted, from any connection, until each is resolved.
+# Connections whose teardown is not proven: an old local or MQTT session may
+# still be open, so no write is admitted, from any connection, until the app
+# restarts (a restart ends every socket the process owned).
 _unsafe = set()
-RECOVER_DELAYS = (2.0, 5.0, 15.0, 30.0, 60.0)
-RECOVER_EVERY = 300.0
-
-
-def _recover_delays():
-    yield from RECOVER_DELAYS
-    while True:
-        yield RECOVER_EVERY
 
 
 def _mark_unsafe(conn):
@@ -1174,13 +1131,8 @@ def _mark_unsafe(conn):
         _unsafe.add(conn)
 
 
-def _mark_safe(conn):
-    with _manager_lock:
-        _unsafe.discard(conn)
-
-
 def writes_blocked():
-    """Whether an earlier connection's teardown is still unproven."""
+    """Whether an earlier connection's teardown was never proven (until restart)."""
     with _manager_lock:
         return bool(_unsafe)
 
@@ -1214,7 +1166,7 @@ def account_change():
     afterwards, which mints a new link generation even when the credentials
     are identical. If the old connection's teardown is not proven, the
     credentials still change (sign-out must always work) but writes stay
-    refused (:func:`writes_blocked`) until its transport close succeeds.
+    refused (:func:`writes_blocked`) until the app restarts.
     """
     global _admitting
     with _account_lock:

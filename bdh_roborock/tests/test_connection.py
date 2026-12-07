@@ -638,76 +638,141 @@ class StartupTests(fakes.Base, SimpleTestCase):
         self.assertEqual(log["closed"], 1)
         self.assert_stopped(conn, loop, thread)
 
-    def unclean(self, closer_kind):
-        """A started connection whose transport close fails (``raise``) or hangs (``hang``)."""
+    # ---- an unproven teardown blocks writes until the app restarts ------------
+
+    def unclean(self, kind):
+        """A started connection whose teardown fails one way.
+
+        ``raise``: the MQTT close raises. ``hang``: it times out (cooperative).
+        ``stubborn``: it ignores cancellation and only returns later.
+        ``unsub``: the unsubscribe (local TCP cleanup) raises; MQTT closes fine.
+        """
         fakes.seed_account()
         conn = fakes.fake_connection()
         connection.set_manager(conn)
         fakes.ready(conn)
-        attempts = {"n": 0, "heal": threading.Event()}
+        log = {"closed": 0, "done": threading.Event()}
 
         async def closer():
-            attempts["n"] += 1
-            if attempts["heal"].is_set():
-                return
-            if closer_kind == "raise":
+            log["closed"] += 1
+            if kind == "raise":
                 raise OSError("close failed")
-            await asyncio.sleep(3600)
+            if kind == "hang":
+                await asyncio.sleep(3600)
+            if kind == "stubborn":
+                end = time.monotonic() + 2.0
+                while time.monotonic() < end:
+                    try:
+                        await asyncio.sleep(0.05)
+                    except asyncio.CancelledError:
+                        continue          # ignores cancellation
+                log["done"].set()
         conn._closer = closer
-        loop, thread = conn._loop, conn._thread
-        self.addCleanup(lambda: conn._stop_loop(loop, thread))
-        return conn, attempts, loop, thread
+        if kind == "unsub":
+            real = conn._unsub
 
-    def assert_unclean_then_recovers(self, closer_kind):
-        with patch.object(connection, "CLOSE_TIMEOUT", 0.3), \
-                patch.object(connection, "RECOVER_DELAYS", (0.2,) * 4), \
-                patch.object(connection, "RECOVER_EVERY", 0.2):
-            conn, attempts, loop, thread = self.unclean(closer_kind)
-            with connection.account_change():
-                store.wipe_all()                       # sign-out still clears credentials
-            self.assertIsNone(store.account())
-            self.assertFalse(conn.quiesced, "a failed transport close is not a clean teardown")
-            self.assertFalse(conn.transport_clean)
-            self.assertTrue(connection.writes_blocked())
-            # Admission reopened for reads, but no write goes out from any connection.
-            fakes.seed_account()
-            new = fakes.fake_connection()
-            connection.set_manager(new)
-            fakes.ready(new)
-            fakes.wait_for(lambda: attempts["n"] >= 3, what="close retried")
-            self.assertTrue(connection.writes_blocked(), "still blocked while the close keeps failing")
-            self.assertEqual(new.command("whole"), {"result": "not_sent", "reason": "recovering"})
-            self.assertEqual(new.command("rooms", [16], new.binding.rev),
-                             {"result": "not_sent", "reason": "recovering"})
-            self.assertEqual(new.fake_robot.writes, [])
-            self.assertEqual(new.fake_channels[0].mqtt_writes(), [])
-            # The close finally succeeds: the old loop stops and writes are allowed again.
-            attempts["heal"].set()
-            fakes.wait_for(lambda: not connection.writes_blocked(), what="recovered")
-            self.assertTrue(conn.quiesced)
-            self.assertTrue(conn.transport_clean)
-            fakes.wait_for(lambda: not thread.is_alive(), what="old loop stopped")
-            self.assertTrue(loop.is_closed())
-            self.assertEqual(new.command("whole")["result"], "ok")
+            def unsub():
+                raise OSError("unsubscribe failed before the TCP session closed")
+            conn._unsub = unsub
 
-    def test_a_failing_transport_close_keeps_writes_blocked_until_it_succeeds(self):
-        self.assert_unclean_then_recovers("raise")
+            def release():
+                try:
+                    real()
+                except Exception:  # noqa: BLE001
+                    pass
+            self.addCleanup(release)
+        return conn, log
 
-    def test_a_hanging_transport_close_keeps_writes_blocked_until_it_succeeds(self):
-        self.assert_unclean_then_recovers("hang")
+    def assert_blocked_until_restart(self, conn):
+        """Sign-out still clears credentials; no replacement write goes out, ever."""
+        with connection.account_change():
+            store.wipe_all()
+        self.assertIsNone(store.account(), "sign-out still cleared the credentials")
+        self.assertFalse(conn.quiesced, "an unproven teardown is not quiesced")
+        self.assertTrue(connection.writes_blocked())
+        fakes.seed_account()
+        new = fakes.fake_connection()
+        connection.set_manager(new)
+        fakes.ready(new)
+        refused = {"result": "not_sent", "reason": "restart"}
+        self.assertEqual(new.command("whole"), refused)
+        self.assertEqual(new.command("rooms", [16], new.binding.rev), refused)
+        time.sleep(2.5)                     # anything still running on the old loop has had its chance
+        self.assertTrue(connection.writes_blocked(), "nothing unblocks writes short of a restart")
+        self.assertEqual(new.command("whole"), refused)
+        self.assertEqual(new.fake_robot.writes, [])
+        self.assertEqual(new.fake_channels[0].mqtt_writes(), [])
+        self.assertEqual(conn.fake_robot.writes, [])
+        return new
 
-    def test_close_reports_a_failed_transport_close(self):
-        with patch.object(connection, "CLOSE_TIMEOUT", 0.3), \
-                patch.object(connection, "RECOVER_DELAYS", (3600.0,)):
-            for kind in ("raise", "hang"):
-                connection.set_manager(None)
-                conn, _attempts, _loop, _thread = self.unclean(kind)
-                self.assertFalse(conn.close(), kind)
-                self.assertFalse(conn.quiesced, kind)
-                self.assertTrue(connection.writes_blocked(), kind)
-                with connection._manager_lock:
-                    connection._unsafe.clear()
+    def test_a_failing_mqtt_close_blocks_writes_until_restart(self):
+        conn, log = self.unclean("raise")
+        self.assert_blocked_until_restart(conn)
+        self.assertEqual(log["closed"], 1, "never retried")
+        self.assertEqual(conn._unclean, {"mqtt"})
 
+    def test_a_timed_out_mqtt_close_blocks_writes_until_restart(self):
+        with patch.object(connection, "CLOSE_TIMEOUT", 0.3):
+            conn, _log = self.unclean("hang")
+            self.assert_blocked_until_restart(conn)
+        self.assertEqual(conn._unclean, {"mqtt"})
+
+    def test_a_close_that_ignores_cancellation_blocks_writes_until_restart(self):
+        with patch.object(connection, "CLOSE_TIMEOUT", 0.3), patch.object(connection, "SHUTDOWN_TIMEOUT", 1.0):
+            conn, log = self.unclean("stubborn")
+            self.assert_blocked_until_restart(conn)
+        self.assertEqual(log["closed"], 1, "never retried")
+
+    def test_a_failing_unsubscribe_blocks_writes_even_when_mqtt_closes(self):
+        conn, log = self.unclean("unsub")
+        self.assert_blocked_until_restart(conn)
+        self.assertEqual(log["closed"], 1, "the MQTT session did close")
+        self.assertEqual(conn._unclean, {"local"}, "the local session is still unproven")
+
+    def test_a_failing_unsubscribe_on_the_late_subscribe_path_blocks_writes(self):
+        # close() began while subscribe was finishing: _connect releases what it
+        # just opened itself, and that unsubscribe fails.
+        fakes.seed_account()
+        robot = fakes.FakeRobot()
+        holder, log = {}, {"closed": 0}
+
+        async def factory(_robot, _user_data, _hook):
+            channel = fakes.FakeChannel(robot)
+            real = channel.subscribe
+
+            async def subscribe(callback):
+                await real(callback)
+                holder["conn"].closed = True          # close() started meanwhile
+
+                def unsub():
+                    raise OSError("unsubscribe failed")
+                return unsub
+            channel.subscribe = subscribe
+
+            async def closer():
+                log["closed"] += 1
+            return channel, closer
+
+        async def rooms(_robot, _user_data):
+            return {}
+
+        conn = connection.Connection(channel_factory=factory, rooms_factory=rooms)
+        conn.fake_robot = robot
+        holder["conn"] = conn
+        connection.set_manager(conn)
+        self.assertTrue(conn.ensure_started())
+        fakes.wait_for(lambda: conn._start_task is not None and conn._start_task.done(), what="startup done")
+        self.assertEqual(conn._unclean, {"local"})
+        self.assertEqual(log["closed"], 1)
+        self.assertFalse(conn.close())
+        self.assert_blocked_until_restart(conn)
+
+    def test_a_clean_teardown_leaves_writes_open(self):
+        conn, _log = self.unclean("none")
+        with connection.account_change():
+            store.wipe_all()
+        self.assertTrue(conn.quiesced)
+        self.assertFalse(connection.writes_blocked())
     def test_cold_start_with_the_cloud_blocked_uses_local(self):
         fakes.seed_account()
         robot = fakes.FakeRobot()

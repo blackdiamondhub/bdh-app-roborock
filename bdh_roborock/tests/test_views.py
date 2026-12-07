@@ -286,11 +286,8 @@ class PageTests(fakes.Base, SimpleTestCase):
         async def failing():
             raise OSError("close failed")
         old._closer = failing
-        loop, thread = old._loop, old._thread
-        self.addCleanup(lambda: old._stop_loop(loop, thread))
-        with patch.object(connection, "RECOVER_DELAYS", (3600.0,)):
-            with connection.account_change():
-                store.wipe_all()
+        with connection.account_change():
+            store.wipe_all()
         self.assertIsNone(store.account(), "sign-out still wiped the credentials")
         self.assertFalse(old.quiesced)
         self.assertTrue(connection.writes_blocked())
@@ -302,7 +299,7 @@ class PageTests(fakes.Base, SimpleTestCase):
         self.assertTrue(state["rooms_ok"], "reads still work")
         for body in ({"action": "rooms", "segments": [16], "rev": state["rev"]}, {"action": "whole"}):
             reply = json.loads(self.post("command", dict(body, gen=state["gen"]), user=GUEST).content)
-            self.assertEqual(reply, {"result": "not_sent", "reason": "recovering"}, body)
+            self.assertEqual(reply, {"result": "not_sent", "reason": "restart"}, body)
         self.assertEqual(new.fake_robot.writes, [])
         self.assertEqual(new.fake_channels[0].mqtt_writes(), [])
 
