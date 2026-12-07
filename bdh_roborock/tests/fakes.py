@@ -213,9 +213,16 @@ class FakeLocal:
 
         self.robot = robot
         self.is_connected = True
+        self._transport = None
         self.protocol_version = LocalProtocolVersion.V1
         self.sent = []
         self._subs = []
+
+    async def connect(self):
+        self.is_connected = True
+
+    def close(self):
+        self.is_connected = False
 
     async def subscribe(self, callback):
         self._subs.append(callback)
@@ -289,6 +296,8 @@ class FakeChannel:
         self.robot = robot
         self._local_channel = FakeLocal(robot)
         self._local_channel.is_connected = local
+        self.sockets = connection.LocalSockets()     # the ledger the real factory returns
+        self.sockets.track(self._local_channel)
         self.mqtt = []          # every method sent over MQTT (rpc or map channel)
         self.rpc_channel = _CloudRpc(robot, self.mqtt)
         self.map_rpc_channel = _CloudRpc(robot, self.mqtt)
@@ -320,7 +329,7 @@ def fake_connection(robot=None, local=True, names=None):
     async def factory(_robot, _user_data, _hook):
         channel = FakeChannel(robot, local=local)
         channels.append(channel)
-        return channel, _noop
+        return channel, _noop, channel.sockets
 
     async def rooms(_robot, _user_data):
         return dict(names if names is not None else ROOM_NAMES)

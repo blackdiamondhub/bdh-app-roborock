@@ -1,6 +1,7 @@
 """The connection layer: local-only writes, the room binding, the allowlist, the LAN gate."""
 
 import asyncio
+import contextlib
 import dataclasses
 import json
 import os
@@ -536,7 +537,13 @@ class AccountTests(LiveBase, SimpleTestCase):
 
 
 class StartupTests(fakes.Base, SimpleTestCase):
-    def test_subscribe_failure_closes_and_recovers(self):
+    # Every attempt to open the transports ends proven clean or tainted, and a
+    # taint blocks writes at the moment it happens, until the app restarts.
+
+    REFUSED = {"result": "not_sent", "reason": "restart"}
+
+    def retrying(self, close_fails=False):
+        """The first attempt's subscribe raises (and optionally its MQTT close too); the retry works."""
         fakes.seed_account()
         robot = fakes.FakeRobot()
         attempts, closed = [], []
@@ -544,31 +551,103 @@ class StartupTests(fakes.Base, SimpleTestCase):
         async def factory(_robot, _user_data, _hook):
             channel = fakes.FakeChannel(robot)
             attempts.append(channel)
-            if len(attempts) == 1:
+            first = len(attempts) == 1
+            if first:
                 async def boom(_callback):
                     raise OSError("subscribe failed")
                 channel.subscribe = boom
 
             async def closer():
                 closed.append(channel)
-            return channel, closer
+                if first and close_fails:
+                    raise OSError("close failed")
+            return channel, closer, channel.sockets
 
         async def rooms(_robot, _user_data):
             return {}
 
         conn = connection.Connection(channel_factory=factory, rooms_factory=rooms)
+        conn.fake_robot = robot
         connection.set_manager(conn)
         self.assertTrue(conn.ensure_started())
         fakes.wait_for(lambda: conn.binding is not None, what="recovered binding")
+        return conn, attempts, closed
+
+    def assert_writes_refused_now(self, conn):
+        """No close, no account change: the barrier is already up."""
+        self.assertFalse(conn.closed)
+        self.assertTrue(connection.writes_blocked())
+        self.assertEqual(conn.command("whole"), self.REFUSED)
+        self.assertEqual(conn.command("rooms", [16], conn.binding.rev), self.REFUSED)
+        self.assertEqual(conn.fake_robot.writes, [])
+        for channel in getattr(conn, "fake_channels", []):
+            self.assertEqual(channel.mqtt_writes(), [])
+
+    def test_a_failed_subscribe_taints_at_once_and_reads_recover(self):
+        conn, attempts, closed = self.retrying()
         self.assertEqual(len(attempts), 2)
         self.assertEqual(closed, [attempts[0]], "the failed session was closed")
-        self.assertIs(conn._channel, attempts[1])
+        self.assertIs(conn._channel, attempts[1], "reads recovered on the retry")
+        self.assertEqual(conn._unclean, {"open"})
+        conn.fake_channels = attempts
+        self.assert_writes_refused_now(conn)
 
-    def blocking_connection(self, block_in="subscribe"):
-        """A connection whose startup hangs in ``factory`` or ``subscribe`` until cancelled."""
+    def test_a_failed_mqtt_close_during_startup_blocks_writes_at_once(self):
+        # Round-5 item 2: the failed close is recorded and the retry succeeds;
+        # neither Whole home nor Rooms may send, before any teardown.
+        conn, attempts, closed = self.retrying(close_fails=True)
+        self.assertEqual(closed, [attempts[0]])
+        self.assertEqual(conn._unclean, {"open", "mqtt"})
+        self.assertIs(conn._channel, attempts[1])
+        conn.fake_channels = attempts
+        self.assert_writes_refused_now(conn)
+        time.sleep(1.0)
+        self.assertEqual(conn.command("whole"), self.REFUSED, "still refused after the retry settled")
+        self.assertEqual(conn.fake_robot.writes, [])
+
+    def test_a_clean_late_close_with_a_failing_mqtt_close_blocks_writes_at_once(self):
+        # subscribe worked, close() began meanwhile; the MQTT close then fails.
         fakes.seed_account()
         robot = fakes.FakeRobot()
-        log = {"closed": 0, "cancelled": [], "entered": threading.Event()}
+        holder = {}
+
+        async def factory(_robot, _user_data, _hook):
+            channel = fakes.FakeChannel(robot)
+            real = channel.subscribe
+
+            async def subscribe(callback):
+                unsub = await real(callback)
+                holder["conn"].closed = True
+                return unsub
+            channel.subscribe = subscribe
+
+            async def closer():
+                raise OSError("close failed")
+            return channel, closer, channel.sockets
+
+        async def rooms(_robot, _user_data):
+            return {}
+
+        conn = connection.Connection(channel_factory=factory, rooms_factory=rooms)
+        holder["conn"] = conn
+        connection.set_manager(conn)
+        self.assertTrue(conn.ensure_started())
+        fakes.wait_for(lambda: conn._start_task is not None and conn._start_task.done(), what="startup done")
+        self.assertEqual(conn._unclean, {"mqtt"})
+        self.assertTrue(connection.writes_blocked(), "blocked when the close failed, not at teardown")
+        self.assertFalse(conn.close())
+
+    def blocking_connection(self, block_in="subscribe", opens_tcp=False, teardown_raises=False):
+        """A connection whose startup hangs in ``factory`` or ``subscribe`` until cancelled.
+
+        ``opens_tcp``: like the pinned library, subscribe has already opened
+        the local TCP session (through the ledger) when it hangs, and has
+        returned no unsubscribe. ``teardown_raises``: the library's own
+        cleanup raises.
+        """
+        fakes.seed_account()
+        robot = fakes.FakeRobot()
+        log = {"closed": 0, "cancelled": [], "entered": threading.Event(), "channels": []}
 
         async def hang(where):
             log["entered"].set()
@@ -581,51 +660,87 @@ class StartupTests(fakes.Base, SimpleTestCase):
         async def factory(_robot, _user_data, _hook):
             if block_in == "factory":
                 await hang("factory")
-            channel = fakes.FakeChannel(robot)
+            channel = fakes.FakeChannel(robot, local=False)
+            log["channels"].append(channel)
 
             async def subscribe(_callback):
+                if opens_tcp:
+                    await channel._local_channel.connect()
                 await hang("subscribe")
             if block_in == "subscribe":
                 channel.subscribe = subscribe
 
+            def teardown():
+                log["teardown"] = True
+                if teardown_raises:
+                    raise OSError("library cleanup failed")
+            channel._teardown = teardown
+
             async def closer():
                 log["closed"] += 1
-            return channel, closer
+            return channel, closer, channel.sockets
 
         async def rooms(_robot, _user_data):
             return {}
 
         conn = connection.Connection(channel_factory=factory, rooms_factory=rooms)
+        conn.fake_robot = robot
         connection.set_manager(conn)
         self.assertTrue(conn.ensure_started())
         self.assertTrue(log["entered"].wait(5), "startup reached the blocking step")
         return conn, log
 
     def assert_stopped(self, conn, loop, thread):
-        self.assertTrue(conn.quiesced)
+        """Stopped, nothing left running, and tainted: startup was cancelled part-way."""
+        self.assertFalse(conn.quiesced, "a cancelled startup is never a clean teardown")
+        self.assertIn("open", conn._unclean)
+        self.assertTrue(connection.writes_blocked())
         self.assertFalse(thread.is_alive(), "the loop thread ended")
         self.assertTrue(loop.is_closed(), "the loop was closed")
         self.assertIsNone(conn._task, "no poll loop was started")
         self.assertTrue(conn._start_task.done())
         self.assertIsNone(conn._channel)
-        self.assertEqual(conn.command("whole"), {"result": "not_sent", "reason": "signedout"})
 
     def test_close_during_subscribe_cancels_startup_and_closes_the_transport(self):
         conn, log = self.blocking_connection("subscribe")
         loop, thread = conn._loop, conn._thread
         started = time.time()
-        self.assertTrue(conn.close())
+        self.assertFalse(conn.close())
         self.assertLess(time.time() - started, 5, "close didn't wait out a timeout")
         self.assertEqual(log["cancelled"], ["subscribe"])
         self.assertEqual(log["closed"], 1, "the half-open session was closed exactly once")
+        self.assertTrue(log.get("teardown"), "the library's own cleanup ran (no unsubscribe existed)")
         self.assert_stopped(conn, loop, thread)
+
+    def test_cancel_mid_subscribe_after_tcp_opened_closes_it_and_blocks_writes(self):
+        # Round-5 item 1: TCP is open, no unsubscribe callback exists yet.
+        conn, log = self.blocking_connection("subscribe", opens_tcp=True)
+        local = log["channels"][0]._local_channel
+        self.assertTrue(local.is_connected, "the fake subscribe opened TCP first")
+        loop, thread = conn._loop, conn._thread
+        self.assertFalse(conn.close())
+        self.assertFalse(local.is_connected, "the ledger closed the TCP session the library dropped")
+        self.assert_stopped(conn, loop, thread)
+        self.assert_blocked_until_restart(conn)
+
+    def test_cancel_mid_subscribe_when_the_library_cleanup_raises(self):
+        conn, log = self.blocking_connection("subscribe", opens_tcp=True, teardown_raises=True)
+        local = log["channels"][0]._local_channel
+        loop, thread = conn._loop, conn._thread
+        self.assertFalse(conn.close())
+        self.assertEqual(conn._unclean, {"open", "local"})
+        self.assertFalse(local.is_connected, "the ledger still closed it")
+        self.assertEqual(log["closed"], 1, "and MQTT was still closed")
+        self.assert_stopped(conn, loop, thread)
+        self.assert_blocked_until_restart(conn)
 
     def test_close_while_building_the_channel(self):
         conn, log = self.blocking_connection("factory")
         loop, thread = conn._loop, conn._thread
-        self.assertTrue(conn.close())
+        self.assertFalse(conn.close())
         self.assertEqual(log["cancelled"], ["factory"])
         self.assertEqual(log["closed"], 0, "there was no session to close")
+        self.assertEqual(conn._unclean, {"open"}, "the factory may have opened something")
         self.assert_stopped(conn, loop, thread)
 
     def test_unlink_during_subscribe(self):
@@ -633,10 +748,40 @@ class StartupTests(fakes.Base, SimpleTestCase):
         loop, thread = conn._loop, conn._thread
         with connection.account_change():
             store.wipe_all()
+        self.assertIsNone(store.account(), "sign-out still cleared the credentials")
         self.assertIsNot(connection.manager(), conn)
         self.assertEqual(log["cancelled"], ["subscribe"])
         self.assertEqual(log["closed"], 1)
         self.assert_stopped(conn, loop, thread)
+
+    # ---- the local-socket ledger --------------------------------------------------
+
+    def ledger_connection(self, orphan_closes=True):
+        """A live connection whose library also opened a second local channel it no longer holds
+        (as its background reconnect can), seen only by the ledger."""
+        fakes.seed_account()
+        conn = fakes.fake_connection()
+        connection.set_manager(conn)
+        fakes.ready(conn)
+        channel = conn.fake_channels[0]
+        orphan = fakes.FakeLocal(conn.fake_robot)
+        if not orphan_closes:
+            orphan.close = lambda: None
+        channel.sockets.track(orphan)
+        return conn, orphan
+
+    def test_a_clean_teardown_closes_sockets_only_the_ledger_knows(self):
+        conn, orphan = self.ledger_connection()
+        with connection.account_change():
+            store.wipe_all()
+        self.assertFalse(orphan.is_connected)
+        self.assertTrue(conn.quiesced)
+        self.assertFalse(connection.writes_blocked())
+
+    def test_a_socket_the_ledger_cannot_close_blocks_writes(self):
+        conn, orphan = self.ledger_connection(orphan_closes=False)
+        self.assert_blocked_until_restart(conn)
+        self.assertEqual(conn._unclean, {"local"})
 
     # ---- an unproven teardown blocks writes until the app restarts ------------
 
@@ -751,7 +896,7 @@ class StartupTests(fakes.Base, SimpleTestCase):
 
             async def closer():
                 log["closed"] += 1
-            return channel, closer
+            return channel, closer, channel.sockets
 
         async def rooms(_robot, _user_data):
             return {}
@@ -801,6 +946,137 @@ class StartupTests(fakes.Base, SimpleTestCase):
         self.assertEqual(store.read_cache(robot_hash)["ip"], "192.0.2.8")
         text = (store.data_dir() / store.CACHE_FILE).read_text()
         self.assertNotIn(fakes.CANARY["duid"], text)
+
+
+class LocalSocketsTests(SimpleTestCase):
+    """The ledger against real loopback sockets (no robot, no network beyond 127.0.0.1)."""
+
+    class Handshake:
+        """Like the library's LocalChannel: TCP connects, then a handshake that may hang."""
+
+        def __init__(self, port, hang=True, gate=None):
+            self.port, self.hang, self.gate = port, hang, gate
+            self._transport = None
+            self.is_connected = False
+
+        async def connect(self):
+            loop = asyncio.get_running_loop()
+            if self.gate is not None:
+                await self.gate.wait()          # e.g. still resolving, or in the SYN
+            self._transport, _ = await loop.create_connection(asyncio.Protocol, "127.0.0.1", self.port)
+            self.is_connected = True
+            if self.hang:
+                await asyncio.sleep(3600)       # cancelled here: nothing closes it
+
+        def close(self):
+            if self._transport:
+                self._transport.close()
+            self._transport, self.is_connected = None, False
+
+    def run_server(self, body):
+        async def main():
+            peers = []
+
+            async def handle(reader, _writer):
+                peers.append(reader)
+            server = await asyncio.start_server(handle, "127.0.0.1", 0)
+            port = server.sockets[0].getsockname()[1]
+            try:
+                return await body(port, peers)
+            finally:
+                server.close()
+        return asyncio.run(main())
+
+    async def eof(self, peers):
+        for _ in range(50):
+            if peers:
+                break
+            await asyncio.sleep(0.02)
+        return await asyncio.wait_for(peers[0].read(), 2) == b""
+
+    def test_a_cancelled_handshake_leaves_tcp_open_until_the_ledger_closes_it(self):
+        async def body(port, peers):
+            ledger = connection.LocalSockets()
+            channel = ledger.track(self.Handshake(port))
+            task = asyncio.ensure_future(channel.connect())
+            for _ in range(100):
+                if channel._transport is not None:
+                    break
+                await asyncio.sleep(0.01)
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+            self.assertTrue(channel.is_connected, "cancelled mid-handshake: the socket is still open")
+            self.assertTrue(await ledger.close_all(1.0))
+            self.assertTrue(await self.eof(peers), "the robot side saw the socket close")
+        self.run_server(body)
+
+    def test_a_channel_that_drops_its_transport_without_closing_it(self):
+        async def body(port, peers):
+            ledger = connection.LocalSockets()
+            channel = ledger.track(self.Handshake(port, hang=False))
+            await channel.connect()
+            channel._transport, channel.is_connected = None, False   # forgotten, not closed
+            self.assertTrue(await ledger.close_all(1.0))
+            self.assertTrue(await self.eof(peers), "the transport seen at connect was aborted")
+        self.run_server(body)
+
+    def test_a_connect_still_in_flight_is_unproven(self):
+        # Nothing is open yet when close_all looks, but the connect would open
+        # a socket right after: that can't count as closed.
+        async def body(port, _peers):
+            ledger = connection.LocalSockets()
+            gate = asyncio.Event()
+            channel = ledger.track(self.Handshake(port, hang=False, gate=gate))
+            task = asyncio.ensure_future(channel.connect())
+            await asyncio.sleep(0.05)
+            self.assertFalse(channel.is_connected, "nothing is open yet")
+            self.assertFalse(await ledger.close_all(0.2))
+            gate.set()
+            await task
+            self.assertTrue(channel.is_connected, "which is why it had to count as unproven")
+            channel.close()
+        self.run_server(body)
+
+    def test_unproven_cases_return_false(self):
+        async def body(port, _peers):
+            stuck = connection.LocalSockets()
+            channel = stuck.track(self.Handshake(port))
+            channel.close = lambda: None                      # close() that doesn't
+            task = asyncio.ensure_future(channel.connect())
+            await asyncio.sleep(0.1)
+            self.assertFalse(await stuck.close_all(0.2), "a connect still in flight is unproven")
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+            channel._transport.abort = lambda: None              # and nothing can close it
+            self.assertFalse(await stuck.close_all(0.2))
+        self.run_server(body)
+
+    def test_sealed_after_close_all(self):
+        async def body(port, peers):
+            ledger = connection.LocalSockets()
+            self.assertTrue(await ledger.close_all(0.1))
+            late = ledger.wrap(lambda _host: self.Handshake(port, hang=False))("192.0.2.1")
+            from roborock.exceptions import RoborockConnectionException
+            with self.assertRaises(RoborockConnectionException):
+                await late.connect()
+            self.assertIsNone(late._transport)
+            await asyncio.sleep(0.1)
+            self.assertEqual(peers, [], "no socket was opened after the seal")
+        self.run_server(body)
+
+    def test_the_real_factory_routes_every_local_channel_through_the_ledger(self):
+        async def body():
+            channel, closer, sockets = await connection._real_channel(
+                fakes.robot_record(), fakes.user_data(), lambda: None)
+            try:
+                local = channel._local_session("192.0.2.1")
+                self.assertIn(local, sockets._channels)
+            finally:
+                await closer()
+        with fakes.environment():
+            asyncio.run(body())
 
 
 class GuardTests(SimpleTestCase):

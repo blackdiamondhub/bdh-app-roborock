@@ -250,11 +250,82 @@ class _Cache:
                 store.update_cache(self._robot, ip=ip)
 
 
+class LocalSockets:
+    """Every local TCP channel the library opens for one connection.
+
+    The library creates local channels itself (at subscribe and from its
+    background reconnect task) and can drop one without closing it (a
+    cancelled ``connect`` mid-handshake, a failed subscribe). Each channel is
+    made through :meth:`wrap`, so it is on this list from birth, and
+    :meth:`close_all` is the proof that none is open: it waits for any
+    connect in flight, seals the list (no later connect may open a socket),
+    closes every channel and aborts every transport ever seen.
+    """
+
+    def __init__(self):
+        self._channels = []
+        self._transports = []
+        self._connecting = set()
+        self._sealed = False
+
+    def wrap(self, session):
+        """A local-session factory whose channels are all tracked."""
+        def make(host):
+            return self.track(session(host))
+        return make
+
+    def track(self, channel):
+        self._channels.append(channel)
+        connect = channel.connect
+
+        async def tracked_connect():
+            if self._sealed:
+                from roborock.exceptions import RoborockConnectionException
+                raise RoborockConnectionException("connection closed")
+            done = asyncio.get_running_loop().create_future()
+            self._connecting.add(done)
+            try:
+                await connect()
+            finally:
+                self._seen(channel)
+                self._connecting.discard(done)
+                done.set_result(None)
+        channel.connect = tracked_connect
+        return channel
+
+    def _seen(self, channel):
+        transport = getattr(channel, "_transport", None)
+        if transport is not None and transport not in self._transports:
+            self._transports.append(transport)
+
+    async def close_all(self, timeout):
+        """Close everything; ``True`` only when nothing is connecting or open."""
+        self._sealed = True
+        if self._connecting:
+            await asyncio.wait(list(self._connecting), timeout=timeout)
+            if self._connecting:
+                return False
+        for channel in self._channels:
+            self._seen(channel)
+            if channel.is_connected or getattr(channel, "_transport", None) is not None:
+                channel.close()
+        for transport in self._transports:
+            if not transport.is_closing():
+                transport.abort()
+        await asyncio.sleep(0)
+        return (not any(c.is_connected or getattr(c, "_transport", None) is not None for c in self._channels)
+                and all(t.is_closing() for t in self._transports))
+
+
 async def _real_channel(robot, user_data, on_unauthorized):
-    """Build the selected robot's V1Channel and an async closer."""
+    """Build the selected robot's V1Channel, an async MQTT closer and its local-socket ledger.
+
+    Same as the library's ``create_v1_channel`` except that local channels
+    are made through a :class:`LocalSockets` ledger.
+    """
     from roborock.data import HomeDataDevice, UserData
     from roborock.devices.cache import DeviceCache
-    from roborock.devices.rpc.v1_channel import create_v1_channel
+    from roborock.devices.rpc import v1_channel as v1
     from roborock.diagnostics import Diagnostics
     from roborock.mqtt.roborock_session import create_lazy_mqtt_session
     from roborock.protocol import create_mqtt_params
@@ -264,13 +335,25 @@ async def _real_channel(robot, user_data, on_unauthorized):
     redact.remember(params.username, params.password)
     params.diagnostics = Diagnostics().subkey("mqtt_session")
     params.unauthorized_hook = on_unauthorized
-    session = await create_lazy_mqtt_session(params)
-    dev = robot["device"]
-    device = HomeDataDevice(duid=dev["duid"], name=dev["name"], local_key=dev["local_key"],
-                            product_id=dev["product_id"], pv=dev.get("pv"), fv=dev.get("fv"))
-    cache = _Cache(dev["duid"], store.duid_hash(dev["duid"]))
-    channel = create_v1_channel(ud, params, session, device, DeviceCache(dev["duid"], cache))
-    return channel, session.close
+    session = await create_lazy_mqtt_session(params)   # lazy: opens nothing yet
+    try:
+        dev = robot["device"]
+        device = HomeDataDevice(duid=dev["duid"], name=dev["name"], local_key=dev["local_key"],
+                                product_id=dev["product_id"], pv=dev.get("pv"), fv=dev.get("fv"))
+        cache = _Cache(dev["duid"], store.duid_hash(dev["duid"]))
+        sockets = LocalSockets()
+        channel = v1.V1Channel(
+            device.duid,
+            v1.create_security_data(ud.rriot),
+            v1.MqttChannel(session, device.duid, device.local_key, ud.rriot, params),
+            local_session=sockets.wrap(v1.create_local_session(device.local_key, device.duid)),
+            device_cache=DeviceCache(dev["duid"], cache),
+        )
+    except BaseException:
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(session.close(), CLOSE_TIMEOUT)
+        raise
+    return channel, session.close, sockets
 
 
 async def _real_rooms(robot, user_data):
@@ -305,12 +388,13 @@ class Connection:
         self._channel = None
         self._closer = None
         self._unsub = None
+        self._sockets = None
         self._write_lock = None
         self._map_lock = None
         self._wake = None
         self._identity = None
         self._gen = secrets.token_urlsafe(12)
-        self._unclean = set()  # teardown steps that failed: "local", "mqtt" (never cleared)
+        self._unclean = set()  # why it is tainted: "open", "local", "mqtt", "tasks" (never cleared)
         self.closed = closed
         self.robot = None
         self.started = None
@@ -427,50 +511,87 @@ class Connection:
         if not self.closed:
             self._task = asyncio.ensure_future(self._poll_loop(user_data))
 
+    # ---- the transport lifecycle: proven clean or tainted ------------------------
+    #
+    # Every attempt to open the robot's transports (startup, every poll-loop
+    # retry) and every release of them ends in exactly one of two states:
+    #
+    # * proven clean: the channel was established with no exception or
+    #   cancellation (only then is ``self._channel`` set, and every write goes
+    #   through it), or it was released with the library's unsubscribe
+    #   returning, every local socket shown closed by the ledger and the MQTT
+    #   close returning within its deadline;
+    # * tainted: anything else. Any exception or cancellation while opening,
+    #   any failed or unproven release. ``_taint`` arms the process-wide write
+    #   barrier at that moment (not later at teardown), and nothing clears it
+    #   short of an app restart. Reads may carry on and retry.
+
+    def _taint(self, why):
+        """This connection can't prove its transports closed: block writes now, until restart."""
+        if why not in self._unclean:
+            _LOGGER.warning("Roborock connection tainted (%s); writes blocked until the app restarts", why)
+        self._unclean.add(why)
+        _mark_unsafe(self)
+
     async def _connect(self, user_data):
-        """Build and subscribe the channel; on any failure leave nothing half-open."""
-        channel, closer = await self._factory(self.robot, user_data, self._unauthorized)
+        """Open the transports: established cleanly, or released and tainted."""
+        try:
+            channel, closer, sockets = await self._factory(self.robot, user_data, self._unauthorized)
+        except BaseException:
+            # The factory may have opened something we hold no handle to.
+            self._taint("open")
+            raise
         try:
             unsub = await channel.subscribe(lambda _message: None)
         except BaseException:
-            await self._close_transport(closer)
+            # Raised or cancelled part-way: the library may already have opened
+            # local TCP and MQTT, and returned no unsubscribe to us.
+            self._taint("open")
+            await self._release(channel, None, closer, sockets)
             raise
         if self.closed:
-            self._unsubscribe(unsub)
-            await self._close_transport(closer)
+            await self._release(channel, unsub, closer, sockets)
             return
-        self._channel, self._closer, self._unsub = channel, closer, unsub
+        self._channel, self._closer, self._unsub, self._sockets = channel, closer, unsub, sockets
 
-    # Teardown is proven or it isn't. Each failure below is recorded for good
-    # (never cleared, never retried): the local TCP session is owned by the
-    # library's unsubscribe and MQTT by the session close, and neither can be
-    # shown closed after a failure. Any recorded failure blocks writes until
-    # the app restarts (see close() and writes_blocked()).
-
-    def _unsubscribe(self, unsub):
-        """Release the subscription, which also closes the local TCP session."""
+    async def _release(self, channel, unsub, closer, sockets):
+        """Close one channel's transports. Each step that can't be proven taints."""
+        # The library's unsubscribe, or (no unsubscribe yet) its own teardown:
+        # cancels its reconnect task, drops the MQTT subscription, closes local.
+        teardown = unsub or getattr(channel, "_teardown", None)
+        if teardown is not None:
+            try:
+                teardown()
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.warning("Roborock unsubscribe failed: %s", type(err).__name__)
+                self._taint("local")
         try:
-            unsub()
+            if not await sockets.close_all(CLOSE_TIMEOUT):
+                self._taint("local")
+        except asyncio.CancelledError:
+            self._taint("local")
+            raise
         except Exception as err:  # noqa: BLE001
-            _LOGGER.warning("Roborock unsubscribe failed: %s", type(err).__name__)
-            self._unclean.add("local")
+            _LOGGER.warning("Roborock local close failed: %s", type(err).__name__)
+            self._taint("local")
+        await self._close_transport(closer)
 
     async def _close_transport(self, closer):
         """Close the MQTT session within CLOSE_TIMEOUT. Returns success."""
         try:
             await asyncio.wait_for(closer(), CLOSE_TIMEOUT)
         except asyncio.CancelledError:
-            self._unclean.add("mqtt")
+            self._taint("mqtt")
             raise
         except Exception as err:  # noqa: BLE001
             _LOGGER.warning("Roborock transport close failed: %s", type(err).__name__)
-            self._unclean.add("mqtt")
+            self._taint("mqtt")
             return False
         return True
 
     @property
     def transport_clean(self):
-        """No local or MQTT cleanup has failed (so far)."""
+        """Never tainted: nothing failed, was cancelled or went unproven (so far)."""
         return not self._unclean
 
     def call(self, coro, timeout):
@@ -491,12 +612,13 @@ class Connection:
         the transport is closed and the loop stopped. The connection mutex is
         not held across those waits.
 
-        Returns ``True`` (also kept in :attr:`quiesced`) only when every task
-        stopped, the local session was released and the MQTT session closed,
-        all within the deadline. Anything less (an unsubscribe or close that
-        raised, a close that timed out or ignored cancellation, a task that
-        would not stop) is not a clean teardown: the connection is registered
-        as unsafe and writes are refused process-wide until the app restarts
+        Returns ``True`` (also kept in :attr:`quiesced`) only when the
+        connection was never tainted, every task stopped and the transports
+        were released with proof (see ``_release``), all within the deadline.
+        Anything less (startup cancelled or failed part-way, an unsubscribe,
+        local close or MQTT close that raised, timed out or ignored
+        cancellation, a task that would not stop) leaves it tainted: writes
+        are refused process-wide until the app restarts
         (:func:`writes_blocked`). Nothing is retried in the background.
         """
         self.closed = True
@@ -519,13 +641,10 @@ class Connection:
                 if not self._dispatched:
                     write.cancel()
                 await asyncio.wait([write], timeout=WRITE_DEADLINE + 2)
-            if self._unsub:
-                unsub, self._unsub = self._unsub, None
-                self._unsubscribe(unsub)
-            if self._closer:
-                closer, self._closer = self._closer, None
-                await self._close_transport(closer)
-            self._channel = None
+            channel, unsub, closer, sockets = self._channel, self._unsub, self._closer, self._sockets
+            self._channel = self._unsub = self._closer = self._sockets = None
+            if closer is not None:
+                await self._release(channel, unsub, closer, sockets)
             # Anything else still on the loop (a read for a request thread): cancel it.
             rest = [t for t in asyncio.all_tasks() if t is not me and not t.done()]
             for task in rest:
@@ -547,10 +666,8 @@ class Connection:
             self.binding = None
         self._stop_loop(loop, thread)
         ok = tasks_ok and self.transport_clean and not thread.is_alive()
-        if not ok:
-            _mark_unsafe(self)
-            _LOGGER.warning("Roborock connection did not stop cleanly (%s); writes blocked until restart",
-                            ",".join(sorted(self._unclean)) or "tasks")
+        if not ok and self.transport_clean:
+            self._taint("tasks")       # (a transport failure already tainted it when it happened)
         self.quiesced = ok
         return ok
 
@@ -1120,9 +1237,10 @@ _manager = None
 _manager_lock = threading.Lock()
 _account_lock = threading.RLock()
 _admitting = True
-# Connections whose teardown is not proven: an old local or MQTT session may
-# still be open, so no write is admitted, from any connection, until the app
-# restarts (a restart ends every socket the process owned).
+# Tainted connections (see Connection._taint): one may have left a local or
+# MQTT session open, so no write is admitted, from any connection, until the
+# app restarts (a restart ends every socket the process owned). Set at the
+# moment of the failure; never cleared.
 _unsafe = set()
 
 
@@ -1132,7 +1250,7 @@ def _mark_unsafe(conn):
 
 
 def writes_blocked():
-    """Whether an earlier connection's teardown was never proven (until restart)."""
+    """Whether any connection in this process was ever tainted (until restart)."""
     with _manager_lock:
         return bool(_unsafe)
 
