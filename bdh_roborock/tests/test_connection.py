@@ -1132,12 +1132,21 @@ class LocalSocketsTests(SimpleTestCase):
                     break
                 await asyncio.sleep(0.01)
             channel._transport.abort = lambda: None           # and nothing can close it
+            transport = channel._transport
+            sock = transport.get_extra_info("socket")
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await task
             self.assertEqual(failed, [1], "failed when the attempt ended, not at teardown")
             self.assertFalse(await ledger.close_all(0.2))
+            # The ledger still owns the unproven socket: once it can be
+            # closed, close_all closes it.
+            del transport.abort, channel.close
+            self.assertNotEqual(sock.fileno(), -1)
+            self.assertTrue(await ledger.close_all(1.0))
+            self.assertEqual(sock.fileno(), -1)
         self.run_server(body)
+
     def test_sealed_after_close_all(self):
         async def body(port, peers):
             ledger = connection.LocalSockets()
