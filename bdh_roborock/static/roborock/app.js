@@ -157,10 +157,42 @@
     if (rot === 270) return 'translate(0 ' + M.w + ') rotate(270)';
     return '';
   }
+  // A trailing number stays with the word before it ("Unnamed / room 1",
+  // never "Unnamed room / 1").
+  var NBSP = '\u00a0';
+  function keepNumber(name) { return String(name).replace(/ (\d+)$/, NBSP + '$1'); }
+  function nameHtml(name) { return esc(keepNumber(name)).replace(/\u00a0/g, '&nbsp;'); }
+  // A label too wide for its room breaks at the space nearest its middle
+  // (never the one before a trailing number). Returns 1 or 2 lines.
+  // A label's width in em, measured in the font the map draws it in (app.css .rr-map text).
+  var measureCtx = null;
+  function labelEm(text, style) {
+    try {
+      measureCtx = measureCtx || document.createElement('canvas').getContext('2d');
+      measureCtx.font = style + ' 100px system-ui,"Segoe UI",Roboto,Arial,sans-serif';
+      return measureCtx.measureText(text).width / 100;
+    } catch (e) { return text.length * 0.62; }
+  }
+  function labelLines(name, fits) {
+    var s = keepNumber(name);
+    if (fits(s)) return [s];
+    var best = null;
+    for (var i = 0; i < s.length; i++) {
+      if (s[i] !== ' ') continue;
+      var a = s.slice(0, i), b = s.slice(i + 1);
+      if (!best || Math.max(a.length, b.length) < Math.max(best[0].length, best[1].length)) best = [a, b];
+    }
+    return best || [s];
+  }
   function mapDrawn() { return !!(S.map && S.map.available && drawnMap && !drawnMap.off); }
   function unmatched() { return !!(drawnMap && drawnMap.match === 'unmatched'); }
+  // The drawing on screen must be the one the latest state calls current and
+  // proven (S.map.rev names the drawing and its match): as soon as a state
+  // reply rejects it, taps stop, even while the new map is still on its way.
   function tapOK() {
-    return !!(MAP && MAP === drawnMap && !MAP.off && MAP.match === 'ok' && MAP.bind && MAP.bind === S.rev && MAP.bind === drawnRev &&
+    return !!(MAP && MAP === drawnMap && !MAP.off && MAP.match === 'ok' &&
+      S.map && S.map.available && S.map.match === 'ok' && MAP.key === S.map.rev &&
+      MAP.bind && MAP.bind === S.rev && MAP.bind === drawnRev &&
       MAP.gen === S.gen && MAP.gen === drawnGen && S.rooms_ok);
   }
   function tappable() { return tapOK() && !roomsLocked(); }
@@ -232,8 +264,16 @@
         var aa = (a.box[2] - a.box[0]) * (a.box[3] - a.box[1]), ab = (b.box[2] - b.box[0]) * (b.box[3] - b.box[1]);
         return (ua - ub) || (!!sel[b.seg] - !!sel[a.seg]) || (ab - aa) || (a.seg - b.seg);
       }).forEach(function (room) {
-        var area = room.kind === 'area', f = area ? fs * 0.85 : fs, q = rp(room.lx, room.ly);
-        var w = room.name.length * f * 0.56, ht = f * 1.15;
+        var area = room.kind === 'area', f = area ? fs * 0.85 : fs, q = rp(room.lx, room.ly), b = room.box;
+        // The room's extent on screen (turned a quarter, width and height swap).
+        var rw = land() ? b[3] - b[1] : b[2] - b[0], rh = land() ? b[2] - b[0] : b[3] - b[1];
+        var style = area ? 'italic 500' : /^Unnamed room/.test(room.name) ? 'italic 600' : '600', lh = f * 1.15;
+        // Measured width plus the outline and a little air on each side.
+        var lw = function (l) { return labelEm(l, style) * f + 6 / s; };
+        var lines = labelLines(room.name, function (l) { return lw(l) <= rw; });
+        var w = Math.max.apply(null, lines.map(lw)), ht = lh * lines.length;
+        // Still too wide for its room (or two lines too tall): it yields.
+        if (w > rw || (lines.length > 1 && ht > rh)) return;
         var box = [q[0] - w / 2, q[1] - ht / 2, q[0] + w / 2, q[1] + ht / 2];
         if (rq && box[0] < rq[0] + rr && box[2] > rq[0] - rr && box[1] < rq[1] + rr && box[3] > rq[1] - rr) {
           q = [q[0], rq[1] + rr + ht / 2 + 1]; box = [q[0] - w / 2, q[1] - ht / 2, q[0] + w / 2, q[1] + ht / 2];
@@ -241,7 +281,11 @@
         if (placed.some(function (o) { return box[0] < o[2] && box[2] > o[0] && box[1] < o[3] && box[3] > o[1]; })) return;
         placed.push(box);
         var cls = area ? 'area' : /^Unnamed room/.test(room.name) ? 'un' : '';
-        h += '<text class="' + cls + '" data-seg="' + room.seg + '" x="' + q[0] + '" y="' + (q[1] + f * 0.35) + '" style="font-size:' + f + 'px;stroke-width:' + (2.6 / s) + 'px">' + esc(room.name) + '</text>';
+        var y0 = q[1] - ht / 2 + lh / 2 + f * 0.35;
+        h += '<text class="' + cls + '" data-seg="' + room.seg + '" x="' + q[0] + '" y="' + y0 + '" style="font-size:' + f + 'px;stroke-width:' + (2.6 / s) + 'px">' +
+          (lines.length === 1 ? nameHtml(lines[0]) : lines.map(function (l, i) {
+            return '<tspan x="' + q[0] + '" y="' + (y0 + i * lh) + '">' + nameHtml(l) + '</tspan>';
+          }).join('')) + '</text>';
       });
     }
     // Markers keep a constant on-screen size and stay upright (they sit
@@ -382,12 +426,12 @@
     var on = !!(sel[r.seg] || whole);
     var cls = 'rr-room' + (r.unnamed ? ' un' : '') + (on ? ' sel' : '');
     return '<button type="button" class="' + cls + '" data-seg="' + r.seg + '" aria-pressed="' + on + '"' + (roomsLocked() ? ' aria-disabled="true"' : '') + '>' +
-      '<span class="sw" style="background:' + esc(r.color) + '"></span><span class="nm">' + esc(r.name) + '</span><span class="ck">' + IC.check + '</span></button>';
+      '<span class="sw" style="background:' + esc(r.color) + '"></span><span class="nm">' + nameHtml(r.name) + '</span><span class="ck">' + IC.check + '</span></button>';
   }
   function jobChip(c) {
     var tag = c.tag === 'done' ? '<span class="tag done">' + IC.check + 'Done</span>'
       : '<span class="tag ' + (c.tag === 'now' ? 'now' : 'next') + '">' + {now: 'Now', next: 'Next', skipped: 'Skipped', stopped: 'Stopped', lastseen: 'Last seen'}[c.tag] + '</span>';
-    return '<button type="button" class="rr-room job" data-seg="' + c.seg + '" aria-disabled="true"><span class="sw" style="background:' + esc(c.color) + '"></span><span class="nm">' + esc(c.name) + '</span>' + tag + '</button>';
+    return '<button type="button" class="rr-room job" data-seg="' + c.seg + '" aria-disabled="true"><span class="sw" style="background:' + esc(c.color) + '"></span><span class="nm">' + nameHtml(c.name) + '</span>' + tag + '</button>';
   }
   function holdLabel() {
     var r = S.robot || {};

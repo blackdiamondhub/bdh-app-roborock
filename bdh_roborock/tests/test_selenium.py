@@ -6,6 +6,7 @@ with ``RR_SHOTS=<dir>``, saved as ``<state>-<width>.png`` for the UX review.
 """
 
 import contextlib
+import dataclasses
 import os
 import pathlib
 import time
@@ -1007,11 +1008,128 @@ class ScreenTests(StaticLiveServerTestCase):
             const st = s => { const c = getComputedStyle(document.querySelector(s)); return [c.color, c.fontStyle]; };
             return [st('.rr-room[data-seg="16"] .nm'), st('.rr-room[data-seg="17"] .nm')];""")
         self.assertIn("un", self.css('.rr-room[data-seg="17"]').get_attribute("class").split())
-        self.assertTrue(self.css('.rr-room[data-seg="17"] .nm').text.startswith("Unnamed room "))
+        self.assertRegex(self.css('.rr-room[data-seg="17"] .nm').get_attribute("textContent"), r"^Unnamed room\u00a0\d+$")
         self.assertEqual(unnamed[0], named[0], "the same full-contrast text as a named room")
         self.assertEqual(unnamed[1], "italic")
         self.tap('.rr-room[data-seg="17"]')
         self.assertEqual(self.pressed(), {17}, "and it can be chosen")
+
+    def test_a_state_that_unproves_the_drawing_stops_taps_before_the_new_map_arrives(self):
+        # The binding stays; only the drawing loses its proof (say the map
+        # refresh ran across a Wi-Fi drop). The map reply is held back: taps
+        # and the tap hint stop with the state reply, the list still works,
+        # and taps come back only when a proven drawing is on screen.
+        fakes.seed_account()
+        conn = scene()
+        self.map_page(conn)
+        self.assertTrue(self.tap_ok())
+        self.assertTrue(self.driver.find_elements("css selector", ".rr-mapcard .hint"))
+        self.driver.execute_script("""
+            window.__held = []; const real = window.fetch;
+            window.fetch = (url, opts) => /api\\/map/.test(String(url)) && window.__holdMap
+              ? new Promise(done => window.__held.push(() => real(url, opts).then(done))) : real(url, opts);
+            window.__holdMap = true;""")
+        proven = conn._map
+        conn._map = dataclasses.replace(proven, bind=None)
+        self.poll_now()
+        self.until(lambda d: not self.tap_ok(), "taps off with the state reply")
+        self.until(lambda d: d.execute_script("return window.__held.length") >= 1, "the new map held back")
+        self.assertTrue(self.driver.execute_script("return window.bdhRoborock.mapCurrent()"), "the old drawing still shown")
+        self.assertFalse(self.driver.find_elements("css selector", ".rr-mapcard .hint"))
+        self.show_map()
+        x, y = self.centre_of(17)
+        self.click_at(x, y)
+        self.assertEqual(self.pressed(), set(), "a tap on the old drawing chooses nothing")
+        self.tap('.rr-room[data-seg="16"]')
+        self.assertEqual(self.pressed(), {16}, "the list still works")
+        self.tap('.rr-room[data-seg="16"]')
+        # The unproven drawing arrives: still no taps.
+        self.driver.execute_script("window.__holdMap = false; window.__held.forEach(f => f());")
+        time.sleep(0.6)
+        self.assertFalse(self.tap_ok())
+        # Proven again: taps are back once that drawing is the one on screen.
+        conn._map = proven
+        self.poll_now()
+        self.until(lambda d: self.tap_ok(), "taps back on a proven drawing")
+        self.show_map()
+        x, y = self.centre_of(17)
+        self.click_at(x, y)
+        self.assertEqual(self.pressed(), {17})
+
+    def test_room_names_wrap_without_an_ellipsis_or_a_lone_number(self):
+        fakes.seed_account()
+        names = {k: v for k, v in fakes.ROOM_NAMES.items() if k != "9002"}
+        conn = scene(room_names=names)
+        for width, height in ((390, 844), (1280, 800), (1440, 900), (1680, 1050), (1920, 1080)):
+            self.map_page(conn, width, height)
+            rows = self.driver.execute_script("""
+                return [...document.querySelectorAll('.rr-room .nm')].map(el => {
+                  const node = el.firstChild, text = node.textContent, r = document.createRange();
+                  const tops = [];
+                  for (let i = 0; i < text.length; i++) {
+                    if (/\\s/.test(text[i])) continue;
+                    r.setStart(node, i); r.setEnd(node, i + 1);
+                    const top = Math.round(r.getClientRects()[0].top);
+                    if (!tops.length || Math.abs(tops[tops.length - 1][0] - top) > 3) tops.push([top, '']);
+                    tops[tops.length - 1][1] += text[i];
+                  }
+                  const cs = getComputedStyle(el);
+                  return {name: text, lines: tops.map(t => t[1]), clipped: el.scrollHeight > el.clientHeight + 1,
+                          overflow: cs.textOverflow, clamp: cs.webkitLineClamp};
+                });""")
+            self.assertTrue(any(r["name"].startswith("Unnamed") for r in rows))
+            for row in rows:
+                where = f"{row['name']!r} @{width}: {row['lines']}"
+                self.assertLessEqual(len(row["lines"]), 2, where)
+                self.assertFalse(row["clipped"], where)
+                self.assertNotEqual(row["overflow"], "ellipsis", where)
+                self.assertIn(row["clamp"], ("none", "", None), where)
+                self.assertFalse(any(line.isdigit() for line in row["lines"]), f"a line with only the number: {where}")
+
+    def label_boxes(self):
+        return self.driver.execute_script("""
+            const out = {};
+            for (const t of document.querySelectorAll('svg.rr-map text')) {
+              const seg = t.dataset.seg, b = t.getBoundingClientRect();
+              let room = null;
+              for (const p of document.querySelectorAll('svg.rr-map .rr-draw path.room[data-seg="' + seg + '"]')) {
+                const q = p.getBoundingClientRect();
+                room = room ? [Math.min(room[0], q.left), Math.min(room[1], q.top), Math.max(room[2], q.right), Math.max(room[3], q.bottom)]
+                            : [q.left, q.top, q.right, q.bottom];
+              }
+              out[seg] = {text: t.textContent, lines: t.querySelectorAll('tspan').length || 1,
+                          box: [b.left, b.top, b.right, b.bottom], room: room};
+            }
+            return out;""")
+
+    def test_map_labels_fit_their_room_or_yield(self):
+        fakes.seed_account()
+        names = {k: v for k, v in fakes.ROOM_NAMES.items() if k != "9002"}
+        conn = scene(room_names=names)
+        wrapped = []
+        for width, height in SIZES:
+            for turn in (0, 90):
+                self.map_page(conn, width, height, query=f"?rot={turn}")
+                labels = self.label_boxes()
+                self.assertTrue(labels, "some labels drawn")
+                for seg, lab in labels.items():
+                    where = f"{lab['text']!r} at {turn}° @{width}"
+                    self.assertGreaterEqual(lab["box"][0], lab["room"][0] - 1, f"runs out of its room on the left: {where}")
+                    self.assertLessEqual(lab["box"][2], lab["room"][2] + 1, f"runs out of its room on the right: {where}")
+                    if lab["lines"] > 1:
+                        wrapped.append(where)
+                        lines = self.driver.execute_script(
+                            "return [...document.querySelectorAll('svg.rr-map text[data-seg=\"' + arguments[0] + '\"] tspan')]"
+                            ".map(t => t.textContent)", seg)
+                        self.assertEqual(len(lines), 2, where)
+                        self.assertFalse(any(line.isdigit() for line in lines), f"a lone number: {where}")
+                        self.assertTrue(lines[1].endswith("\u00a02") or not lines[1].startswith("2"), where)
+                    boxes = [l["box"] for s, l in labels.items() if s != seg]
+                    for o in boxes:
+                        b = lab["box"]
+                        self.assertFalse(b[0] < o[2] - 1 and b[2] > o[0] + 1 and b[1] < o[3] - 1 and b[3] > o[1] + 1,
+                                         f"labels overlap: {where}")
+        self.assertTrue(wrapped, "a label too wide for its room wraps somewhere")
 
     def test_map_screens(self):
         """Shots for the UX review: 0° and 90°, a tap selection, an unnamed area, an unmatched map."""
@@ -1041,13 +1159,16 @@ class ScreenTests(StaticLiveServerTestCase):
         # An unnamed room's chip (full-contrast italic), chosen on the map.
         names = {k: v for k, v in fakes.ROOM_NAMES.items() if k != "9002"}
         unnamed = scene(room_names=names)
-        for width, height in SIZES:
+        for width, height in SIZES + ((1440, 900),):
             self.map_page(unnamed, width, height, query="?rot=0")
             x, y = self.centre_of(17)
             self.click_at(x, y)
             self.assertEqual(self.pressed(), {17})
             if SHOTS:
                 self.driver.save_screenshot(str(pathlib.Path(SHOTS) / f"map-unnamed-{width}.png"))
+        self.map_page(scene(), 1440, 900, query="?rot=90")
+        if SHOTS:
+            self.driver.save_screenshot(str(pathlib.Path(SHOTS) / "map-rot90-1440.png"))
         # Night: a room chosen on the map (warm-white ring).
         self.night()
         for width, height in SIZES:
@@ -1152,6 +1273,8 @@ class NotReadyScreenTests(ScreenTests):
     test_unproven_map_is_not_tappable = test_a_map_reply_checked_against_another_binding_gives_no_taps = None
     test_an_unnamed_area_says_why_it_cannot_be_chosen = test_an_unmatched_map_says_so_and_the_list_still_works = None
     test_map_screens = None
+    test_a_state_that_unproves_the_drawing_stops_taps_before_the_new_map_arrives = None
+    test_room_names_wrap_without_an_ellipsis_or_a_lone_number = test_map_labels_fit_their_room_or_yield = None
     test_a_late_state_reply_never_brings_taps_back = None
     test_a_restart_with_the_same_drawing_fetches_it_again_and_taps_come_back = None
     test_a_map_that_arrives_during_a_hold_is_not_hit_tested_until_drawn = None
@@ -1220,6 +1343,8 @@ class SettingsScreenTests(ScreenTests):
     test_unproven_map_is_not_tappable = test_a_map_reply_checked_against_another_binding_gives_no_taps = None
     test_an_unnamed_area_says_why_it_cannot_be_chosen = test_an_unmatched_map_says_so_and_the_list_still_works = None
     test_map_screens = None
+    test_a_state_that_unproves_the_drawing_stops_taps_before_the_new_map_arrives = None
+    test_room_names_wrap_without_an_ellipsis_or_a_lone_number = test_map_labels_fit_their_room_or_yield = None
     test_a_late_state_reply_never_brings_taps_back = None
     test_a_restart_with_the_same_drawing_fetches_it_again_and_taps_come_back = None
     test_a_map_that_arrives_during_a_hold_is_not_hit_tested_until_drawn = None

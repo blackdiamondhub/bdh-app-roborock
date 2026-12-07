@@ -124,14 +124,15 @@ body.theme-night .rr-map .room{fill-opacity:.68}
 .rr-rooms.job{grid-template-columns:repeat(3,minmax(0,1fr))}
 .rr-room{height:72px;border-radius:18px;background:var(--s2);display:flex;align-items:center;gap:14px;padding:0 16px 0 14px;font-size:21px;font-weight:600;text-align:left;min-width:0;position:relative}
 .rr-room .sw{width:16px;height:40px;border-radius:6px;flex:none}
-.rr-room .nm{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;line-height:1.15}
+/* Two lines at most and never an ellipsis: a name is clipped, not elided. */
+.rr-room .nm{flex:1;min-width:0;overflow:hidden;line-height:1.15;max-height:2.3em}
 .rr-room .ck{width:32px;height:32px;border-radius:50%;border:2px solid var(--t3);flex:none;display:grid;place-items:center;color:transparent}
 .rr-room .ck svg{width:20px;height:20px}
 .rr-room.sel{background:#22344c;box-shadow:inset 0 0 0 3px var(--acc)}
 body.theme-night .rr-room.sel{background:#3a2a1a}
 .rr-room.sel .ck{background:var(--acc);border-color:var(--acc);color:#fff}
 body.theme-night .rr-room.sel .ck{color:#2a1a08}
-.rr-room.un .nm{font-style:italic}
+.rr-room.un .nm{font-style:italic;font-weight:400}
 .rr-room:disabled,.rr-room[aria-disabled="true"]{cursor:default}
 .rr-core .rr-room[aria-disabled="true"]:not(.job){opacity:.5}
 .rr-room .tag{font-size:16px;font-weight:700;padding:4px 10px;border-radius:999px;flex:none;display:inline-flex;gap:6px;align-items:center}
