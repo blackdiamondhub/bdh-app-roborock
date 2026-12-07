@@ -25,8 +25,19 @@ the Roborock account once in hub Settings. Design: issue #1.
   Whole home still works. Saved per-room settings (suction, mop, passes) are
   never written.
 - **The map is only an aid.** The upstream parser handles framing and
-  decompression; `masks.py` adds room outlines for tapping. Maps in an
-  untested format fall back to the room list.
+  decompression; `masks.py` adds room outlines. Maps in an untested format
+  fall back to the room list.
+- **Map taps select the same chip as the list, nothing more.** A tap counts
+  only while the drawing was fetched between two local reads of the same room
+  binding and every drawn segment agrees with the robot's own room list
+  (`ui.map_json`). Otherwise the map is a picture and the list works as
+  always; the send-time check is the same either way. Areas the robot lists
+  as not-a-room are drawn hatched as "Unnamed area" and can't be chosen.
+  Known limit: if a room's outline changes without its id changing, taps use
+  the older drawing until the next map fetch (at most 5 minutes idle).
+- **Rotate** turns the map a quarter turn. Each screen remembers its choice
+  per robot map in browser storage (key from the robot and the map's creation
+  time, so it survives restarts and idle-stops).
 - **Passes 1/2/3** apply to this clean only; saved per-room settings are
   never written.
 
@@ -74,6 +85,6 @@ network data.
 
 `network=lan`, `lifecycle=on_demand`, `memory_mb=192`. Pins
 `python-roborock==7.38.0` and `vacuum-map-parser-roborock==0.1.5`. Version
-`0.1.0b2` ships to the beta catalog: after a release, run the catalog
+`0.1.1b1` ships to the beta catalog: after a release, run the catalog
 `build.yml` for `roborock` and install through hub Settings on Mercer Island.
 Promotion to stable is a separate decision, not part of this release.

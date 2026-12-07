@@ -326,18 +326,21 @@ class BindingTests(LiveBase, SimpleTestCase):
         self.assertEqual(self.rev(), rev)
         self.assertTrue(self.build()["rooms_ok"])
 
-    def test_map_is_display_only_even_when_it_matches_the_binding(self):
-        # A cloud drawing with the same segment ids but another layout (an old
-        # map, a re-mapped flat): nothing ties it to the robot now, so no taps.
+    def test_map_taps_only_on_a_drawing_fetched_under_this_binding(self):
+        # Another layout with the same segment ids (the robot re-made its map
+        # meanwhile): what makes it tappable is being fetched between two equal
+        # local binding reads, not what the drawing looks like.
         self.robot.map_bytes = fakes.ten_r_like(width=90, height=80)
         self.assertTrue(self.conn.call(self.conn.refresh_map(), 5))
-        self.assertTrue(self.conn.binding_ok())
-        for data in (ui.map_json(self.conn),):
-            self.assertEqual({r["seg"] for r in data["rooms"]}, {16, 17, 18, 19, 20})
-            self.assertIsNone(data["rev"])
-            self.assertFalse(any(r["tap"] for r in data["rooms"]))
+        self.assertEqual(self.conn.map_snapshot().bind, self.rev())
+        data = ui.map_json(self.conn)
+        self.assertEqual({r["seg"] for r in data["rooms"]}, {16, 17, 18, 19, 20})
+        self.assertEqual((data["match"], data["bind"], data["gen"]), ("ok", self.rev(), self.conn.gen))
+        self.assertTrue(all(r["tap"] for r in data["rooms"]))
         self.conn.map_index = 1          # a drawing fetched while the robot was on another map
-        self.assertFalse(any(r["tap"] for r in ui.map_json(self.conn)["rooms"]))
+        data = ui.map_json(self.conn)
+        self.assertEqual((data["match"], data["bind"]), ("unproven", None))
+        self.assertFalse(any(r["tap"] for r in data["rooms"]))
         self.assertTrue(self.build()["rooms_ok"], "the room list still works")
 
     def test_map_reply_is_one_snapshot_when_the_poll_drops_it_midway(self):
@@ -363,7 +366,7 @@ class BindingTests(LiveBase, SimpleTestCase):
             return view
         with patch.object(self.conn, "map_view", replacing_view):
             data = ui.map_json(self.conn)
-        self.assertEqual(data["key"], self.conn.map_key(first), "the key names the drawing returned")
+        self.assertEqual(data["key"].split(".")[0], self.conn.map_key(first), "the key names the drawing returned")
         self.assertEqual(data["w"], real_view(first).as_json(commandable=set())["w"])
         self.assertNotEqual(self.conn.map_key(first),
                             self.conn.map_key(connection.MapSnap(other, first.index, 0)))
@@ -394,7 +397,7 @@ class BindingTests(LiveBase, SimpleTestCase):
             self.conn.mapping = dict(display_map)
             state = self.build()
             self.assertTrue(state["rooms_ok"])
-            self.assertEqual(state["rev"], connection.topology(fakes.MAP_INDEX, binding_map))
+            self.assertEqual(state["rev"], self.conn.binding.rev)
             chips = {r["seg"]: r["name"] for r in state["rooms"]}
             self.assertEqual(chips[16], names[binding_map[16]])
             self.assertEqual(chips[17], names[binding_map[17]])
@@ -458,7 +461,8 @@ class BindingTests(LiveBase, SimpleTestCase):
         self.assertFalse(self.conn.call(self.conn.refresh_map(), 5))
         self.assertEqual(self.conn.map_error, "MapChanged")
         self.assertIsNone(self.conn.map_raw, "the old drawing is dropped too")
-        self.assertIsNone(self.conn.binding)
+        # The read after the fetch may bind the new map (a fresh local read), never the old one.
+        self.assertTrue(self.conn.binding is None or self.conn.binding.flag == 1, self.conn.binding)
         self.assertEqual(self.conn.command("rooms", [16], rev), {"result": "not_sent", "reason": "map_changed"})
         self.assertEqual(self.robot.writes, [])
 
@@ -494,6 +498,148 @@ class BindingTests(LiveBase, SimpleTestCase):
             for t in threads:
                 t.join()
         self.assertEqual(len(calls), 1)
+
+
+class MapTapTests(LiveBase, SimpleTestCase):
+    """When the drawing may select room chips (``ui.match``), checked on a live fake robot."""
+
+    def listed(self, **change):
+        """The robot's room list, with ``{seg: (iot, name)}`` changes (None removes)."""
+        rooms = {seg: (iot, fakes.ROOM_NAMES.get(iot, "")) for seg, iot, _ in fakes.MAPPING}
+        for seg, value in change.items():
+            seg = int(seg.lstrip("s"))
+            if value is None:
+                rooms.pop(seg, None)
+            else:
+                rooms[seg] = value
+        self.robot.listed_rooms = [{"id": s, "iot_name_id": i, "iot_name": n, "tag": 14}
+                                   for s, (i, n) in sorted(rooms.items())]
+
+    def rebind_and_fetch(self):
+        self.assertTrue(self.conn.call(self.conn.refresh_map(), 5))
+        return ui.map_json(self.conn)
+
+    def map_fetches(self):
+        return self.channel.mqtt.count("get_map_v1")
+
+    def test_a_binding_change_during_the_fetch_leaves_the_drawing_unproven(self):
+        self.robot.on_map = lambda: self.listed(s16=("9001", "Studio B"))
+        data = self.rebind_and_fetch()
+        self.assertIsNone(self.conn.map_snapshot().bind)
+        self.assertEqual((data["match"], data["bind"]), ("unproven", None))
+        self.assertFalse(any(r["tap"] for r in data["rooms"]))
+        state = self.build()
+        self.assertTrue(state["rooms_ok"], "the list still works")
+        self.assertIn("Studio B", [r["name"] for r in state["rooms"]], "names come from the robot")
+
+    def test_a_binding_change_after_the_fetch_stops_taps_until_one_refetch(self):
+        self.rebind_and_fetch()
+        old = self.rev()
+        fetched = self.map_fetches()
+        self.listed(s16=("9001", "Studio B"))           # renamed in the Roborock app
+        self.assertTrue(self.conn.call(self.conn.refresh_binding(), 5))
+        self.assertNotEqual(self.rev(), old)
+        data = ui.map_json(self.conn)
+        self.assertEqual((data["match"], data["bind"]), ("unproven", None), "drawn under the old binding")
+        self.assertFalse(any(r["tap"] for r in data["rooms"]))
+        # The poll loop fetches a drawing under the new binding straight away, once.
+        self.conn.touch()
+        fakes.wait_for(lambda: self.conn.map_snapshot().bind == self.rev(), what="a drawing under the new binding")
+        self.conn.touch()
+        time.sleep(0.5)
+        self.assertEqual(self.map_fetches(), fetched + 1)
+        data = ui.map_json(self.conn)
+        self.assertEqual(data["match"], "ok")
+        self.assertEqual({r["seg"]: r["name"] for r in data["rooms"]}[16], "Studio B")
+
+    def test_a_drawn_segment_with_another_room_id_is_unmatched(self):
+        self.listed(s17=("9003", "Gallery"))
+        data = self.rebind_and_fetch()
+        self.assertEqual(data["match"], "unmatched")
+        self.assertEqual(self.build()["map"]["match"], "unmatched")
+        self.assertFalse(any(r["tap"] or r["name"] for r in data["rooms"]), "no labels that may be wrong")
+        self.assertTrue(self.build()["rooms_ok"])
+
+    def test_a_room_that_is_not_drawn_is_unmatched(self):
+        self.robot.mapping.append([21, "9005", 14])
+        self.listed(s21=("9005", "Loft"))
+        data = self.rebind_and_fetch()
+        self.assertIn(21, self.conn.binding.mapping)
+        self.assertEqual(data["match"], "unmatched")
+        self.assertFalse(any(r["tap"] for r in data["rooms"]))
+
+    def test_a_drawn_segment_the_robot_does_not_list_is_unmatched(self):
+        self.listed(s20=None)
+        self.robot.mapping = [m for m in self.robot.mapping if m[0] != 20]
+        self.assertEqual(self.rebind_and_fetch()["match"], "unmatched")
+
+    def test_no_room_list_from_the_robot_is_unmatched(self):
+        self.robot.listed_rooms = []
+        data = self.rebind_and_fetch()
+        self.assertEqual(data["match"], "unmatched")
+        self.assertTrue(self.build()["rooms_ok"])
+
+    def test_a_listed_room_that_is_not_drawn_or_mapped_is_ignored_and_never_sent(self):
+        self.listed(s22=("9006", "Ghost"))
+        data = self.rebind_and_fetch()
+        self.assertEqual(data["match"], "ok")
+        self.assertNotIn(22, {r["seg"] for r in data["rooms"]})
+        self.assertNotIn(22, {r["seg"] for r in self.build()["rooms"]})
+        self.assertEqual(self.conn.command("rooms", [22], self.rev()), {"result": "not_sent", "reason": "map_changed"})
+        self.assertEqual(self.robot.writes, [])
+
+    def test_an_unnamed_area_is_drawn_but_is_never_a_room(self):
+        self.robot.mapping = [[s, "-1" if s == 20 else i, t] for s, i, t in self.robot.mapping]
+        self.listed(s20=("-1", ""))
+        data = self.rebind_and_fetch()
+        self.assertEqual(self.conn.binding.areas, {20})
+        self.assertNotIn(20, self.conn.binding.mapping)
+        self.assertEqual(data["match"], "ok")
+        area = next(r for r in data["rooms"] if r["seg"] == 20)
+        self.assertEqual((area["kind"], area["name"], area["tap"]), ("area", "Unnamed area", False))
+        self.assertTrue(all(r["tap"] for r in data["rooms"] if r["seg"] != 20))
+        state = self.build()
+        self.assertNotIn(20, {r["seg"] for r in state["rooms"]})
+        self.assertNotIn("Unnamed room 1", [r["name"] for r in state["rooms"]])
+        self.assertEqual(self.conn.command("rooms", [20], self.rev()), {"result": "not_sent", "reason": "map_changed"})
+        self.assertEqual(self.robot.writes, [])
+        self.assertEqual(self.conn.command("whole")["result"], "ok")
+
+    def test_the_drawing_never_changes_the_binding(self):
+        rev = self.rev()
+        self.robot.map_bytes = fakes.ten_r_like(width=90, height=80, robot=(30, 30))
+        self.rebind_and_fetch()
+        self.assertEqual(self.rev(), rev)
+
+    def test_an_outline_changed_under_the_same_ids_is_a_known_limit(self):
+        # Accepted limit: if the robot redraws a room boundary without changing
+        # any room id, name or the map's creation time, the page keeps tapping
+        # on the older drawing until the next fetch. A tap only ever selects the
+        # same chip as the list, and the send is checked against the robot as always.
+        self.rebind_and_fetch()
+        key = ui.map_json(self.conn)["key"]
+        self.robot.map_bytes = fakes.ten_r_like(width=90, height=80)
+        data = ui.map_json(self.conn)
+        self.assertEqual((data["match"], data["key"]), ("ok", key), "the older drawing until it is fetched again")
+        self.assertEqual(self.conn.command("rooms", [16], self.rev())["result"], "ok")
+
+    def test_map_id_is_cached_and_survives_a_new_connection(self):
+        map_id = self.conn.map_id
+        self.assertRegex(map_id, r"^[0-9a-f]{16}$")
+        robot_hash = store.duid_hash(self.conn.robot["device"]["duid"])
+        self.assertEqual(store.read_cache(robot_hash)["map_id"], map_id)
+        self.conn.close()
+        again = fakes.fake_connection()
+        self.addCleanup(again.close)
+        connection.set_manager(again)
+        self.assertTrue(again.ensure_started())
+        self.assertEqual(again.map_id, map_id, "known from the cache before the robot answers")
+        fakes.ready(again)
+        self.assertEqual(again.map_id, map_id)
+        again.fake_robot.add_time += 1                    # the robot re-made its map
+        self.assertTrue(again.call(again.refresh_binding(), 5))
+        self.assertNotEqual(again.map_id, map_id)
+        self.assertEqual(store.read_cache(robot_hash)["map_id"], again.map_id)
 
 
 class AccountTests(LiveBase, SimpleTestCase):
@@ -1737,6 +1883,44 @@ class MappingTests(SimpleTestCase):
         self.assertNotEqual(a, connection.topology(2, {16: "1", 17: "2"}))
         self.assertNotEqual(a, connection.topology(3, {16: "1", 17: "3"}))
         self.assertEqual(a, connection.topology(3, {17: "2", 16: "1"}))
+
+    def test_topology_changes_with_robot_names_list_and_map_time(self):
+        m = {16: "1", 17: "2"}
+        a = connection.topology(3, m, {"1": "Studio"}, {16: "1", 17: "2"}, 100)
+        self.assertNotEqual(a, connection.topology(3, m, {"1": "Pantry"}, {16: "1", 17: "2"}, 100))
+        self.assertNotEqual(a, connection.topology(3, m, {"1": "Studio"}, {16: "1", 17: "2", 18: "-1"}, 100))
+        self.assertNotEqual(a, connection.topology(3, m, {"1": "Studio"}, {16: "1", 17: "2"}, 101))
+
+    def test_parse_maps_list(self):
+        def body(rooms, flag=3, add_time=1700):
+            return [{"multi_map_count": 1, "map_info": [{"mapFlag": flag, "add_time": add_time, "rooms": rooms}]}]
+
+        got = connection.parse_maps_list(body([
+            {"id": 16, "iot_name_id": "9001", "iot_name": " Studio "},
+            {"id": 17, "iot_name_id": 9002, "iot_name": ""},
+            {"id": 21, "iot_name_id": "-1", "iot_name": "Ignored"}]), 3)
+        self.assertEqual((got.count, got.listed, got.names, got.add_time),
+                         (1, {16: "9001", 17: "9002", 21: "-1"}, {"9001": "Studio"}, 1700))
+        # A malformed room list leaves nothing to match the drawing against (rooms still work).
+        for rooms in ("x", [{"id": "16", "iot_name_id": "1"}], [{"id": 16, "iot_name_id": True}],
+                      [{"id": 16, "iot_name_id": "1"}, {"id": 16, "iot_name_id": "2"}],
+                      [{"id": 64, "iot_name_id": "1"}], [None], [{}] * 65):
+            got = connection.parse_maps_list(body(rooms), 3)
+            self.assertEqual((got.count, got.listed, got.add_time), (1, None, 1700), rooms)
+        self.assertIsNone(connection.parse_maps_list(body([]), 4), "another map's list")
+        self.assertIsNone(connection.parse_maps_list(body([], add_time="soon"), 4))
+        self.assertIsNone(connection.parse_maps_list(body([], add_time="soon"), 3).add_time)
+        self.assertEqual(connection.parse_floors(body([]), 3), 1)
+
+    def test_map_id_is_stable_per_robot_and_map(self):
+        b = connection.Binding(flag=3, mapping={16: "1"}, floors=1, at=0, listed={16: "1"}, add_time=1700)
+        a = b.map_id("robot-a")
+        self.assertRegex(a, r"^[0-9a-f]{16}$")
+        self.assertEqual(a, dataclasses.replace(b, at=99, mapping={16: "1", 17: "2"}, names={"1": "X"}).map_id("robot-a"),
+                         "renaming or merging rooms keeps the screen's rotation")
+        self.assertNotEqual(a, b.map_id("robot-b"))
+        self.assertNotEqual(a, dataclasses.replace(b, add_time=1701).map_id("robot-a"), "a re-made map")
+        self.assertIsNone(dataclasses.replace(b, add_time=None).map_id("robot-a"))
 
     def test_current_map(self):
         self.assertEqual(connection.current_map({"map_status": (3 << 2) | 3}), 3)

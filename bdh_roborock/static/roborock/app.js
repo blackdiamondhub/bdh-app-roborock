@@ -35,7 +35,8 @@
     lock: I('<rect x="5" y="10.5" width="14" height="10" rx="2"/><path d="M8 10.5V7.5a4 4 0 0 1 8 0v3"/>'),
     house: I('<path d="M3.5 11.5L12 4l8.5 7.5"/><path d="M6 10v10h12V10"/>'),
     mapoff: I('<path d="M3 3l18 18"/><path d="M9 4.5l6 2 5.5-2v12.5M15 19.5l-6-2-5.5 2V7"/>'),
-    spin: I('<path d="M12 3a9 9 0 1 0 9 9"/>')
+    spin: I('<path d="M12 3a9 9 0 1 0 9 9"/>'),
+    rotate: I('<path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 4.5V11h-6.5"/><rect x="9" y="9" width="6" height="6" rx="1"/>')
   };
   function batt(p) {
     var w = Math.max(1, Math.round(16 * p / 100));
@@ -114,40 +115,187 @@
     return {action: 'rooms', segments: selIds(), rev: selRev, passes: passes, gen: drawnGen};
   }
 
-  /* ── map ── */
+  /* ── map ──
+     Rotation: quarter turns, remembered on this screen (browser storage) per
+     robot map (S.map_id, stable across restarts). The drawing turns inside a
+     <g>; labels, the dock and the robot are placed at turned points but drawn
+     upright at a constant on-screen size.
+     Taps: a room shape may select the same chip as the list, and only while
+     the drawing was proven against the binding the page shows (MAP.bind ===
+     the rev and MAP.gen === the gen the controls were drawn for). The server
+     checks again at send time. */
+  var Q = new URLSearchParams(location.search);
+  var ROT_PREFIX = 'roborock.rot.';
+  var rot = 0, rotFor, mapScale = 0;
+  function readRot() {
+    var v = 0;
+    if (Q.has('rot')) v = +Q.get('rot');   // preview only, never saved
+    else if (S && S.map_id) { try { v = +localStorage.getItem(ROT_PREFIX + S.map_id) || 0; } catch (e) { v = 0; } }
+    return [0, 90, 180, 270].indexOf(v) >= 0 ? v : 0;
+  }
+  function syncRot() {
+    var id = S ? S.map_id || null : null;
+    if (id === rotFor) return;
+    rotFor = id; rot = readRot(); mapScale = 0;
+  }
+  function land() { return rot === 90 || rot === 270; }
+  function rp(x, y) {   // a drawing point -> its point in the turned view
+    var M = MAP;
+    if (rot === 90) return [M.h - y, x];
+    if (rot === 180) return [M.w - x, M.h - y];
+    if (rot === 270) return [y, M.w - x];
+    return [x, y];
+  }
+  function rgTransform() {
+    var M = MAP;
+    if (rot === 90) return 'translate(' + M.h + ' 0) rotate(90)';
+    if (rot === 180) return 'translate(' + M.w + ' ' + M.h + ') rotate(180)';
+    if (rot === 270) return 'translate(0 ' + M.w + ') rotate(270)';
+    return '';
+  }
+  function mapDrawn() { return !!(S.map && S.map.available && MAP && !MAP.off); }
+  function unmatched() { return !!(MAP && MAP.match === 'unmatched'); }
+  function tapOK() {
+    return !!(MAP && !MAP.off && MAP.match === 'ok' && MAP.bind && MAP.bind === S.rev && MAP.bind === drawnRev &&
+      MAP.gen === S.gen && MAP.gen === drawnGen && S.rooms_ok);
+  }
+  function tappable() { return tapOK() && !roomsLocked(); }
+  function rectsOf(d) {   // "M x y h w v h h-w z" ... -> [[x, y, w, h]]
+    var out = [], re = /M(-?[\d.]+) (-?[\d.]+)h(-?[\d.]+)v(-?[\d.]+)h-?[\d.]+z/g, m;
+    while ((m = re.exec(d || ''))) out.push([+m[1], +m[2], +m[3], +m[4]]);
+    return out;
+  }
+  function screenScale() {   // screen px per map unit (measured; estimated before the first draw)
+    if (mapScale) return mapScale;
+    return phoneMQ.matches ? 1.1 : 1.5;
+  }
+  function discs() {   // rooms too small to hit get a 48 px disc at their label point (view coords)
+    var s = screenScale(), out = [];
+    if (!tappable()) return out;
+    MAP.rooms.forEach(function (room) {
+      if (!room.tap || room.kind !== 'room') return;
+      var b = room.box, bw = (b[2] - b[0]) * s, bh = (b[3] - b[1]) * s;
+      if (bw >= 48 && bh >= 48) return;
+      var q = rp(room.lx, room.ly);
+      out.push({room: room, x: q[0], y: q[1], r: 24 / s});
+    });
+    return out;
+  }
   function mapSvg() {
-    var M = MAP, r = S.robot || {}, job = S.job, lockedMap = roomsLocked();
+    var M = MAP, r = S.robot || {}, job = S.job, s = screenScale(), un = unmatched(), canTap = tappable();
     var anySel = !whole && Object.keys(sel).length > 0;
     var tags = {};
     if (job && job.rooms) job.rooms.forEach(function (c) { tags[c.seg] = c.tag; });
-    // Markers and labels are drawn for a map about 316 units wide; scale them to this one.
-    var k = Math.max(M.w, M.h * 316 / 455) / 316;
-    function n(v) { return Math.round(v * k * 100) / 100; }
-    var h = '<svg class="rr-map' + (anySel && !job ? ' has-sel' : '') + (lockedMap ? ' locked' : '') + '" viewBox="0 0 ' + M.w + ' ' + M.h + '" style="--k:' + n(1) + '" role="group" aria-label="Map">';
+    var vw = land() ? M.h : M.w, vh = land() ? M.w : M.h;
+    var fs = (phoneMQ.matches ? 14 : 17) / s;
+    var h = '<svg class="rr-map' + (anySel && !job ? ' has-sel' : '') + (canTap ? '' : ' locked') + (un ? ' unbound-all' : '') +
+      '" viewBox="0 0 ' + vw + ' ' + vh + '" data-rot="' + rot + '" role="group" aria-label="Map' + (rot ? ', turned ' + rot + ' degrees' : '') + '">';
+    // Not a room: flat grey with a fine hatch (never a status colour).
+    h += '<defs><pattern id="rr-hatch" width="' + (8 / s) + '" height="' + (8 / s) + '" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">' +
+      '<rect width="' + (8 / s) + '" height="' + (8 / s) + '" fill="#3a404a"/><rect width="' + (2 / s) + '" height="' + (8 / s) + '" fill="#4d5562"/></pattern></defs>';
+    h += '<g class="rr-draw" transform="' + rgTransform() + '">';
     if (M.floor) h += '<path class="floor" d="' + M.floor + '"/>';
     if (M.grey) h += '<path class="grey" d="' + M.grey + '"/>';
     M.rooms.forEach(function (room) {
-      var cls = 'room' + (M.boxes ? ' box' : '');
+      var area = room.kind === 'area', cls = 'room' + (M.boxes ? ' box' : '') + (area ? ' area unbound' : un ? ' unbound' : '');
       if (job) { if (tags[room.seg] === 'done') cls += ' done'; else if (tags[room.seg] === 'now') cls += ' now'; }
-      else if (sel[room.seg] || whole) cls += ' sel';
-      // Display only: rooms are chosen from the list (see ui.map_json).
-      h += '<path class="' + cls + '" data-seg="' + room.seg + '" fill="' + esc(room.color) + '" d="' + room.d + '"><title>' + esc(room.name) + '</title></path>';
+      else if (!area && !un && (sel[room.seg] || whole)) cls += ' sel';
+      h += '<path class="' + cls + '" data-seg="' + room.seg + '" fill="' + (area || un ? 'url(#rr-hatch)' : esc(room.color)) + '" d="' + room.d + '" style="stroke-width:' + (2.4 / s) + 'px">' +
+        (room.name && !area ? '<title>' + esc(room.name) + '</title>' : '') + '</path>';
     });
     if (M.walls) h += '<path class="walls" d="' + M.walls + '" pointer-events="none"/>';
-    M.rooms.forEach(function (room) {
-      if (!room.name) return;
-      h += '<text class="' + (/^Unnamed room/.test(room.name) ? 'un' : '') + '" x="' + room.lx + '" y="' + (room.ly + n(4)) + '" style="font-size:calc(var(--lfs) * ' + n(1) + ')">' + esc(room.name) + '</text>';
+    h += '</g>';
+    discs().forEach(function (c) {
+      h += '<circle class="hit" data-seg="' + c.room.seg + '" cx="' + c.x + '" cy="' + c.y + '" r="' + c.r + '"/>';
     });
-    if (M.dock) h += '<g pointer-events="none"><rect x="' + (M.dock[0] - n(6)) + '" y="' + (M.dock[1] - n(3)) + '" width="' + n(12) + '" height="' + n(6) + '" rx="' + n(2) + '" fill="#0B0D10" stroke="#fff" stroke-width="' + n(1.2) + '"/></g>';
     // On the dock the robot is drawn on the dock: its last map position is
     // wherever it stopped before it docked.
-    var at = r.docked && M.dock ? M.dock : M.robot;
+    var at = r.docked && M.dock ? M.dock : M.robot, rq = at && !r.docked ? rp(at[0], at[1]) : null, rr = 13 * 1.5 / s;
+    // Labels stay upright and never overlap: rooms before areas, bigger
+    // first; one that would collide yields (its room still matches its chip
+    // by colour). A label under the robot moves just below it. An unmatched
+    // map gets no labels.
+    if (!un) {
+      var placed = [];
+      M.rooms.filter(function (room) { return room.name; }).sort(function (a, b) {
+        var ua = a.kind === 'area' ? 1 : 0, ub = b.kind === 'area' ? 1 : 0;
+        var aa = (a.box[2] - a.box[0]) * (a.box[3] - a.box[1]), ab = (b.box[2] - b.box[0]) * (b.box[3] - b.box[1]);
+        return (ua - ub) || (!!sel[b.seg] - !!sel[a.seg]) || (ab - aa) || (a.seg - b.seg);
+      }).forEach(function (room) {
+        var area = room.kind === 'area', f = area ? fs * 0.85 : fs, q = rp(room.lx, room.ly);
+        var w = room.name.length * f * 0.56, ht = f * 1.15;
+        var box = [q[0] - w / 2, q[1] - ht / 2, q[0] + w / 2, q[1] + ht / 2];
+        if (rq && box[0] < rq[0] + rr && box[2] > rq[0] - rr && box[1] < rq[1] + rr && box[3] > rq[1] - rr) {
+          q = [q[0], rq[1] + rr + ht / 2 + 1]; box = [q[0] - w / 2, q[1] - ht / 2, q[0] + w / 2, q[1] + ht / 2];
+        }
+        if (placed.some(function (o) { return box[0] < o[2] && box[2] > o[0] && box[1] < o[3] && box[3] > o[1]; })) return;
+        placed.push(box);
+        var cls = area ? 'area' : /^Unnamed room/.test(room.name) ? 'un' : '';
+        h += '<text class="' + cls + '" data-seg="' + room.seg + '" x="' + q[0] + '" y="' + (q[1] + f * 0.35) + '" style="font-size:' + f + 'px;stroke-width:' + (2.6 / s) + 'px">' + esc(room.name) + '</text>';
+      });
+    }
+    var k = 1.5 / s;   // markers keep a constant on-screen size
+    if (M.dock) {
+      var dq = rp(M.dock[0], M.dock[1]);
+      h += '<g class="dock" pointer-events="none" transform="translate(' + dq[0] + ' ' + dq[1] + ') scale(' + k + ')"><rect x="-6" y="-3" width="12" height="6" rx="2" fill="#0B0D10" stroke="#fff" stroke-width="1.2"/></g>';
+    }
     if (at) {
-      h += '<g class="robot" transform="translate(' + at[0] + ' ' + at[1] + ') scale(' + n(1) + ')">' +
+      var p = rp(at[0], at[1]);
+      h += '<g class="robot" transform="translate(' + p[0] + ' ' + p[1] + ') scale(' + k + ')">' +
         (r.tone === 'bad' ? '<circle r="13" fill="#b91c1c" opacity=".35"/>' : '') +
         '<circle r="7.5" fill="#fff" stroke="#0B0D10" stroke-width="1.5"/><circle r="2.6" cy="-2" fill="none" stroke="#0B0D10" stroke-width="1.3"/></g>';
     }
     return h + '</svg>';
+  }
+  // Redraw the map at its measured size (labels and tap discs are sized in screen px).
+  function fitMap() {
+    var svg = document.querySelector('.rr-map');
+    if (!svg || !mapDrawn()) return;
+    var box = svg.getBoundingClientRect(), vw = land() ? MAP.h : MAP.w, vh = land() ? MAP.w : MAP.h;
+    var sc = Math.min(box.width / vw, box.height / vh);
+    if (!sc || Math.abs(sc - mapScale) < 0.01) return;
+    mapScale = sc;
+    var tmp = document.createElement('div');
+    tmp.innerHTML = mapSvg();
+    svg.parentNode.replaceChild(tmp.firstChild, svg);
+  }
+  // Which room a screen point is on: the room shape under it wins; only off
+  // every shape does a small room's 48 px disc count, and only if exactly one
+  // disc covers the point. Returns the map room or null.
+  function hitAt(clientX, clientY) {
+    var svg = document.querySelector('.rr-map'), g = svg && svg.querySelector('.rr-draw');
+    if (!svg || !g || !MAP || MAP.off) return null;
+    var pt = svg.createSVGPoint(); pt.x = clientX; pt.y = clientY;
+    var d = pt.matrixTransform(g.getScreenCTM().inverse()), v = pt.matrixTransform(svg.getScreenCTM().inverse());
+    for (var i = 0; i < MAP.rooms.length; i++) {
+      var room = MAP.rooms[i], rects = room._rects || (room._rects = rectsOf(room.d));
+      for (var j = 0; j < rects.length; j++) {
+        var q = rects[j];
+        if (d.x >= q[0] && d.x < q[0] + q[2] && d.y >= q[1] && d.y < q[1] + q[3]) return room;
+      }
+    }
+    var on = discs().filter(function (c) { return Math.pow(v.x - c.x, 2) + Math.pow(v.y - c.y, 2) <= c.r * c.r; });
+    return on.length === 1 ? on[0].room : null;
+  }
+  // A map tap selects exactly the chip for the same segment, nothing else.
+  function mapTap(ev) {
+    var room = hitAt(ev.clientX, ev.clientY);
+    if (!room || S.job) return;
+    if (unmatched()) { toast('This map doesn\'t match the robot\'s rooms right now. Choose rooms from the list.', 'info'); return; }
+    if (room.kind === 'area') { toast('Unnamed area can\'t be chosen. Choose rooms from the list.', 'info'); return; }
+    if (roomsLocked()) { toggle(room.seg); return; }   // explains why nothing can be chosen
+    if (!tapOK() || !room.tap || !byName()[room.seg]) return;
+    toggle(room.seg);
+  }
+  function rotateMap() {
+    rot = (rot + 90) % 360;
+    if (S.map_id && !Q.has('rot')) {
+      try { localStorage.setItem(ROT_PREFIX + S.map_id, String(rot)); } catch (e) { /* storage off: just not remembered */ }
+    }
+    mapScale = 0;
+    render(true);
+    var b = document.querySelector('[data-rotate]'); if (b) b.focus();
+    var lv = document.getElementById('rot-live'); if (lv) lv.textContent = rot ? 'Map turned ' + rot + ' degrees' : 'Map back to its usual way up';
   }
   // Fetch the drawing when its key changes. Replies are numbered: one that
   // arrives after a newer request, or for a key that's no longer current,
@@ -160,7 +308,7 @@
       if (seq !== mapSeq) return;
       mapWant = null;
       if (m.key !== S.map.rev) return;   // the map moved on while this was in flight; the next poll asks again
-      MAP = m.off ? {off: m.off} : m; mapKey = m.key; render(true);
+      MAP = m.off ? {off: m.off} : m; mapKey = m.key; mapScale = 0; render(true);
     }).catch(function () { if (seq === mapSeq) mapWant = null; });
   }
 
@@ -220,7 +368,7 @@
     if (r.disabled) return {dis: r.disabled};
     if (r.dockbusy) return {dis: 'Dock busy · try in a minute'};
     var px = passes > 1 ? ' · ' + passes + ' passes' : '';
-    if (whole) return {lbl: 'Clean whole home', sub: 'Every room, including unnamed ones'};
+    if (whole) return {lbl: 'Clean whole home', sub: 'Starts the robot\'s full clean'};
     if (!S.rooms_ok) return {dis: 'Rooms unavailable', sub: S.rooms_off === 'floors' ? 'More than one saved floor' : 'The robot\'s rooms can\'t be checked right now'};
     var ids = selIds(), n = ids.length;
     if (!n) return {dis: 'Choose rooms first'};
@@ -254,8 +402,11 @@
     return h + '</section>';
   }
   function mapCard() {
-    var r = S.robot || {};
-    var h = '<section class="rr-card rr-mapcard"><div class="rr-maphd"><span class="floor">Map</span><span class="grow"></span></div>';
+    var r = S.robot || {}, drawn = mapDrawn();
+    var h = '<section class="rr-card rr-mapcard' + (drawn && land() ? ' land' : '') + '"><div class="rr-maphd"><span class="floor">Map</span><span class="grow"></span>' +
+      (drawn && tappable() ? '<span class="hint">' + (phoneMQ.matches ? 'Tap rooms to choose' : 'Tap rooms on the map too') + '</span>' : '') +
+      (drawn ? '<button type="button" class="rr-rotbtn" data-rotate aria-label="Rotate map a quarter turn" title="Rotate map">' + IC.rotate + '<span>Rotate</span></button>' : '') +
+      '</div>';
     if (!S.map || !S.map.available || !MAP || MAP.off) {
       var loading = S.map && S.map.available && !MAP;
       var off = MAP && MAP.off === 'unsupported'
@@ -264,11 +415,15 @@
       return h + '<div class="rr-mapwrap">' + (loading ? '<div class="rr-skel rr-skmap"></div>' :
         '<div class="rr-mapoff">' + IC.mapoff + off + '</div>') + '</div></section>';
     }
-    var stale = S.map.stale || r.stale;
-    h += '<div class="rr-mapwrap">' + mapSvg() +
+    var stale = S.map.stale || r.stale, un = unmatched();
+    var areas = !un && MAP.rooms.some(function (room) { return room.kind === 'area'; });
+    h += (un ? '<div class="rr-note small rr-mapnote">' + IC.info + '<div>This map doesn\'t match the robot\'s rooms right now, so it can\'t be tapped. Choose rooms from the list.</div></div>' : '') +
+      '<div class="rr-mapwrap">' + mapSvg() +
       (stale ? '<div class="rr-mapstale">' + IC.clock + 'Map from ' + esc(S.map.at) + (r.unreach || S.reauth ? ' · Not updating' : '') + '</div>' : '') + '</div>' +
       '<div class="rr-legend"><span><svg viewBox="0 0 20 20"><circle cx="10" cy="10" r="7" fill="#fff" stroke="#0B0D10" stroke-width="1.5"/></svg>Robot</span>' +
-      '<span><svg viewBox="0 0 20 20"><rect x="3" y="6" width="14" height="8" rx="2" fill="none" stroke="#fff" stroke-width="1.6"/></svg>Dock</span></div></section>';
+      '<span><svg viewBox="0 0 20 20"><rect x="3" y="6" width="14" height="8" rx="2" fill="none" stroke="#fff" stroke-width="1.6"/></svg>Dock</span>' +
+      (areas ? '<span><svg viewBox="0 0 20 20"><defs><pattern id="lg-h" width="5" height="5" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="5" height="5" fill="#3a404a"/><rect width="1.4" height="5" fill="#5d6675"/></pattern></defs><rect x="2" y="2" width="16" height="16" rx="3" fill="url(#lg-h)"/></svg>Not a room</span>' : '') +
+      '</div><div class="rr-sr" aria-live="polite" id="rot-live"></div></section>';
     return h;
   }
   function connecting() {
@@ -297,14 +452,15 @@
     if (S.state === 'signedout' || S.state === 'notready') return fullNote();
     if (S.state === 'connecting') return connecting();
     return '<div class="rr-pg rr-cleanpg' + (!S.job ? ' has-dockbar' : '') + '">' + statusStrip() + notes() +
-      '<div class="rr-row">' + coreCard() + mapCard() + '</div></div>';
+      '<div class="rr-row' + (mapDrawn() && land() ? ' land' : '') + '">' + coreCard() + mapCard() + '</div></div>';
   }
 
   /* ── render & wire ── */
   function render(force) {
     if (!S) return;
     pruneSel();
-    var sig = JSON.stringify([S, mapKey, !!MAP, phoneMQ.matches]);
+    syncRot();
+    var sig = JSON.stringify([S, mapKey, !!MAP, phoneMQ.matches, rot]);
     if (!force && sig === signature) return;
     // Never rebuild under a finger: replacing the button would cancel the hold.
     if (holding || document.querySelector('.bdh-hold[data-hold="holding"],.bdh-hold[data-hold="pending"]')) return;
@@ -313,11 +469,11 @@
     // re-render is held back (a hold in progress); every control acts only
     // for the link and room binding it was drawn with.
     drawnGen = S.gen; drawnRev = S.rev;
-    document.documentElement.style.setProperty('--lfs', phoneMQ.matches ? '14px' : '11px');
     var main = document.getElementById('rr-main'), scroll = main.firstElementChild ? main.firstElementChild.scrollTop : 0;
     main.innerHTML = view();
     if (main.firstElementChild) main.firstElementChild.scrollTop = scroll;
     wire();
+    fitMap();
   }
   function toggle(seg) {
     if (roomsLocked()) {
@@ -335,7 +491,7 @@
     var svg = document.querySelector('.rr-map');
     if (svg && !S.job) {
       svg.classList.toggle('has-sel', !whole && Object.keys(sel).length > 0);
-      svg.querySelectorAll('.room').forEach(function (p) { p.classList.toggle('sel', !!(sel[p.dataset.seg] || whole)); });
+      svg.querySelectorAll('.room:not(.unbound)').forEach(function (p) { p.classList.toggle('sel', !!(sel[p.dataset.seg] || whole)); });
     }
     var w = document.querySelector('[data-whole]'); if (w) { w.classList.toggle('on', whole); w.setAttribute('aria-pressed', whole); }
     document.querySelectorAll('[data-pass]').forEach(function (b) { b.disabled = locked() || whole; });
@@ -377,10 +533,17 @@
     }
     return {state: 'maybe', label: 'Not confirmed', sub: 'Check the robot', toast: 'Not confirmed - check the robot.'};
   }
-  window.bdhRoborock = {decode: decode, outcome: outcome};
+  window.bdhRoborock = {decode: decode, outcome: outcome,
+    // For the page tests: which room a screen point resolves to, and whether taps are live.
+    hitAt: function (x, y) { var room = hitAt(x, y); return room ? room.seg : null; },
+    tapOK: function () { return tapOK(); }, rotation: function () { return rot; }};
   // The intent captured when the current hold started (see intent()).
   var held = null;
   function wire() {
+    var mw = document.querySelector('.rr-mapwrap');
+    if (mw && mapDrawn()) mw.addEventListener('click', mapTap);
+    var rb = document.querySelector('[data-rotate]');
+    if (rb) rb.addEventListener('click', rotateMap);
     document.querySelectorAll('.rr-core .rr-room:not(.job)').forEach(function (b) { b.addEventListener('click', function () { toggle(+b.dataset.seg); }); });
     var w = document.querySelector('[data-whole]');
     if (w) w.addEventListener('click', function () { whole = !whole; clearSel(); refreshSel(); });
@@ -455,7 +618,10 @@
   }
   document.addEventListener('visibilitychange', function () { if (!document.hidden) poll(true); });
   var lastPhone = phoneMQ.matches;
-  window.addEventListener('resize', function () { if (phoneMQ.matches !== lastPhone) { lastPhone = phoneMQ.matches; render(true); } });
+  window.addEventListener('resize', function () {
+    if (phoneMQ.matches !== lastPhone) { lastPhone = phoneMQ.matches; render(true); return; }
+    fitMap();
+  });
   try { S = JSON.parse(document.getElementById('rr-initial').textContent); } catch (e) { S = null; }
   if (S) seenGen = S.gen;
   render(true);

@@ -96,14 +96,14 @@ body.theme-night .rr-btn.pri{background:#2a211a;color:#ffcf9e;box-shadow:inset 0
 .rr-skroom{height:72px;border-radius:18px}
 .rr-map .room{cursor:pointer;transition:opacity .15s}
 .rr-map.has-sel .room:not(.sel){opacity:.35}
-.rr-map .room.sel{stroke:#fff;stroke-width:calc(1.6px * var(--k,1));paint-order:stroke}
+.rr-map .room.sel{stroke:#fff;paint-order:stroke}
 body.theme-night .rr-map .room.sel{stroke:#fff3e0}
 /* Night: dim the room colours so the map doesn't glare in a dark room. */
 body.theme-night .rr-map .room{fill-opacity:.68}
 .rr-map .room.done{opacity:.55}
-.rr-map .room.now{stroke:#fff;stroke-width:calc(1.6px * var(--k,1));paint-order:stroke;opacity:1}
+.rr-map .room.now{stroke:#fff;paint-order:stroke;opacity:1}
 .rr-map.locked .room{cursor:default}
-.rr-map text{font:600 9px system-ui,"Segoe UI",Roboto,Arial,sans-serif;fill:#fff;stroke:rgba(8,10,14,.85);stroke-width:calc(2.4px * var(--k,1));paint-order:stroke;stroke-linejoin:round;text-anchor:middle;pointer-events:none}
+.rr-map text{font:600 9px system-ui,"Segoe UI",Roboto,Arial,sans-serif;fill:#fff;stroke:rgba(8,10,14,.85);paint-order:stroke;stroke-linejoin:round;text-anchor:middle;pointer-events:none}
 .rr-map text.un{font-style:italic;fill:#e6ebf2}
 .rr-map .robot{pointer-events:none}
 .rr-mapstale{position:absolute;left:8px;bottom:8px;display:flex;align-items:center;gap:8px;background:rgba(16,20,28,.9);border-radius:12px;padding:8px 14px;font-size:18px}
@@ -248,7 +248,31 @@ body.theme-night .rr-toast{filter:brightness(.85)}
 .rr-map .floor{fill:#2a2f38}
 .rr-map .box{fill-opacity:.55}
 .rr-err{margin:0}
+/* Map taps and rotation (slice 1.1, from the round-3 mockups) */
+.rr-maphd{min-height:56px}
+.rr-rotbtn{display:inline-flex;align-items:center;justify-content:center;gap:10px;height:56px;min-width:56px;padding:0 18px;border-radius:16px;background:var(--s2);color:var(--t);font-size:19px;font-weight:600;flex:none}
+.rr-rotbtn svg{width:26px;height:26px}
+.rr-rotbtn:focus-visible{outline:3px solid var(--acc2);outline-offset:2px}
+/* Unnamed areas (the robot doesn't treat them as rooms): hatched grey, muted italic label, never chosen. */
+.rr-map .room.unbound{cursor:default}
+.rr-map .room.unbound.sel{stroke:none}
+.rr-map.has-sel .room.unbound{opacity:1}
+.rr-map text.area{font-style:italic;font-weight:500;fill:#c3cad5}
+.rr-map .hit{fill:transparent;cursor:pointer}
+.rr-map.locked .hit{display:none}
+.rr-mapnote{margin:8px 0 10px}
+.rr-mapnote + .rr-mapwrap .rr-map{max-height:calc(100vh - 500px)}
+.rr-sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
+/* A turned (landscape) map takes more width on the wall; the room grid drops to 3 columns so names still fit. */
+.rr-mapcard.land{flex-basis:820px;width:820px}
+@media (min-width:701px){.rr-row.land .rr-rooms:not(.job){grid-template-columns:repeat(3,minmax(0,1fr))}}
+@media (max-width:1500px){.rr-mapcard.land{flex-basis:600px;width:600px}}
 @media (max-width:700px){
   .rr-home{min-height:48px;font-size:15px;padding:6px 14px 6px 12px;gap:8px}
   .rr-home svg{width:20px;height:20px}
+  .rr-maphd{min-height:48px}
+  .rr-rotbtn{height:48px;min-width:48px;padding:0;border-radius:14px}
+  .rr-rotbtn span{display:none}
+  .rr-rotbtn svg{width:24px;height:24px}
+  .rr-mapcard.land{flex-basis:auto;width:auto}
 }

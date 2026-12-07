@@ -9,6 +9,7 @@ charger and robot blocks, a trailing digest) without copying one.
 
 import asyncio
 import contextlib
+import dataclasses
 import json
 import shutil
 import struct
@@ -150,6 +151,17 @@ def ten_r_like(width=120, height=60, removed=None, index=HEADER_ID, version=(1, 
     return map_file(blocks, version=version, index=index)
 
 
+def plan(rooms, width=120, height=60, index=HEADER_ID, robot=(110, 50)):
+    """A synthetic plan: walls everywhere except ``{seg: (x0, y0, x1, y1)}`` rooms (view pixels)."""
+    px = bytearray(b"\x01" * (width * height))
+    for seg, (x0, y0, x1, y1) in rooms.items():
+        for y in range(y0, y1):
+            px[y * width + x0:y * width + x1] = bytes([room_byte(seg)]) * (x1 - x0)
+    return map_file([image_block(bytes(px), width, height),
+                     position_block(1, robot[0] - 4, robot[1], width, height),
+                     position_block(8, robot[0], robot[1], width, height)], version=(1, 0), index=index)
+
+
 # ---- a fake robot behind a fake V1Channel -------------------------------------
 
 def _reply(request_id, result=None, error=None):
@@ -173,6 +185,10 @@ class FakeRobot:
         self.mapping = [list(m) for m in MAPPING]
         self.map_bytes = map_bytes if map_bytes is not None else ten_r_like()
         self.floors = 1
+        self.add_time = 1_700_000_000   # when the active map was made (map_info[].add_time)
+        # The robot's own room list for the active map; None = derived from the mapping
+        # (names from ROOM_NAMES). Set a list of {id, iot_name_id, iot_name, tag} to override.
+        self.listed_rooms = None
         self.cloud_down = False  # every MQTT/cloud request fails (a blocked or dead cloud)
         self.delay = {}          # method -> seconds the robot takes to answer (blocks the loop)
         # method -> "ok" | "drop" | "silent" | "refuse" | "reply:<json>" (a raw dps 102 body)
@@ -195,9 +211,13 @@ class FakeRobot:
             return [list(m) for m in self.mapping]
         if method == "get_multi_maps_list":
             flag = self.status["map_status"] >> 2
+            rooms = self.listed_rooms if self.listed_rooms is not None else [
+                {"id": int(seg), "iot_name_id": str(iot), "tag": tag, "iot_name": ROOM_NAMES.get(str(iot), "")}
+                for seg, iot, tag in self.mapping]
             return [{"max_multi_map": 4, "max_bak_map": 1, "multi_map_count": self.floors,
-                     "map_info": [{"mapFlag": flag if n == 0 else n + 7, "add_time": 1_700_000_000,
-                                   "length": 9, "name": "", "bak_maps": [], "rooms": [], "furnitures": []}
+                     "map_info": [{"mapFlag": flag if n == 0 else n + 7, "add_time": self.add_time,
+                                   "length": 9, "name": "", "bak_maps": [],
+                                   "rooms": [dict(r) for r in rooms] if n == 0 else [], "furnitures": []}
                                   for n in range(self.floors)]}]
         if method in guard.READS:
             return []
@@ -365,7 +385,7 @@ def ready(conn):
 class StaticConnection(connection.Connection):
     """A connection that never starts a loop: tests set its fields directly."""
 
-    def __init__(self, bound=True, **fields):
+    def __init__(self, bound=True, proven=True, **fields):
         super().__init__()
         self.commands = []
         self.reply = {"result": "ok", "reason": None}
@@ -376,8 +396,18 @@ class StaticConnection(connection.Connection):
             setattr(self, key, value)
         flag = connection.current_map(self.status)
         if bound and "binding" not in fields and self.mapping and flag is not None:
+            # As read from a robot that lists every mapped room under its own name.
+            listed = {seg: str(iot) for seg, iot in self.mapping.items()}
+            listed.update(fields.get("areas_listed", {}))
+            names = {str(iot): self.room_names[str(iot)] for iot in self.mapping.values()
+                     if self.room_names.get(str(iot))}
             self.binding = connection.Binding(flag=flag, mapping=dict(self.mapping), floors=1,
-                                              at=time.time())
+                                              at=time.time(), listed=listed, names=names,
+                                              add_time=1_700_000_000)
+            self.map_id = self.binding.map_id("static")
+        # Proven: the drawing was fetched between two reads of this very binding.
+        if proven and self.binding is not None and self.map_raw is not None:
+            self._map = dataclasses.replace(self._map, bind=self.binding.rev)
 
     def ensure_started(self, check_identity=False):
         return True

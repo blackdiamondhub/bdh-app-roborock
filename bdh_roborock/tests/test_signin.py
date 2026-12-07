@@ -334,6 +334,9 @@ class CacheTests(fakes.Base, SimpleTestCase):
                json.dumps({"v": 1, "robot": self.robot, "rooms": {"1": 2}}).encode(),
                json.dumps({"v": 1, "robot": self.robot, "proto": 1}).encode(),
                json.dumps({"v": 1, "robot": self.robot, "proto": "x" * 9}).encode(),
+               json.dumps({"v": 1, "robot": self.robot, "map_id": "../../etc/passwd"}).encode(),
+               json.dumps({"v": 1, "robot": self.robot, "map_id": "ABCDEF0123456789"}).encode(),
+               json.dumps({"v": 1, "robot": self.robot, "map_id": 12}).encode(),
                b"{" + b" " * (store.MAX_CACHE_BYTES + 1) + b"}"]
         for raw in bad:
             self.path().write_bytes(raw)
