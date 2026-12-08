@@ -165,6 +165,23 @@ class PageTests(fakes.Base, SimpleTestCase):
             no_secrets(self, text)
         self.assertNotIn("192.0.2", json.dumps(state))
 
+    def test_a_failing_schedule_refresh_never_breaks_the_page(self):
+        # #16 CI: a watcher without the schedule hook (or a schedule read that
+        # raises) 500'd /roborock/. The page must render and log instead.
+        fakes.seed_account()
+        conn = fakes.StaticConnection()
+        connection.set_manager(conn)
+
+        def boom(_now):
+            raise RuntimeError("cloud down")
+
+        for watcher in (SimpleNamespace(episode=None, want_schedule=boom), SimpleNamespace(episode=None)):
+            conn.watcher = watcher
+            with self.subTest(watcher=watcher), self.assertLogs("bdh_roborock.views", "WARNING") as logs:
+                self.assertEqual(self.get("index").status_code, 200)
+                self.assertEqual(self.client.get(reverse("roborock_index")).status_code, 200)
+            self.assertIn("schedule refresh on page open failed", logs.output[0])
+
     def test_unverified_binding_disables_rooms_but_not_whole_home(self):
         fakes.seed_account()
         conn = fakes.fake_connection()
