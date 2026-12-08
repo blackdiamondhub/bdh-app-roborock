@@ -5,17 +5,18 @@ The raw Routine list (``GET /v2/user/scene/device/{duid}``, see
 ``get_scenes`` drops all of it, so the raw response is parsed here. Rules
 (roborock#14), each one a trap seen on a real account:
 
-* only the **scene-level** ``enabled`` counts: a Routine switched off in the
-  app keeps ``enabled: true`` on its trigger and an old ``nextFireTime``;
+* only the **scene-level** ``enabled`` counts, both ways: a Routine switched off
+  in the app keeps ``enabled: true`` on its trigger and an old ``nextFireTime``,
+  so the trigger's copy is ignored whichever way it disagrees;
 * only the **top-level** ``triggers[]``: the copy nested in ``param`` can be
   out of date;
 * only Routines whose action is sent to **our** robot.
 
-Read at app start (a scheduled wake starts the app) and when a page opens with
-the last read more than :data:`STALE_AFTER` old. Never on a timer.
+Read at app start (a scheduled wake starts the app) and when someone opens the
+page (a navigation, not the page's status polls) with the last read more than
+:data:`STALE_AFTER` old. Never on a timer.
 """
 
-import datetime
 import json
 import logging
 from zoneinfo import ZoneInfo
@@ -45,10 +46,10 @@ def _dows(field):
         return set(range(7))
     out = set()
     for part in field.split(","):
-        lo, _, hi = part.partition("-")
-        if not lo.isdigit() or (hi and not hi.isdigit()):
-            return None
-        a, b = int(lo), int(hi or lo)
+        lo, dash, hi = part.partition("-")
+        if not lo.isdigit() or (dash and not hi.isdigit()):
+            return None               # "1-", "-1", "1-x": malformed, never guessed
+        a, b = int(lo), int(hi) if dash else int(lo)
         if not (0 <= a <= b <= 7):
             return None
         out.update(d % 7 for d in range(a, b + 1))
@@ -67,16 +68,37 @@ def parse_cron(cron):
     return None if not days else (int(h), int(m), days)
 
 
+def valid_start(s):
+    """A start as stored: ``{"tz": zone name or None, "h", "m", "days": weekdays, Monday 0}``."""
+    return (isinstance(s, dict) and set(s) == {"tz", "h", "m", "days"}
+            and (s["tz"] is None or (isinstance(s["tz"], str) and 0 < len(s["tz"]) <= 64))
+            and type(s["h"]) is int and 0 <= s["h"] <= 23 and type(s["m"]) is int and 0 <= s["m"] <= 59
+            and isinstance(s["days"], list) and bool(s["days"])
+            and all(type(d) is int and 0 <= d <= 6 for d in s["days"]) and s["days"] == sorted(set(s["days"])))
+
+
 def _ours(scene, duid):
     items = (_json(scene.get("param")).get("action") or {}).get("items") or []
     return any(isinstance(i, dict) and i.get("entityId") == duid for i in items)
 
 
-def parse(result, duid, now, local_tz):
-    """``{minute of day (local): [weekdays, Monday 0]}`` for our robot's enabled Routines.
+def _zone_name(name):
+    if not isinstance(name, str) or not name or len(name) > 64:
+        return None
+    try:
+        ZoneInfo(name)
+    except Exception:  # noqa: BLE001 - missing or unknown zone: the hub's
+        return None
+    return name
 
-    Raises ``ValueError`` when the response isn't a Routine list at all (the
-    caller then keeps what it had).
+
+def parse(result, duid):
+    """Our robot's enabled Routine starts, each in its **own** zone (see :func:`valid_start`).
+
+    Kept as cron time + zone + weekdays, not flattened to hub-local minutes, so
+    every occurrence is computed on its own date (DST on different dates in the
+    two zones stays right; #14 A4). Raises ``ValueError`` when the response
+    isn't a Routine list at all (the caller then keeps what it had).
     """
     if isinstance(result, dict):
         result = result.get("result")
@@ -84,28 +106,20 @@ def parse(result, duid, now, local_tz):
         raise ValueError("not a routine list")
     found = {}
     for scene in result:
+        # The scene-level flag alone decides, both ways; the trigger's own
+        # ``enabled`` copy is ignored (#14 A1).
         if not isinstance(scene, dict) or scene.get("enabled") is not True or not _ours(scene, duid):
             continue
         for trigger in scene.get("triggers") or []:
             if not isinstance(trigger, dict) or trigger.get("type") != "TIMER":
                 continue
             tp = _json(trigger.get("param"))
-            if tp.get("enabled") is False:
-                continue
             cron = parse_cron(tp.get("cron"))
             if cron is None:
                 _LOGGER.info("Roborock: skipped a routine timer of an unknown form")
                 continue
             hour, minute, days = cron
-            try:
-                tz = ZoneInfo(tp.get("timeZoneId") or "")
-            except Exception:  # noqa: BLE001 - missing or unknown zone: the hub's
-                tz = local_tz
-            today = datetime.datetime.fromtimestamp(now, tz).date()
-            for delta in range(7):
-                day = today + datetime.timedelta(days=delta)
-                if (day.weekday() + 1) % 7 not in days:
-                    continue
-                at = datetime.datetime(day.year, day.month, day.day, hour, minute, tzinfo=tz).astimezone(local_tz)
-                found.setdefault(at.hour * 60 + at.minute, set()).add(at.weekday())
-    return {m: sorted(found[m]) for m in sorted(found)[:MAX_TIMES]}
+            key = (_zone_name(tp.get("timeZoneId")) or "", hour, minute)
+            found.setdefault(key, set()).update((d + 6) % 7 for d in days)    # cron Sunday 0 -> Monday 0
+    starts = [{"tz": tz or None, "h": h, "m": m, "days": sorted(d)} for (tz, h, m), d in sorted(found.items())]
+    return starts[:MAX_TIMES]

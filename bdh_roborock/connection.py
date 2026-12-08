@@ -1113,15 +1113,22 @@ class Connection:
     # ---- reads -----------------------------------------------------------------
 
     def touch(self):
-        """A page is looking: poll fast for a while."""
+        """A page is looking (its open or any status poll): poll fast for a while."""
         self.viewer_at = self._clock()
-        watcher = self.watcher
-        if watcher is not None:
-            watcher.want_schedule(self.viewer_at)
         loop, wake = self._loop, self._wake
         if loop and wake:
             with contextlib.suppress(RuntimeError):  # closed meanwhile
                 loop.call_soon_threadsafe(wake.set)
+
+    def page_opened(self):
+        """Someone navigated to the page (not a status poll): the Routine list may be re-read.
+
+        Only here, so a page left open never turns into a timer (#14 A2). A
+        watcher not started yet reads it at its own start anyway.
+        """
+        watcher = self.watcher
+        if watcher is not None:
+            watcher.want_schedule(self._clock())
 
     async def _poll_loop(self, user_data):
         last_map = 0.0
@@ -1714,15 +1721,13 @@ class _Reader:
         return await self._read("get_clean_summary")
 
     async def schedule(self):
-        """``{minute: weekdays}`` from the cloud Routine list (a GET; raises when unavailable)."""
-        from django.utils import timezone
-
+        """Our robot's Routine starts from the cloud list (a GET; raises when unavailable)."""
         conn = self.conn
         user_data = store.user_data()
         if conn.robot is None or not user_data:
             raise Refused("unverified")
         raw = await asyncio.wait_for(conn._scenes_factory(conn.robot, user_data), 15)
-        return schedule.parse(raw, conn.robot["device"]["duid"], conn._clock(), timezone.get_current_timezone())
+        return schedule.parse(raw, conn.robot["device"]["duid"])
 
     async def record(self, record_id):
         return await self._read("get_clean_record", [record_id])

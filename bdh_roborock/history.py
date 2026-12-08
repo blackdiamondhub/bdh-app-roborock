@@ -29,6 +29,7 @@ Nothing here keeps room names: the state file holds ids and times only.
 import asyncio
 import datetime
 import gzip
+import hashlib
 import json
 import logging
 import os
@@ -37,12 +38,14 @@ import tempfile
 import threading
 import zlib
 from dataclasses import dataclass
+from zoneinfo import ZoneInfo
 
 from . import masks, schedule, store
 
 _LOGGER = logging.getLogger(__name__)
 
 STATE_FILE = "roborock-history.json"
+SCHED_FILE = "roborock-schedule.json"   # the last Routine-list read (#14); 0.3.0 never opens it
 STATE_VERSION = 1
 MAX_STATE_BYTES = 64 * 1024
 
@@ -195,34 +198,21 @@ def _path():
 
 
 def _empty(robot):
+    # Exactly the 0.3.0 shape: 0.3.0's strict reader deletes a file with any other key,
+    # so a rollback must still find this one valid (#14 A5). ``times`` are hub-local
+    # minutes, kept so an older version still arms sensible wakes; the Routine
+    # schedule itself lives in SCHED_FILE, which older versions never read.
     return {"v": STATE_VERSION, "robot": robot, "seen": [], "runs": {}, "last": None, "failure": None,
-            "claim": None, "wakes": [], "times": [], "days": {}, "sched": None}
-
-
-# Added in 0.3.1 (#14); a 0.3.0 file gains them empty instead of being dropped.
-_ADDED = {"days": dict, "sched": lambda: None}
-
-
-def _days_ok(days):
-    return isinstance(days, dict) and all(
-        isinstance(k, str) and k.isdigit() and isinstance(v, list) and v
-        and all(isinstance(d, int) and 0 <= d < 7 for d in v) for k, v in days.items())
+            "claim": None, "wakes": [], "times": []}
 
 
 def _valid(value):
-    if isinstance(value, dict) and set(_empty(None)) - set(value) == set(_ADDED) - set(value):
-        for key, make in _ADDED.items():
-            value.setdefault(key, make())
     if not isinstance(value, dict) or value.get("v") != STATE_VERSION or set(value) != set(_empty(None)):
         return False
-    sched = value["sched"]
     return (isinstance(value["seen"], list) and all(isinstance(i, int) for i in value["seen"])
             and isinstance(value["runs"], dict) and isinstance(value["wakes"], list)
             and all(isinstance(k, str) for k in value["wakes"]) and isinstance(value["times"], list)
             and all(isinstance(m, int) and 0 <= m < 1440 for m in value["times"])
-            and _days_ok(value["days"])
-            and (sched is None or (isinstance(sched, dict) and isinstance(sched.get("at"), int)
-                                   and _days_ok(sched.get("times"))))
             and (value["last"] is None or isinstance(value["last"], dict))
             and (value["failure"] is None or isinstance(value["failure"], dict))
             and (value["claim"] is None or isinstance(value["claim"], dict)))
@@ -252,6 +242,46 @@ def _unlink():
         pass
 
 
+# ---- the Routine schedule file ---------------------------------------------------
+
+def _sched_path():
+    return store.data_dir() / SCHED_FILE
+
+
+def _unlink_sched():
+    try:
+        _sched_path().unlink()
+    except OSError:
+        pass
+
+
+def load_sched(robot):
+    """The last Routine-list read for ``robot`` (``{"at", "starts"}``), or ``None``."""
+    with _lock:
+        try:
+            path = _sched_path()
+            if path.stat().st_size > MAX_STATE_BYTES:
+                raise ValueError("too large")
+            value = json.loads(path.read_text("utf-8"))
+        except FileNotFoundError:
+            return None
+        except (OSError, ValueError, UnicodeDecodeError):
+            _unlink_sched()
+            return None
+        if not (isinstance(value, dict) and value.get("v") == 1 and isinstance(value.get("at"), int)
+                and isinstance(value.get("starts"), list) and len(value["starts"]) <= schedule.MAX_TIMES
+                and all(schedule.valid_start(s) for s in value["starts"])):
+            _unlink_sched()
+            return None
+        if value.get("robot") != robot:
+            return None
+        return {"at": value["at"], "starts": value["starts"]}
+
+
+def save_sched(robot, sched):
+    _write(_sched_path(), {"v": 1, "robot": robot, "at": sched["at"], "starts": sched["starts"]})
+
+
 def load(robot):
     """The state for ``robot`` (a duid hash); a fresh one when missing, corrupt or another robot's.
 
@@ -275,10 +305,14 @@ def claims_of(state):
 
 
 def save(state):
+    _write(_path(), state)
+
+
+def _write(path, value):
     directory = store.data_dir()
     directory.mkdir(parents=True, exist_ok=True)
     with _lock:
-        text = json.dumps(state, separators=(",", ":"), sort_keys=True)
+        text = json.dumps(value, separators=(",", ":"), sort_keys=True)
         if len(text) > MAX_STATE_BYTES:
             raise ValueError("history state too large")
         fd, tmp = tempfile.mkstemp(prefix=".rr-hist-", dir=directory)
@@ -287,7 +321,7 @@ def save(state):
                 handle.write(text)
                 handle.flush()
                 os.fsync(handle.fileno())
-            os.replace(tmp, _path())
+            os.replace(tmp, path)
         except BaseException:
             try:
                 os.unlink(tmp)
@@ -340,6 +374,7 @@ def forget():
         if value is None:
             _release_holds()          # a first catch-up may hold the app before any state is written
         _unlink()
+        _unlink_sched()
         if left:
             tomb = _empty(None)
             tomb["wakes"] = left[:MAX_WAKES]
@@ -421,84 +456,130 @@ def learn_times(runs, now, types=SCHEDULED):
     return sorted(m for _, m in found[:LEARN_MAX])
 
 
-def occurrences(minute, now, days=None, span=(-1, 0, 1)):
-    """Aware datetimes of ``minute`` (local) yesterday, today and tomorrow (DST-aware).
-
-    ``days`` (``state["days"]``) limits a start to its weekdays; a minute
-    not listed there runs every day.
-    """
+def _hub_zone():
     from django.utils import timezone
 
-    tz = timezone.get_current_timezone()
-    today = _local(now).date()
-    only = (days or {}).get(str(minute))
+    return timezone.get_current_timezone()
+
+
+def _start(item):
+    """A start as ``{"tz", "h", "m", "days"}`` (weekdays Monday 0, in ``tz``; ``None`` = the hub's).
+
+    A plain minute of the day is a learned start: hub-local, every day.
+    """
+    if isinstance(item, dict):
+        return item
+    return {"tz": None, "h": item // 60, "m": item % 60, "days": list(range(7))}
+
+
+def _zone(name):
+    if name:
+        try:
+            return ZoneInfo(name)
+        except Exception:  # noqa: BLE001 - unknown zone: the hub's
+            pass
+    return _hub_zone()
+
+
+def start_key(item):
+    """``HHMM`` for a hub-zone start (the 0.3.0 keys), ``HHMM-<zone hash>`` for any other zone."""
+    s = _start(item)
+    tag = f"{s['h']:02d}{s['m']:02d}"
+    if s["tz"] and s["tz"] != getattr(_hub_zone(), "key", None):
+        tag += "-" + hashlib.sha1(s["tz"].encode()).hexdigest()[:6]
+    return tag
+
+
+def occurrences(item, now, span=(-1, 0, 1)):
+    """Epoch seconds of a start on its own weekdays, in its own zone, around ``now``.
+
+    Wake and watch offsets are added to these in **elapsed** seconds, never on
+    the wall clock: on the night clocks go back, 02:00 less three minutes is the
+    second 01:57, not the first one an hour earlier (#14 A4). Each start keeps
+    its own zone, so a Routine in a zone that changes offset on another date
+    than the hub's still lands right without a new cloud read.
+    """
+    s = _start(item)
+    tz = _zone(s["tz"])
+    today = datetime.datetime.fromtimestamp(now, tz).date()
     out = []
     for delta in span:
         day = today + datetime.timedelta(days=delta)
-        if only and day.weekday() not in only:
-            continue
-        out.append(datetime.datetime(day.year, day.month, day.day, minute // 60, minute % 60, tzinfo=tz))
+        if day.weekday() in s["days"]:
+            out.append(datetime.datetime(day.year, day.month, day.day, s["h"], s["m"], tzinfo=tz).timestamp())
     return out
 
 
-def next_at(minute, offset, now, days=None):
-    """The next ``minute`` + ``offset`` seconds after ``now`` (on one of its weekdays)."""
-    for moment in occurrences(minute, now, days, span=range(-1, 9)):
-        at = moment + datetime.timedelta(seconds=offset)
-        if at.timestamp() > now:
-            return at
+def next_at(item, offset, now):
+    """The next occurrence + ``offset`` seconds after ``now`` (an aware UTC datetime), or ``None``."""
+    for t in occurrences(item, now, span=range(-1, 9)):
+        if t + offset > now:
+            return datetime.datetime.fromtimestamp(t + offset, datetime.UTC)
     return None
 
 
-def wake_plan(times, now, days=None):
+WAKE_OFFSETS = (("pre", -PRE_WAKE), ("check", CHECK_WAKE))
+
+
+def wake_plan(starts, now):
     """``{key: aware datetime}`` for every scheduled start: a wake before it and one after."""
     plan = {}
-    for minute in times:
-        tag = f"{minute // 60:02d}{minute % 60:02d}"
-        for kind, offset in (("pre", -PRE_WAKE), ("check", CHECK_WAKE)):
-            at = next_at(minute, offset, now, days)
+    for item in starts:
+        for kind, offset in WAKE_OFFSETS:
+            at = next_at(item, offset, now)
             if at is not None:
-                plan[f"{kind}:{tag}"] = at
+                plan[f"{kind}:{start_key(item)}"] = at
     return plan
 
 
-def woken_by(keys, now, days=None, within=WOKEN_WITHIN):
+def woken_by(keys, starts, now, within=WOKEN_WITHIN):
     """The wake key in ``keys`` that was due in the last ``within`` seconds, else ``None``."""
-    for key in sorted(keys):
-        kind, _, tag = key.partition(":")
-        offset = {"pre": -PRE_WAKE, "check": CHECK_WAKE}.get(kind)
-        if offset is None or len(tag) != 4 or not tag.isdigit():
-            continue
-        at = next_at(int(tag[:2]) * 60 + int(tag[2:]), offset, now - within, days)
-        if at is not None and at.timestamp() <= now:
-            return key
+    for item in starts:
+        for kind, offset in WAKE_OFFSETS:
+            key = f"{kind}:{start_key(item)}"
+            if key not in keys:
+                continue
+            at = next_at(item, offset, now - within)
+            if at is not None and at.timestamp() <= now:
+                return key
     return None
 
 
-def watch_window(times, now, days=None):
+def watch_window(starts, now):
     """``(start, end)`` epoch seconds of the scheduled start window ``now`` is in, or ``None``."""
-    for minute in times:
-        for moment in occurrences(minute, now, days):
-            t = moment.timestamp()
+    for item in starts:
+        for t in occurrences(item, now):
             if t - PRE_WAKE <= now < t + WATCH_AFTER:
                 return t - PRE_WAKE, t + WATCH_AFTER
     return None
 
 
-def effective_times(state, now):
-    """``(times, days)``: the cloud Routines when read once, plus learned robot timers; else learned.
+def effective_starts(sched, runs, now):
+    """The cloud Routines when read once, plus learned robot timers; else everything learned.
 
     Robot timers (``start_type`` 3) aren't Routines, so they are still learned
-    next to the cloud list. Without any cloud read everything is learned.
+    next to the cloud list. Starts at the same time in the same zone merge
+    their weekdays.
     """
-    sched = state.get("sched")
-    if sched is None:
-        return learn_times(state["runs"], now), {}
-    cloud = {int(m): d for m, d in sched["times"].items()}
-    timers = learn_times(state["runs"], now, types=TIMER_TYPES)
-    times = sorted(set(cloud) | set(timers))
-    days = {str(m): sorted(d) for m, d in cloud.items() if m not in timers and len(d) < 7}
-    return times, days
+    hub = getattr(_hub_zone(), "key", None)
+    learned = learn_times(runs, now, types=TIMER_TYPES if sched else SCHEDULED)
+    merged = {}
+    for s in list((sched or {}).get("starts") or []) + [_start(m) for m in learned]:
+        tz = None if s["tz"] in (None, hub) else s["tz"]
+        merged.setdefault((tz or "", s["h"], s["m"]), set()).update(s["days"])
+    return [{"tz": tz or None, "h": h, "m": m, "days": sorted(days)}
+            for (tz, h, m), days in sorted(merged.items())]
+
+
+def hub_minutes(starts, now):
+    """Hub-local minutes of the next occurrence of each start: ``times`` in the 0.3.0 file."""
+    out = set()
+    for item in starts:
+        at = next_at(item, 0, now)
+        if at is not None:
+            local = at.astimezone(_hub_zone())
+            out.add(local.hour * 60 + local.minute)
+    return sorted(out)
 
 
 # ---- push copy -------------------------------------------------------------------
@@ -587,7 +668,10 @@ class Watcher:
         self._pending = []            # hub calls on_status queued for the next tick
         self.sched_tried = None       # last Routine-list read in this process (start, then page opens)
         self.sched_due = True         # read once at start: a scheduled wake starts the process
-        woken = woken_by(self.state["wakes"], clock(), self.state["days"])
+        self.sched = load_sched(robot)
+        self.starts = effective_starts(self.sched, self.state["runs"], clock())
+        # The minutes the last process armed name its wakes even before anything is relearned.
+        woken = woken_by(self.state["wakes"], self.starts or self.state["times"], clock())
         if woken:
             _LOGGER.info("Roborock: started by the scheduled wake %s", woken)
 
@@ -652,22 +736,27 @@ class Watcher:
         self.sched_due = False
         self.sched_tried = now
         try:
-            times = await self.reader.schedule()
+            starts = await self.reader.schedule()
         except Exception as err:  # noqa: BLE001 - keep what we have (cloud or learned)
             _LOGGER.info("Roborock: routine list unavailable (%s); keeping the %s schedule",
-                         type(err).__name__, "routine" if self.state["sched"] else "learned")
+                         type(err).__name__, "routine" if self.sched else "learned")
             return
-        self.state["sched"] = {"at": int(now), "times": {str(m): list(d) for m, d in times.items()}}
+        self.sched = {"at": int(now), "starts": starts}
+        try:
+            save_sched(self.robot, self.sched)
+        except (OSError, ValueError) as err:
+            _LOGGER.warning("Roborock: couldn't save the routine schedule: %s", type(err).__name__)
         self._apply_times(now)
         self._save()
 
     def _apply_times(self, now):
-        times, days = effective_times(self.state, now)
-        if (times, days) != (self.state["times"], self.state["days"]):
-            self.state["times"], self.state["days"] = times, days
+        starts = effective_starts(self.sched, self.state["runs"], now)
+        if starts != self.starts:
+            self.starts = starts
             self.reconciled_at = None             # re-arm now; stale keys are cancelled
-            _LOGGER.info("Roborock: schedule is now %d start(s) a day from the %s",
-                         len(times), "routines" if self.state["sched"] else "learned runs")
+            _LOGGER.info("Roborock: schedule is now %d start(s) from the %s",
+                         len(starts), "routines" if self.sched else "learned runs")
+        self.state["times"] = hub_minutes(self.starts, now)
 
     # -- one poll (loop thread) --
 
@@ -711,9 +800,8 @@ class Watcher:
     def _unrecorded(self, now):
         """A learned start has passed with no record from it yet: keep looking (bounded by the caller)."""
         newest = max(self.state["seen"], default=0)
-        for minute in self.state["times"]:
-            for moment in occurrences(minute, now, self.state["days"]):
-                t = moment.timestamp()
+        for item in self.starts:
+            for t in occurrences(item, now):
                 if t + WATCH_AFTER <= now <= t + CHECK_WAKE + RECORD_WAIT and newest < t - PRE_WAKE:
                     return True
         return False
@@ -748,7 +836,7 @@ class Watcher:
             await self._hub(self.lifecycle.release, "run")
 
     async def _watch(self, now):
-        window = watch_window(self.state["times"], now, self.state["days"])
+        window = watch_window(self.starts, now)
         if window is None or self.watch_until == window[1]:
             return
         self.watch_until = window[1]
@@ -761,7 +849,7 @@ class Watcher:
         key is ever forgotten while it can still fire.
         """
         self.reconciled_at = now
-        plan = wake_plan(self.state["times"], now, self.state["days"])
+        plan = wake_plan(self.starts, now)
         failed = []
         for key in sorted(set(self.state["wakes"]) - set(plan)):
             ok, _ = await self._hub_ok(self.lifecycle.cancel_wake, key)
