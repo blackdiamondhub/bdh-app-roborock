@@ -296,10 +296,12 @@ class _CloudRpc:
     def __init__(self, robot, log):
         self.robot = robot
         self.log = log
+        self.params = []        # (method, params) as sent, for argument checks
 
     async def send_command(self, method, params=None, **_kw):
         name = getattr(method, "value", method)
         self.log.append(name)
+        self.params.append((name, params))
         if self.robot.cloud_down:
             raise OSError("cloud unreachable")
         if name == "get_map_v1":

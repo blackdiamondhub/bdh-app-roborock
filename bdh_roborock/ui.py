@@ -31,8 +31,9 @@ ERRORS = {
     1: "Laser sensor blocked", 2: "Bumper stuck", 3: "Wheels lifted", 4: "Cliff sensor dirty",
     5: "Main brush jammed", 6: "Side brush jammed", 7: "Wheel jammed", 8: "Stuck",
     9: "Dust bin missing", 10: "Filter blocked", 12: "Low battery", 13: "Charging problem",
-    14: "Battery problem", 18: "Fan problem", 20: "Robot tilted", 22: "Dust bin full",
-    24: "No-go zone", 26: "Wall sensor dirty", 27: "Clean the vibrarise", 32: "Dock blocked",
+    14: "Battery problem", 15: "Wall sensor dirty", 16: "Robot tilted", 18: "Fan problem",
+    20: "Floor sensor dirty", 21: "Bumper pressed", 22: "Can't find the dock", 23: "Couldn't get back to the dock",
+    24: "No-go zone", 27: "Clean the vibrarise", 29: "Filter blocked",
 }
 
 # What to do about it: the sub-line under "Needs help" (the pill names the error).
@@ -42,11 +43,20 @@ HINTS = {
     5: "Clear hair or string from the main brush", 6: "Clear the side brush",
     7: "Check the wheels for anything caught", 8: "Move the robot somewhere clear",
     9: "Put the dust bin back", 10: "Clean or replace the filter", 12: "Put the robot on its dock",
-    13: "Check the dock's charging contacts", 18: "Check the robot in the Roborock app",
-    20: "Put the robot on a flat floor", 22: "Empty the dust bin", 24: "Move it out of the no-go zone",
-    26: "Wipe the wall sensor on the side", 32: "Clear the space in front of the dock",
+    13: "Check the dock's charging contacts", 15: "Wipe the wall sensor on the side",
+    16: "Put the robot on a flat floor", 18: "Check the robot in the Roborock app",
+    20: "Wipe the sensors under the robot", 21: "Tap the bumper to free it",
+    22: "Clear the space in front of the dock", 23: "Clear the space in front of the dock",
+    24: "Move it out of the no-go zone", 29: "Clean or replace the filter",
 }
 HINT_DEFAULT = "Check the robot, then press its power button"
+NOTE_STUCK = "Once the robot is free, press its power button to carry on, or tap Send home."
+
+
+def stuck(error):
+    from . import history
+
+    return error in history.STUCK
 
 
 def colour(seg):
@@ -233,10 +243,137 @@ def build(conn, admin, now=None):
         "at": fmt_time(snap.at),
         "stale": bool(snap.at and now - snap.at > connection.MAP_FRESH) or out["reauth"],
     }
-    out["robot"] = strip(status, link, conn, names, now)
+    out["robot"] = strip(status, link, conn, names, now,
+                         marker=marker(conn, snap, view, binding if bound else None, status, names, link))
     out["state"] = out["robot"].pop("ui")
     out["job"] = job_view(status, link, conn, names)
+    out["last"] = last_card(conn, status, link, snap, binding if bound else None, now)
     return out
+
+
+# ---- where it stopped ------------------------------------------------------------
+
+def marker(conn, snap, view, binding, status, names, link):
+    """While in error: ``{"current", "room", "outside"}`` for the map marker and header.
+
+    The drawn position is "where it is now" only from a drawing asked for
+    after this error began, of the map the robot has now (same slot and
+    creation time as the live binding). Anything else is "last known".
+    """
+    if not (status.get("error_code") or status.get("state") in ERROR):
+        return None
+    episode = conn.episode
+    current = bool(link == "live" and episode is not None and view is not None and view.robot is not None
+                   and snap.raw is not None and snap.asked is not None and snap.asked >= episode["start"]
+                   and binding is not None and snap.index == binding.flag == connection.current_map(status)
+                   and snap.made is not None and snap.made == binding.add_time)
+    out = {"current": current, "room": None, "outside": False,
+           "since": fmt_time(episode["start"]) if episode else None}
+    if current:
+        seg = view.room_at(*view.robot)
+        if seg is None:
+            out["outside"] = True
+        else:
+            out["room"] = names.get(seg)
+    return out
+
+
+# ---- the last clean -------------------------------------------------------------
+
+def _clock(moment):
+    return moment.strftime("%I:%M").lstrip("0"), moment.strftime("%p")
+
+
+def fmt_range(begin, end, now):
+    """``("Today", "2:00 – 2:59 AM")``; the day is Today, Yesterday, a weekday (6 days) or "Dec 3"."""
+    from django.utils import timezone
+
+    def local(ts):
+        return timezone.localtime(datetime.datetime.fromtimestamp(ts, datetime.UTC))
+
+    start, today = local(begin), local(now).date()
+    days = (today - start.date()).days
+    day = ("Today" if days == 0 else "Yesterday" if days == 1 else start.strftime("%A") if 1 < days <= 6
+           else start.strftime("%b %d").replace(" 0", " "))
+    a, am = _clock(start)
+    if not end or end < begin:
+        return day, f"{a} {am}"
+    b, bm = _clock(local(end))
+    return day, (f"{a} – {b} {bm}" if am == bm else f"{a} {am} – {b} {bm}")
+
+
+def card_area(mm2):
+    if not isinstance(mm2, int) or mm2 <= 0:
+        return None
+    m2 = mm2 / 1_000_000
+    try:
+        from bdh_sdk import units
+
+        imperial = units.system() == units.IMPERIAL
+    except Exception:  # noqa: BLE001 - metric when the hub setting can't be read
+        imperial = False
+    return f"{round(m2 * 10.7639):,} ft²" if imperial else f"{round(m2):,} m²"
+
+
+def _unnamed(n):
+    return f"{n} unnamed area" if n == 1 else f"{n} unnamed areas"
+
+
+def _same_map(rec, snap, binding):
+    """The run's map is the map the robot has now: room ids can be named today."""
+    if binding is None or snap.raw is None or rec.get("hid") is None:
+        return False
+    try:
+        live = masks.read_header(snap.raw)[2]
+    except masks.Unsupported:
+        return False
+    return (live == rec["hid"] and rec.get("flag") == binding.flag == snap.index
+            and snap.made is not None and snap.made == binding.add_time and rec["begin"] >= binding.add_time)
+
+
+def last_card(conn, status, link, snap, binding, now):
+    """The Last clean card, or ``None`` (during a run, in error, or no run on record)."""
+    from . import history
+
+    if not conn.robot or history.is_error(status) or status.get("in_cleaning") \
+            or status.get("state") in CLEANING | RETURNING | {connection.PAUSED}:
+        return None
+    state = history.peek(store.duid_hash(conn.robot["device"]["duid"]))
+    failure, last = state.get("failure"), state.get("last")
+    rec = failure if failure is not None and not failure.get("acked") else last
+    if rec is None:
+        return None
+    verdict = rec.get("verdict")
+    day, span = fmt_range(rec["begin"], rec.get("end"), now)
+    named = _same_map(rec, snap, binding)
+    names = {}
+    if named:
+        for seg, iot in binding.mapping.items():
+            name = (binding.names or {}).get(str(iot))
+            if name:
+                names[seg] = name
+    error = rec.get("error") or 0
+    why = history.reason(error) if verdict == history.FAILED else None
+    stop = names.get(rec.get("stop")) if named and rec.get("stop") is not None else None
+    if why == "stuck" and stop:
+        why = f"stuck in {stop}"
+    card = {"verdict": verdict, "reason": why, "day": day, "span": span, "rooms": None, "stop": None,
+            "summary": None, "begin": rec["begin"],
+            "seen": bool(verdict == history.FAILED and failure is not None and rec is failure
+                         and not failure.get("acked") and link == "live" and history.is_healthy(status))}
+    segs = rec.get("segs")
+    if named and segs:
+        known = [names[s] for s in segs if s in names]
+        unknown = len([s for s in segs if s not in names])
+        parts = sorted(known, key=str.lower) + ([_unnamed(unknown)] if unknown else [])
+        card["rooms"] = "Rooms: " + join_names(parts)
+        if verdict == history.FAILED and stop and not (why or "").startswith("stuck"):
+            card["stop"] = f"stopped in {stop}"
+    else:
+        minutes = round((rec.get("duration") or 0) / 60)
+        bits = [f"{minutes} min" if minutes else None, card_area(rec.get("area"))]
+        card["summary"] = " · ".join(b for b in bits if b) or None
+    return card
 
 
 def join_names(names):
@@ -247,7 +384,7 @@ def join_names(names):
     return ", ".join(names[:-1]) + " and " + names[-1]
 
 
-def strip(status, link, conn, names, now):
+def strip(status, link, conn, names, now, marker=None):
     state = status.get("state")
     battery = status.get("battery") if isinstance(status.get("battery"), int) else None
     error = status.get("error_code") or 0
@@ -297,6 +434,29 @@ def strip(status, link, conn, names, now):
         r.update(ui="error", t="Needs help", sub=HINTS.get(error, HINT_DEFAULT),
                  ico="warn", tone="bad", pill=["bad", "warn", ERRORS.get(error, "Error")],
                  disabled="Robot needs help first", ctl=["home"])
+        if marker is not None:
+            from . import history
+
+            room, why = marker.get("room"), history.reason(error)
+            if stuck(error):
+                r["t"] = (f"Stuck in {room}" if room else "Stuck, see the map" if marker.get("outside")
+                          else "Stuck")
+            elif why:
+                r["t"] = f"Needs help in {room}: {why}" if room else f"Needs help: {why}"
+            elif room:
+                r["t"] = f"Needs help in {room}"
+            # Each fact once (UX): the battery is in its pill, the title names the
+            # trouble (no state pill then), the fix goes in the red note.
+            if stuck(error) or why:
+                r.pop("pill", None)
+            bits = [f"Since {marker['since']}" if marker.get("since") else None,
+                    "Finding where it stopped…" if not marker.get("current") and link != "unreachable" else None]
+            r["sub"] = " · ".join(b for b in bits if b)
+            marker["stuck"] = stuck(error)
+            r["marker"] = marker
+        r["note"] = (NOTE_STUCK if stuck(error)
+                     else f"{HINTS[error]}, then press the robot's power button to carry on, or tap Send home."
+                     if error in HINTS else "Check the robot, then press its power button to carry on, or tap Send home.")
     elif state in RETURNING:
         r.update(ui="returning", t="Going back to the dock", sub="On its way", ico="home", tone="busy",
                  ctl=["pause"])

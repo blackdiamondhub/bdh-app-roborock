@@ -6,10 +6,13 @@
   var root = document.getElementById('rr');
   if (!root) return;
   var URLS = {state: root.dataset.stateUrl, map: root.dataset.mapUrl, command: root.dataset.commandUrl,
-              settings: root.dataset.settingsUrl};
+              settings: root.dataset.settingsUrl, seen: root.dataset.seenUrl};
   var ADMIN = root.dataset.admin === '1';
+  var SHOW = root.dataset.show || '';
   var CSRF = (document.querySelector('[name=csrfmiddlewaretoken]') || {}).value || '';
   var phoneMQ = matchMedia('(max-width:700px)');
+  // The overlay and the phone: while the robot needs help, the map moves up under the header.
+  var narrowMQ = matchMedia('(max-width:1100px)');
   var POLL = 3000;
 
   function esc(s) {
@@ -25,6 +28,7 @@
     pause: I('<path d="M9 5v14M15 5v14"/>'),
     play: I('<path d="M7 4.5l12 7.5-12 7.5z"/>'),
     check: I('<path d="M5 12.5l4.5 4.5L19 7.5"/>'),
+    cross: I('<path d="M6 6l12 12M18 6L6 18"/>'),
     warn: I('<path d="M12 3.5l9.5 16.5h-19z"/><path d="M12 10v4.5M12 17.5v.01"/>'),
     info: I('<circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7.5v.01"/>'),
     clock: I('<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3.5 2"/>'),
@@ -196,6 +200,12 @@
       MAP.gen === S.gen && MAP.gen === drawnGen && S.rooms_ok);
   }
   function tappable() { return tapOK() && !roomsLocked(); }
+  // The marker is "where it is now" only on the drawing the state vouched for:
+  // while a newer drawing is on its way, the old one shows the hollow last-known ring.
+  function markerNow() {
+    var mk = (S.robot || {}).marker;
+    return !!(mk && mk.current && drawnMap && !drawnMap.off && S.map && drawnMap.key === S.map.rev && drawnMap.gen === S.gen);
+  }
   function rectsOf(d) {   // "M x y h w v h h-w z" ... -> [[x, y, w, h]]
     var out = [], re = /M(-?[\d.]+) (-?[\d.]+)h(-?[\d.]+)v(-?[\d.]+)h-?[\d.]+z/g, m;
     while ((m = re.exec(d || ''))) out.push([+m[1], +m[2], +m[3], +m[4]]);
@@ -253,6 +263,11 @@
     // On the dock the robot is drawn on the dock: its last map position is
     // wherever it stopped before it docked.
     var at = r.docked && M.dock ? M.dock : M.robot, rq = at && !r.docked ? rp(at[0], at[1]) : null, rr = 13 * 1.5 / s;
+    // Stuck or needing help: a red marker where it stopped (UX: 32 px core on
+    // the wall, 26 px on the phone). It blinks only when the drawing is newer
+    // than the error; otherwise it is the hollow "Last known position" ring.
+    var mk = r.marker || null, mr = phoneMQ.matches ? 13 : 16, mkNow = markerNow();
+    if (mk && M.robot) { at = M.robot; rq = rp(at[0], at[1]); rr = (mr + 2) / s; }
     // Labels stay upright and never overlap: rooms before areas, bigger
     // first; one that would collide yields (its room still matches its chip
     // by colour). A label under the robot moves just below it. An unmatched
@@ -295,7 +310,15 @@
     if (dq) {
       h += '<g class="dock" pointer-events="none" transform="translate(' + dq[0] + ' ' + dq[1] + ') scale(' + k + ')"><rect x="-9" y="-5.5" width="18" height="11" rx="3" fill="#0B0D10" stroke="#fff" stroke-width="1.8"/></g>';
     }
-    if (at) {
+    if (at && mk && M.robot) {
+      var mp = rp(at[0], at[1]), u = 1 / s;   // marker units are screen px
+      h += '<g class="stuck ' + (mkNow ? 'current' : 'lastknown') + '" pointer-events="none" data-r="' + mr + '" transform="translate(' + mp[0] + ' ' + mp[1] + ') scale(' + u + ')">' +
+        (mkNow
+          ? '<circle class="pulse" r="' + mr + '"/><circle class="edge-d" r="' + (mr + 2) + '"/><circle class="edge-w" r="' + mr + '"/><circle class="core" r="' + (mr - 3) + '"/>' +
+            '<text class="bang" y="' + (mr * 0.36) + '" style="font-size:' + Math.round(mr * 1.15) + 'px">!</text>'
+          : '<circle class="ring-d" r="' + (mr - 1.5) + '"/><circle class="hollow" r="' + (mr - 1.5) + '"/>' +
+            '<text class="bang hollow" y="' + (mr * 0.36) + '" style="font-size:' + Math.round(mr * 1.05) + 'px">!</text>') + '</g>';
+    } else if (at) {
       var p = r.docked && dq ? [dq[0], dq[1] - 14.5 * k] : rp(at[0], at[1]);
       h += '<g class="robot" pointer-events="none" transform="translate(' + p[0] + ' ' + p[1] + ') scale(' + k + ')">' +
         (r.tone === 'bad' ? '<circle r="13" fill="#b91c1c" opacity=".35"/>' : '') +
@@ -417,7 +440,7 @@
     if (!S.rooms_ok && S.link !== 'unreachable' && !r.dockbusy && !r.disabled && !S.job) h += '<div class="rr-note">' + IC.mapoff + '<div>' +
       (S.rooms_off === 'floors' ? 'This robot has more than one saved floor, so choosing rooms is off. “Whole home” still works.'
                                 : 'The hub can\'t check the robot\'s rooms right now. Choosing rooms is off until it can; “Whole home” still works.') + '</div></div>';
-    if (S.state === 'error') h += '<div class="rr-note bad">' + IC.warn + '<div>Once the robot is free, press its power button to carry on, or tap Send home.</div></div>';
+    if (S.state === 'error') h += '<div class="rr-note bad">' + IC.warn + '<div>' + esc(r.note || 'Once the robot is free, press its power button to carry on, or tap Send home.') + '</div></div>';
     return h;
   }
 
@@ -471,9 +494,9 @@
       '<span class="lbl">' + esc(hl.dis || hl.lbl) + '</span><span class="sub">' + esc(hl.sub || '') + '</span></button></div>';
     return h + '</section>';
   }
-  function mapCard() {
+  function mapCard(top) {
     var r = S.robot || {}, drawn = mapDrawn();
-    var h = '<section class="rr-card rr-mapcard' + (drawn && land() ? ' land' : '') + '"><div class="rr-maphd"><span class="floor">Map</span><span class="grow"></span>' +
+    var h = '<section class="rr-card rr-mapcard' + (top ? ' top' : '') + (drawn && land() ? ' land' : '') + '" id="map"><div class="rr-maphd"><span class="floor">Map</span><span class="grow"></span>' +
       (drawn && tappable() ? '<span class="hint">' + (phoneMQ.matches ? 'Tap rooms to choose' : 'Tap rooms on the map too') + '</span>' : '') +
       (drawn ? '<button type="button" class="rr-rotbtn" data-rotate aria-label="Rotate map a quarter turn" title="Rotate map">' + IC.rotate + '<span>Rotate</span></button>' : '') +
       '</div>';
@@ -487,10 +510,15 @@
     }
     var stale = S.map.stale || r.stale, un = unmatched();
     var areas = !un && drawnMap.rooms.some(function (room) { return room.kind === 'area'; });
+    var mk = r.marker, legendRobot = mk && drawnMap.robot
+      ? (markerNow()
+        ? '<span class="lg-stuck"><svg viewBox="0 0 20 20"><circle cx="10" cy="10" r="8.5" fill="#dc2626" stroke="#fff" stroke-width="2"/></svg>' + (mk.stuck === false ? 'Stopped here' : 'Stuck here') + '</span>'
+        : '<span class="lg-last"><svg viewBox="0 0 20 20"><circle cx="10" cy="10" r="7.5" fill="none" stroke="#dc2626" stroke-width="3"/></svg>Last known position</span>')
+      : '<span><svg viewBox="0 0 20 20"><circle cx="10" cy="10" r="7" fill="#fff" stroke="#0B0D10" stroke-width="1.5"/></svg>Robot</span>';
     h += (un ? '<div class="rr-note small rr-mapnote">' + IC.info + '<div>This map doesn\'t match the robot\'s rooms right now, so it can\'t be tapped. Choose rooms from the list.</div></div>' : '') +
       '<div class="rr-mapwrap">' + mapSvg() +
       (stale ? '<div class="rr-mapstale">' + IC.clock + 'Map from ' + esc(S.map.at) + (r.unreach || S.reauth ? ' · Not updating' : '') + '</div>' : '') + '</div>' +
-      '<div class="rr-legend"><span><svg viewBox="0 0 20 20"><circle cx="10" cy="10" r="7" fill="#fff" stroke="#0B0D10" stroke-width="1.5"/></svg>Robot</span>' +
+      '<div class="rr-legend">' + legendRobot +
       '<span><svg viewBox="0 0 20 20"><rect x="3" y="5.5" width="14" height="9" rx="2.5" fill="#0B0D10" stroke="#fff" stroke-width="1.6"/></svg>Dock</span>' +
       (areas ? '<span><svg viewBox="0 0 20 20"><defs><pattern id="lg-h" width="5" height="5" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="5" height="5" fill="#3a404a"/><rect width="1.4" height="5" fill="#5d6675"/></pattern></defs><rect x="2" y="2" width="16" height="16" rx="3" fill="url(#lg-h)"/></svg>Not a room</span>' : '') +
       '</div><div class="rr-sr" aria-live="polite" id="rot-live"></div></section>';
@@ -518,11 +546,30 @@
     }
     return '<div class="rr-center"><section class="rr-card">' + h + '</section></div>';
   }
+  /* ── the last clean ── */
+  function lastCard() {
+    var L = S.last;
+    if (!L) return '';
+    var head;
+    if (L.verdict === 'completed') head = '<span class="v ok">' + IC.check + 'Completed</span>';
+    else if (L.verdict === 'failed') head = '<span class="v bad">' + IC.cross + (L.reason ? 'Didn\'t finish: ' + esc(L.reason) : 'Didn\'t finish') + '</span>';
+    else head = '<span class="v slate">' + IC.info + 'Stopped early</span>';
+    var line2 = L.rooms ? esc(L.rooms) + (L.stop ? ' · ' + esc(L.stop) : '') : esc(L.summary || '');
+    return '<section class="rr-card rr-last' + (L.verdict === 'failed' ? ' failed' : '') + '" id="last"><div class="rr-lbody"><h2>Last clean</h2>' +
+      '<div class="rr-l1">' + head + '<span class="when"><span class="dot">· </span>' + esc(L.day) + ' ' + esc(L.span) + '</span></div>' +
+      (line2 ? '<div class="rr-l2">' + line2 + '</div>' : '') + '</div>' +
+      (L.seen ? '<button type="button" class="rr-btn rr-seen" data-seen>Mark as seen</button>' : '') + '</section>';
+  }
   function view() {
     if (S.state === 'signedout' || S.state === 'notready') return fullNote();
     if (S.state === 'connecting') return connecting();
-    return '<div class="rr-pg rr-cleanpg' + (!S.job ? ' has-dockbar' : '') + '">' + statusStrip() + notes() +
-      '<div class="rr-row' + (mapDrawn() && land() ? ' land' : '') + '">' + coreCard() + mapCard() + '</div></div>';
+    var pg = '<div class="rr-pg rr-cleanpg' + (!S.job ? ' has-dockbar' : '') + '">';
+    // Phone and overlay: while it needs help, the red note and then the map (and its marker) sit right under the header.
+    if (S.state === 'error' && narrowMQ.matches) {
+      return pg + statusStrip() + notes() + mapCard(true) + '<div class="rr-row"><div class="rr-col">' + lastCard() + coreCard() + '</div></div></div>';
+    }
+    return pg + statusStrip() + notes() +
+      '<div class="rr-row' + (mapDrawn() && land() ? ' land' : '') + '"><div class="rr-col">' + lastCard() + coreCard() + '</div>' + mapCard() + '</div></div>';
   }
 
   /* ── render & wire ── */
@@ -530,7 +577,7 @@
     if (!S) return;
     pruneSel();
     syncRot();
-    var sig = JSON.stringify([S, mapKey, !!MAP, phoneMQ.matches, rot]);
+    var sig = JSON.stringify([S, mapKey, !!MAP, phoneMQ.matches, narrowMQ.matches, rot]);
     if (!force && sig === signature) return;
     // Never rebuild under a finger: replacing the button would cancel the hold.
     if (holding || document.querySelector('.bdh-hold[data-hold="holding"],.bdh-hold[data-hold="pending"]')) return;
@@ -544,6 +591,17 @@
     if (main.firstElementChild) main.firstElementChild.scrollTop = scroll;
     wire();
     fitMap();
+    showOnce();
+  }
+  // Opened from the phone push (?show=last): bring the stuck map, or else the
+  // Last clean card, into view once.
+  var shown = SHOW !== 'last';
+  function showOnce() {
+    if (shown) return;
+    var target = S.state === 'error' ? document.getElementById('map') : document.getElementById('last');
+    if (!target) { if (S.state !== 'connecting') shown = true; return; }
+    shown = true;
+    try { target.scrollIntoView({block: 'start'}); } catch (e) { target.scrollIntoView(); }
   }
   function toggle(seg) {
     if (roomsLocked()) {
@@ -636,6 +694,17 @@
         }).then(function () { b.disabled = false; poll(true); });
       });
     });
+    var sb = document.querySelector('[data-seen]');
+    if (sb) sb.addEventListener('click', function () {
+      sb.disabled = true;
+      fetch(URLS.seen, {method: 'POST', credentials: 'same-origin', headers: {'Content-Type': 'application/json', 'X-CSRFToken': CSRF}, body: '{}'})
+        .then(function (r) { return r.json().catch(function () { return {}; }); }, function () { return {}; })
+        .then(function (j) {
+          if (!j.ok && j.reason === 'busy') toast('The robot is busy. Try again once it\'s back on the dock.', 'info');
+          else if (!j.ok && j.ok !== false) toast('Couldn\'t reach the hub. Try again.', 'error');
+          poll(true);
+        });
+    });
     var hb = document.getElementById('clean-hold');
     // Bound even while disabled: choosing a room enables it without a re-render.
     if (hb && window.bdh.hold) {
@@ -694,9 +763,11 @@
     });
   }
   document.addEventListener('visibilitychange', function () { if (!document.hidden) poll(true); });
-  var lastPhone = phoneMQ.matches;
+  var lastPhone = phoneMQ.matches, lastNarrow = narrowMQ.matches;
   window.addEventListener('resize', function () {
-    if (phoneMQ.matches !== lastPhone) { lastPhone = phoneMQ.matches; render(true); return; }
+    if (phoneMQ.matches !== lastPhone || narrowMQ.matches !== lastNarrow) {
+      lastPhone = phoneMQ.matches; lastNarrow = narrowMQ.matches; render(true); return;
+    }
     fitMap();
   });
   try { S = JSON.parse(document.getElementById('rr-initial').textContent); } catch (e) { S = null; }

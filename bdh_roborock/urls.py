@@ -7,6 +7,7 @@ urlpatterns = [
     path("api/state", views.state, name="roborock_state"),
     path("api/map", views.map_data, name="roborock_map"),
     path("api/command", views.command, name="roborock_command"),
+    path("api/seen", views.seen, name="roborock_seen"),
     path("settings/", views.settings_page, name="roborock_settings"),
     path("settings/state", views.settings_state, name="roborock_settings_state"),
     path("settings/send", views.signin_send, name="roborock_signin_send"),

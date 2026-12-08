@@ -162,6 +162,9 @@ def clear_home_data():
     Used when a sign-in hasn't settled on a robot yet: nothing from the old
     account may stay usable meanwhile.
     """
+    from . import history
+
+    history.forget()
     with _lock:
         secrets.delete(S_HOME, app=APP_ID)
         try:
@@ -173,7 +176,10 @@ def clear_home_data():
 
 
 def wipe_all():
-    """Sign-out / unlink: forget every credential, key and cached fact."""
+    """Sign-out / unlink: forget every credential, key and cached fact (and cancel the wakes)."""
+    from . import history
+
+    history.forget()
     with _lock:
         for name in ALL_SECRETS:
             secrets.delete(name, app=APP_ID)

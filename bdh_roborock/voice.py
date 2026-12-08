@@ -403,6 +403,21 @@ def _first_lower(text):
     return text[:1].lower() + text[1:]
 
 
+def _stuck_room(conn, current):
+    """The room it stopped in, only from a drawing proved current (as the page's marker)."""
+    try:
+        snap, binding = conn.map_snapshot(), conn.binding
+        if binding is None or not ui.is_bound(conn, binding):
+            return None
+        view = conn.map_view(snap)
+        names = {r["seg"]: r["name"] for r in ui.rooms(conn, view, dict(binding.mapping),
+                                                         ui.names_for(conn.room_names, binding))}
+        mark = ui.marker(conn, snap, view, binding, current, names, "live")
+        return mark.get("room") if mark else None
+    except Exception:  # noqa: BLE001 - the plain answer still works
+        return None
+
+
 def status(args):
     call = _Call()
     conn = call.conn
@@ -424,7 +439,11 @@ def status(args):
     tail = f", battery {battery} percent." if isinstance(battery, int) else "."
     error = current.get("error_code")
     if error or state in ui.ERROR:
-        say = f"The robot needs help: {_first_lower(ui.ERRORS.get(error, 'it has an error'))}."
+        room = _stuck_room(conn, current)
+        if ui.stuck(error):
+            say = f"The robot is stuck in {room}." if room else "The robot is stuck."
+        else:
+            say = f"The robot needs help: {_first_lower(ui.ERRORS.get(error, 'it has an error'))}."
     elif state in ui.OFFLINE:
         say = "I can't reach the robot right now."
     elif state in ui.CLEANING:

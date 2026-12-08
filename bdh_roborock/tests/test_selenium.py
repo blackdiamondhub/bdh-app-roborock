@@ -162,12 +162,12 @@ class ScreenTests(StaticLiveServerTestCase):
             raise AssertionError(f"timed out waiting for {what}; page says:\n"
                                  f"{d.find_element('tag name', 'body').text[:2000]}\nconsole: {logs}") from None
 
-    def screens(self, name, url, root, expect, ready=None, scroll=None):
-        """Load ``url`` at both sizes, wait for ``expect`` text, check and keep a shot.
+    def screens(self, name, url, root, expect, ready=None, scroll=None, sizes=SIZES):
+        """Load ``url`` at each size, wait for ``expect`` text, check and keep a shot.
 
         ``scroll``: a selector to bring into view before the phone-size shot.
         """
-        for width, height in SIZES:
+        for width, height in sizes:
             self.size(width, height)
             self.driver.get(self.live_server_url + url)
             self.until(lambda d: expect.lower() in self.css(root).text.lower(), f"{expect!r} on {name}")
@@ -195,10 +195,10 @@ class ScreenTests(StaticLiveServerTestCase):
                 pathlib.Path(SHOTS).mkdir(parents=True, exist_ok=True)
                 self.driver.save_screenshot(str(pathlib.Path(SHOTS) / f"{name}-{width}.png"))
 
-    def app(self, name, conn, expect, ready=None, scroll=None):
+    def app(self, name, conn, expect, ready=None, scroll=None, sizes=SIZES):
         if conn is not None:
             connection.set_manager(conn)
-        self.screens(name, reverse("roborock_index"), "#rr", expect, ready, scroll)
+        self.screens(name, reverse("roborock_index"), "#rr", expect, ready, scroll, sizes)
 
     def settings(self, name, expect):
         self.screens(name, reverse("roborock_settings"), "#rrs", expect)
@@ -223,7 +223,7 @@ class ScreenTests(StaticLiveServerTestCase):
         self.app("returning", scene(status=status(6, 60, in_cleaning=2), job=job([16, 17], seen=[16], now=17)),
                  "going back")
         self.app("dockbusy", scene(status=status(22, 90)), "emptying")
-        self.app("error", scene(status=status(12, 55, error_code=8, in_cleaning=2), job=job([19], now=19)),
+        self.app("error", scene(status=status(12, 55, error_code=5, in_cleaning=2), job=job([19], now=19)),
                  "needs help")
         now = time.time()
         self.app("stale", scene(status_at=now - 40, map_at=now - 60), "checking")
@@ -265,7 +265,7 @@ class ScreenTests(StaticLiveServerTestCase):
         self.app("night-docked", scene(), "docked", ready=drawn)
         self.app("night-cleaning", scene(status=status(5, 81, in_cleaning=2, clean_time=780, clean_area=21_400_000),
                                          job=job([16, 18, 19], seen=[16], now=18)), "cleaning", ready=drawn)
-        self.app("night-error", scene(status=status(12, 55, error_code=8, in_cleaning=2), job=job([19], now=19)),
+        self.app("night-error", scene(status=status(12, 55, error_code=5, in_cleaning=2), job=job([19], now=19)),
                  "needs help", ready=drawn)
         self.app("night-map-unavailable", scene(map_raw=None, map_index=None, map_at=None), "map unavailable",
                  ready=dark)
@@ -1187,6 +1187,173 @@ class ScreenTests(StaticLiveServerTestCase):
                                          f"labels overlap: {where}")
         self.assertTrue(wrapped, "a label too wide for its room wraps somewhere")
 
+    # ---- 0.3: stuck marker and the last clean (issue #11) ------------------------
+
+    WALL_OVERLAY_PHONE = ((1920, 1080), (1098, 618), (390, 844))
+
+    def stuck_scene(self, current=True, error=8, **extra):
+        """In error since 5 min ago; the drawing was asked for after (current) or before it began."""
+        import dataclasses
+        from types import SimpleNamespace
+
+        start = time.time() - 300
+        conn = scene(status=status(12, 62, error_code=error, in_cleaning=1), job=None, **extra)
+        conn.watcher = SimpleNamespace(episode={"start": start, "error": error})
+        conn._map = dataclasses.replace(conn._map, asked=start + (5 if current else -5), made=conn.binding.add_time)
+        return conn
+
+    MARKER = """
+        const g = document.querySelector('svg.rr-map g.stuck');
+        if (!g) return null;
+        const d = el => el ? Math.round(el.getBoundingClientRect().width * 10) / 10 : null;
+        const anim = el => el ? getComputedStyle(el).animationName : null;
+        const map = document.getElementById('map'), core = document.querySelector('.rr-col');
+        return {cls: g.getAttribute('class'), edge: d(g.querySelector('.edge-w')), hollow: d(g.querySelector('.hollow')),
+                pulse: anim(g.querySelector('.pulse')), core: anim(g.querySelector('.core')),
+                legend: [...document.querySelectorAll('.rr-legend span')].map(s => s.textContent.trim()),
+                mapAbove: !!(map && core && map.getBoundingClientRect().top < core.getBoundingClientRect().top),
+                noteAbove: (() => { const n = document.querySelector('.rr-note.bad');
+                  return !!(n && map && n.getBoundingClientRect().bottom <= map.getBoundingClientRect().top); })(),
+                note: (document.querySelector('.rr-note.bad') || {}).textContent || '',
+                pills: [...document.querySelectorAll('.rr-stitle .rr-pill')].map(s => s.textContent.trim()),
+                facts: (document.querySelector('.rr-strip .rr-facts') || {}).textContent || ''};"""
+
+    def test_stuck_marker_screens(self):
+        fakes.seed_account()
+        drawn = "return !!document.querySelector('svg.rr-map g.stuck')"
+        here = fakes.ROOM_NAMES["9003"]          # the synthetic robot is drawn in segment 18
+        self.app("stuck", self.stuck_scene(), "stuck in " + here, ready=drawn, sizes=self.WALL_OVERLAY_PHONE)
+        for width, height in self.WALL_OVERLAY_PHONE:
+            self.size(width, height)
+            self.driver.get(self.live_server_url + reverse("roborock_index"))
+            self.until(lambda d: d.execute_script(drawn), f"marker @{width}")
+            m = self.driver.execute_script(self.MARKER)
+            self.assertIn("current", m["cls"], width)
+            self.assertAlmostEqual(m["edge"], 26 if width < 600 else 32, delta=1, msg=f"marker size @{width}")
+            self.assertEqual((m["pulse"], m["core"]), ("rr-pulse", "rr-core"), f"animated @{width}")
+            self.assertIn("Stuck here", m["legend"])
+            self.assertEqual(m["mapAbove"], width <= 1100, f"the map sits high @{width}")
+            self.assertTrue(m["noteAbove"], f"header, then the red note, then the map @{width}")
+            self.assertTrue(m["note"].startswith("Once the robot is free"), m["note"])
+            self.assertEqual(m["pills"], [], "the title says Stuck: no state pill")
+            self.assertNotIn("battery", m["facts"].lower(), "the battery is in its own pill")
+        # Last known: the drawing was asked for before the error began.
+        self.app("stuck-lastknown", self.stuck_scene(current=False), "finding where it stopped", ready=drawn,
+                 sizes=self.WALL_OVERLAY_PHONE)
+        m = self.driver.execute_script(self.MARKER)
+        self.assertIn("lastknown", m["cls"])
+        self.assertIn("Last known position", m["legend"])
+        self.assertNotIn("stuck in", self.css("#rr").text.lower(), "no room named from an old drawing")
+        # Another error: "Needs help: <reason>", same marker.
+        self.app("needshelp", self.stuck_scene(error=5), "needs help in " + here, ready=drawn,
+                 sizes=self.WALL_OVERLAY_PHONE)
+        m = self.driver.execute_script(self.MARKER)
+        self.assertIn("Stopped here", m["legend"])
+        self.assertTrue(m["note"].startswith("Clear hair or string from the main brush, then press"), m["note"])
+        self.assertEqual(m["pills"], [])
+        self.assertNotIn("main brush", m["facts"].lower(), "the fix hint is in the note, not the facts")
+        # Reduced motion: no animation, a static ring.
+        self.driver.execute_cdp_cmd("Emulation.setEmulatedMedia",
+                                    {"features": [{"name": "prefers-reduced-motion", "value": "reduce"}]})
+        self.addCleanup(self.driver.execute_cdp_cmd, "Emulation.setEmulatedMedia", {"features": []})
+        self.app("stuck-reduced", self.stuck_scene(), "stuck in " + here, ready=drawn, sizes=self.WALL_OVERLAY_PHONE)
+        m = self.driver.execute_script(self.MARKER)
+        self.assertEqual((m["pulse"], m["core"]), ("none", "none"), "reduced motion stops both animations")
+        self.driver.execute_cdp_cmd("Emulation.setEmulatedMedia", {"features": []})
+        # Night.
+        self.night()
+        dark = "return document.body.classList.contains('theme-night') && " + drawn[7:]
+        self.app("night-stuck", self.stuck_scene(), "stuck in " + here, ready=dark, sizes=self.WALL_OVERLAY_PHONE)
+        self.assertEqual(self.driver.execute_script(self.MARKER)["pulse"], "rr-pulse-night")
+        self.assertNoProblems()
+
+    HOLD_MAP = """
+        if (!window.__rrHeld) {
+          const real = window.fetch;
+          window.__rrHeld = []; window.__rrHold = true;
+          window.fetch = function (u, o) {
+            if (window.__rrHold && String(u).indexOf('/api/map') >= 0)
+              return new Promise(res => window.__rrHeld.push(() => res(real(u, o))));
+            return real(u, o);
+          };
+        }"""
+
+    def test_a_new_error_drawing_on_its_way_never_marks_the_old_one_stuck_here(self):
+        fakes.seed_account()
+        marker = "const g = document.querySelector('svg.rr-map g.stuck'); return g && g.getAttribute('class');"
+        self.size(1920, 1080)
+        connection.set_manager(self.stuck_scene(current=False))
+        self.driver.get(self.live_server_url + reverse("roborock_index"))
+        self.until(lambda d: "lastknown" in (d.execute_script(marker) or ""), "the last-known marker")
+        self.driver.execute_script(self.HOLD_MAP)
+        # The robot reports a fresh drawing made after the error (other bytes, so a new key).
+        connection.set_manager(self.stuck_scene(map_raw=fakes.ten_r_like(robot=(80, 10))))
+        self.until(lambda d: d.execute_script("return window.__rrHeld.length > 0"), "the new map request")
+        self.until(lambda d: "stuck in" in self.css("#rr").text.lower(), "the new state")
+        time.sleep(0.5)
+        self.assertIn("lastknown", self.driver.execute_script(marker), "old drawing, new state: not 'Stuck here'")
+        self.assertNotIn("Stuck here", self.css(".rr-legend").text)
+        self.driver.execute_script("window.__rrHold = false; window.__rrHeld.forEach(f => f());")
+        self.until(lambda d: "current" in (d.execute_script(marker) or ""), "the current marker on the new drawing")
+        self.assertIn("Stuck here", self.css(".rr-legend").text)
+
+    def save_last(self, verdict="failed", acked=False):
+        from bdh_roborock import history
+
+        begin = int(time.time()) - 3 * 3600
+        error, complete, finish = {"failed": (8, 0, 34), "stopped": (0, 0, 60), "completed": (0, 1, 56)}[verdict]
+        rec = history.parse_record([{"begin": begin, "end": begin + 59 * 60, "duration": 3300, "area": 28_000_000,
+                                     "error": error, "complete": complete, "finish_reason": finish,
+                                     "start_type": 101, "map_flag": fakes.MAP_INDEX}])
+        robot = store.duid_hash(fakes.CANARY["duid"])
+        state = history._empty(robot)
+        history.apply(state, rec, {"segs": [16, 17, 18], "hid": fakes.HEADER_ID, "stop": 17})
+        if acked and state["failure"]:
+            state["failure"]["acked"] = True
+        history.save(state)
+        return robot
+
+    def last_scene(self, robot):
+        import dataclasses
+
+        from bdh_roborock import history
+
+        conn = scene()
+        conn._map = dataclasses.replace(conn._map, made=conn.binding.add_time)
+        conn.watcher = history.Watcher(robot, None, time.time)
+        return conn
+
+    def test_last_clean_card_and_mark_as_seen(self):
+        fakes.seed_account()
+        robot = self.save_last()
+        conn = self.last_scene(robot)
+        self.app("last-failed", conn, "didn't finish: stuck in", sizes=self.WALL_OVERLAY_PHONE, scroll="#last")
+        for verdict in ("completed", "stopped"):
+            robot = self.save_last(verdict)
+            self.app(f"last-{verdict}", self.last_scene(robot), {"completed": "completed", "stopped": "stopped early"}[verdict],
+                     scroll="#last")
+        self.night()
+        robot = self.save_last()
+        self.app("night-last-failed", self.last_scene(robot), "mark as seen", scroll="#last")
+        self.assertNoProblems()
+        # Mark as seen: one tap, the button goes and the hub tile goes back to normal.
+        from bdh_roborock import history, homepage
+
+        self.size(390, 844)
+        connection.set_manager(self.last_scene(robot))
+        self.driver.get(self.live_server_url + reverse("roborock_index") + "?show=last")
+        self.until(lambda d: d.execute_script("return !!document.querySelector('[data-seen]')"), "Mark as seen")
+        box = self.driver.execute_script("const b = document.querySelector('[data-seen]').getBoundingClientRect();"
+                                         "return [b.width, b.height, b.top, innerHeight];")
+        self.assertGreaterEqual(box[1], 48)
+        self.assertLess(box[2], box[3], "?show=last brings the card into view")
+        self.assertIn("didn't finish", homepage.status().text)
+        self.tap("[data-seen]")
+        self.until(lambda d: not d.execute_script("return !!document.querySelector('[data-seen]')"), "button gone")
+        self.assertTrue(history.peek(robot)["failure"]["acked"])
+        self.assertNotIn("didn't finish", homepage.status().text)
+        self.assertIn("didn't finish", self.css("#last").text.lower(), "the card still says what happened")
+
     def test_map_screens(self):
         """Shots for the UX review: 0° and 90°, a tap selection, an unnamed area, an unmatched map."""
         fakes.seed_account()
@@ -1337,6 +1504,8 @@ class NotReadyScreenTests(ScreenTests):
     test_the_chosen_room_has_a_white_ring_at_every_rotation = test_unnamed_room_chips_are_full_contrast = None
     test_reply_decoding = test_a_contradictory_reply_after_a_real_send_is_not_confirmed = None
     test_room_chips_fit_at_real_widths_including_the_voice_popup = None
+    test_stuck_marker_screens = test_last_clean_card_and_mark_as_seen = None
+    test_a_new_error_drawing_on_its_way_never_marks_the_old_one_stuck_here = None
 
 
 @tag("selenium")
@@ -1408,3 +1577,5 @@ class SettingsScreenTests(ScreenTests):
     test_the_chosen_room_has_a_white_ring_at_every_rotation = test_unnamed_room_chips_are_full_contrast = None
     test_reply_decoding = test_a_contradictory_reply_after_a_real_send_is_not_confirmed = None
     test_room_chips_fit_at_real_widths_including_the_voice_popup = None
+    test_stuck_marker_screens = test_last_clean_card_and_mark_as_seen = None
+    test_a_new_error_drawing_on_its_way_never_marks_the_old_one_stuck_here = None

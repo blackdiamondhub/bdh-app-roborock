@@ -33,6 +33,7 @@ READS = frozenset({
     "get_consumable",
     "get_clean_summary",
     "get_clean_record",
+    "get_clean_record_map",       # one past run's map (its rooms, where it stopped), over MQTT
     "get_multi_maps_list",
     "get_dust_collection_mode",
     "get_dust_collection_switch_status",

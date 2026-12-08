@@ -45,7 +45,7 @@ class RoleTests(fakes.Base, SimpleTestCase):
     a schedule) that forgets its admin gate fails here.
     """
 
-    GUEST_ROUTES = {"roborock_index", "roborock_state", "roborock_map", "roborock_command"}
+    GUEST_ROUTES = {"roborock_index", "roborock_state", "roborock_map", "roborock_command", "roborock_seen"}
 
     def call(self, view, method, user, body=None):
         factory = RequestFactory()
