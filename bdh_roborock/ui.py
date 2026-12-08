@@ -50,6 +50,7 @@ HINTS = {
     24: "Move it out of the no-go zone", 29: "Clean or replace the filter",
 }
 HINT_DEFAULT = "Check the robot, then press its power button"
+NOTE_STUCK = "Once the robot is free, press its power button to carry on, or tap Send home."
 
 
 def stuck(error):
@@ -262,7 +263,7 @@ def marker(conn, snap, view, binding, status, names, link):
     if not (status.get("error_code") or status.get("state") in ERROR):
         return None
     episode = conn.episode
-    current = bool(link != "unreachable" and episode is not None and view is not None and view.robot is not None
+    current = bool(link == "live" and episode is not None and view is not None and view.robot is not None
                    and snap.raw is not None and snap.asked is not None and snap.asked >= episode["start"]
                    and binding is not None and snap.index == binding.flag == connection.current_map(status)
                    and snap.made is not None and snap.made == binding.add_time)
@@ -444,15 +445,18 @@ def strip(status, link, conn, names, now, marker=None):
                 r["t"] = f"Needs help in {room}: {why}" if room else f"Needs help: {why}"
             elif room:
                 r["t"] = f"Needs help in {room}"
+            # Each fact once (UX): the battery is in its pill, the title names the
+            # trouble (no state pill then), the fix goes in the red note.
+            if stuck(error) or why:
+                r.pop("pill", None)
             bits = [f"Since {marker['since']}" if marker.get("since") else None,
-                    f"battery {battery}%" if battery is not None else None]
-            if any(bits):
-                r["facts2"] = r["sub"] if not stuck(error) else None
-                r["sub"] = " · ".join(b for b in bits if b)
-                r["sub"] = r["sub"][:1].upper() + r["sub"][1:]
-            if not marker.get("current") and link != "unreachable":
-                r["facts2"] = "Finding where it stopped…"
+                    "Finding where it stopped…" if not marker.get("current") and link != "unreachable" else None]
+            r["sub"] = " · ".join(b for b in bits if b)
+            marker["stuck"] = stuck(error)
             r["marker"] = marker
+        r["note"] = (NOTE_STUCK if stuck(error)
+                     else f"{HINTS[error]}, then press the robot's power button to carry on, or tap Send home."
+                     if error in HINTS else "Check the robot, then press its power button to carry on, or tap Send home.")
     elif state in RETURNING:
         r.update(ui="returning", t="Going back to the dock", sub="On its way", ico="home", tone="busy",
                  ctl=["pause"])

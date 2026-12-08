@@ -70,6 +70,8 @@ RECORD_WAIT = 20 * 60        # ...for this long
 RECORD_SLACK = 120           # robot clock vs hub clock when matching a run to its record
 RECONCILE_EVERY = 3600
 KEEP_IDS = 40
+MAX_WAKES = 24             # learned wakes plus any whose cancel is still failing
+MAX_CLAIMS = 8
 
 _lock = threading.RLock()
 
@@ -234,14 +236,22 @@ def _unlink():
 def load(robot):
     """The state for ``robot`` (a duid hash); a fresh one when missing, corrupt or another robot's.
 
-    Another robot's wakes are cancelled first: they would only wake the app for nothing.
+    Another robot's wakes are cancelled first: they would only wake the app for
+    nothing. Any whose cancel fails stay listed in the new state, to be retried.
     """
     with _lock:
         value = _read_raw()
         if value is not None and value.get("robot") != robot:
-            _cancel_all(value)
-            value = None
+            left = _cancel_all(value)
+            value = _empty(robot)
+            value["wakes"] = left[:MAX_WAKES]
         return value or _empty(robot)
+
+
+def claims_of(state):
+    """``{run id: "open" | "sent" | "uncertain"}``: the runs a push was claimed for."""
+    claim = state.get("claim") or {}
+    return {k: v for k, v in claim.items() if isinstance(k, str) and k.isdigit() and isinstance(v, str)}
 
 
 def save(state):
@@ -274,27 +284,41 @@ def peek(robot):
 
 
 def _cancel_all(value):
+    """Cancel every wake and hold ``value`` lists; returns the wake keys whose cancel failed."""
     from bdh_sdk import lifecycle
 
+    left = []
     for key in list(value.get("wakes") or []):
         try:
             lifecycle.cancel_wake(key)
         except Exception as err:  # noqa: BLE001
             _LOGGER.warning("Roborock: couldn't cancel wake %s: %s", key, type(err).__name__)
+            left.append(key)
     for key in ("run", "watch"):
         try:
             lifecycle.release(key)
         except Exception:  # noqa: BLE001
             pass
+    return left
 
 
 def forget():
-    """Sign-out, unlink or another robot: cancel every wake and hold, delete the file."""
+    """Sign-out, unlink or another robot: cancel every wake and hold, delete the file.
+
+    If a cancel fails, only those wake keys are kept (no robot, no runs), so
+    the next start cancels them instead of losing track of them.
+    """
     with _lock:
         value = _read_raw()
-        if value is not None:
-            _cancel_all(value)
+        left = _cancel_all(value) if value is not None else []
         _unlink()
+        if left:
+            tomb = _empty(None)
+            tomb["wakes"] = left[:MAX_WAKES]
+            try:
+                save(tomb)
+            except (OSError, ValueError):
+                pass
 
 
 def summary_of(rec, verdict, rmap=None):
@@ -482,12 +506,14 @@ class Watcher:
         self.state = load(robot)
         self.baseline = False         # a healthy sample seen in this process
         self.run = None               # {"first", "eligible", "live_error"}
-        self.ending = None            # a run over, waiting for its record: {"first", "eligible", "at", "next"}
+        self.endings = []             # runs over, each waiting for its own record: run + {"at", "next"}
+        self.recent = []              # (record, verdict) read in this process, for matching endings
         self.episode = None           # {"start", "error"} while the robot is in error
         self.hold_until = None
         self.watch_until = None
         self.caught_up = False
         self.catch_next = 0
+        self.catch_until = None       # an incomplete catch-up is retried until then
         self.reconciled_at = None
         self._pending = []            # hub calls on_status queued for the next tick
 
@@ -500,33 +526,37 @@ class Watcher:
                 self.episode = {"start": now, "error": status.get("error_code") or 0}
         else:
             self.episode = None
-        if self.run is None:
+        run = self.run
+        if run is None:
             if is_start(status):
                 self.run = {"first": int(now), "eligible": self.baseline, "live_error": False}
-                self.ending = None
                 self._pending.append(("run_start", None))
             elif is_healthy(status):
                 self.baseline = True
             return
         self._pending.append(("sample", None))
-        if error and not self.run["live_error"]:
-            self.run["live_error"] = True
-            self._pending.append(("live_error", (self.episode["start"], self.episode["error"])))
+        if error and not run["live_error"]:
+            run["live_error"] = True
+            # Tied to this run: a later run can't take its push.
+            self._pending.append(("live_error", (run, self.episode["start"], self.episode["error"])))
         if is_over(status):
-            ended = dict(self.run, at=now, next=now)
+            run.update(at=now, next=now)
+            self.endings.append(run)
             self.run = None
-            self.ending = ended
             self.baseline = True
-            self._pending.append(("run_end", None))
+            self._pending.append(("run_end", run))
 
     # -- the hub (worker thread) --
 
-    async def _hub(self, fn, *args, **kwargs):
+    async def _hub_ok(self, fn, *args, **kwargs):
         try:
-            return await asyncio.to_thread(fn, *args, **kwargs)
+            return True, await asyncio.to_thread(fn, *args, **kwargs)
         except Exception as err:  # noqa: BLE001 - the watch carries on without the hub
             _LOGGER.warning("Roborock: hub call %s failed: %s", getattr(fn, "__name__", "?"), type(err).__name__)
-            return None
+            return False, None
+
+    async def _hub(self, fn, *args, **kwargs):
+        return (await self._hub_ok(fn, *args, **kwargs))[1]
 
     def _at(self, ts):
         return datetime.datetime.fromtimestamp(ts, datetime.UTC)
@@ -534,8 +564,10 @@ class Watcher:
     def _save(self):
         try:
             save(self.state)
+            return True
         except (OSError, ValueError) as err:
             _LOGGER.warning("Roborock: couldn't save the run history: %s", type(err).__name__)
+            return False
 
     # -- one poll (loop thread) --
 
@@ -550,34 +582,59 @@ class Watcher:
                     await self._hub(self.lifecycle.release, "watch")
             elif what == "sample" and self.run is not None:
                 await self._run_hold(now)
-            elif what == "live_error" and self.ending is None and self.run is not None:
-                await self._push(self.run, "live", *arg)
+            elif what == "live_error":
+                await self._push(arg[0], "live", arg[1], arg[2])
+        for ending in list(self.endings):
+            await self._end_hold(ending, now)     # retried every poll until the broker takes it
         if not self.caught_up and now >= self.catch_next:
-            self.caught_up = await self.catch_up()
+            if self.catch_until is None:
+                self.catch_until = now + RECORD_WAIT
+            done = await self.catch_up()
+            self.caught_up = (done and not self._unrecorded(now)) or now >= self.catch_until
             self.catch_next = now + RECORD_EVERY
-        if self.ending is not None and now >= self.ending["next"]:
+        if self.endings and (self.recent or now >= min(e["next"] for e in self.endings)):
             await self._record_wait(now)
-        if self.run is None and self.ending is None:
+        if self.run is None and not self.endings:
             await self._watch(now)
         if self.reconciled_at is None or now - self.reconciled_at >= RECONCILE_EVERY:
             await self.reconcile(now)
 
+    def _unrecorded(self, now):
+        """A learned start has passed with no record from it yet: keep looking (bounded by the caller)."""
+        newest = max(self.state["seen"], default=0)
+        for minute in self.state["times"]:
+            for moment in occurrences(minute, now):
+                t = moment.timestamp()
+                if t + WATCH_AFTER <= now <= t + CHECK_WAKE + RECORD_WAIT and newest < t - PRE_WAKE:
+                    return True
+        return False
+
+    async def _hold(self, until, now, why):
+        """Move the run hold on to ``until``; never shortens it. False when the broker didn't take it."""
+        if until <= now or (self.hold_until is not None and until <= self.hold_until):
+            return True
+        ok, _ = await self._hub_ok(self.lifecycle.hold, "run", self._at(until), why)
+        if ok:
+            self.hold_until = until
+        return ok
+
     async def _run_hold(self, now, start=False):
-        first = (self.run or {}).get("first", now)
-        cap = first + RUN_HORIZON
-        if start:
+        cap = (self.run or {}).get("first", now) + RUN_HORIZON
+        if start or self.hold_until is None or self.hold_until <= now:
             until = min(now + HOLD_STEP, cap)
-        elif self.hold_until is not None and self.hold_until - now < HOLD_RENEW:
+        elif self.hold_until - now < HOLD_RENEW:
             until = min(self.hold_until + HOLD_STEP, cap)
         else:
             return
-        if until <= now or until == self.hold_until:
-            return
-        self.hold_until = until
-        await self._hub(self.lifecycle.hold, "run", self._at(until), "watching a clean")
+        await self._hold(until, now, "watching a clean")
+
+    async def _end_hold(self, ending, now):
+        """Keep the app up for the final record's wait, never past the run's own horizon."""
+        until = min(ending["at"] + RECORD_WAIT + RECORD_EVERY, ending["first"] + RUN_HORIZON)
+        await self._hold(until, now, "reading the last clean")
 
     async def _release_run(self):
-        if self.hold_until is not None:
+        if self.hold_until is not None and self.run is None and not self.endings:
             self.hold_until = None
             await self._hub(self.lifecycle.release, "run")
 
@@ -589,95 +646,134 @@ class Watcher:
         await self._hub(self.lifecycle.hold, "watch", self._at(window[1]), "a scheduled clean is due")
 
     async def reconcile(self, now):
-        """Arm the wakes for the learned starts; cancel any the state lists that aren't wanted."""
+        """Arm the wakes for the learned starts; cancel any the state lists that aren't wanted.
+
+        A wake whose cancel failed stays on the list and is tried again, so no
+        key is ever forgotten while it can still fire.
+        """
         self.reconciled_at = now
         plan = wake_plan(self.state["times"], now)
-        for key in set(self.state["wakes"]) - set(plan):
-            await self._hub(self.lifecycle.cancel_wake, key)
+        failed = []
+        for key in sorted(set(self.state["wakes"]) - set(plan)):
+            ok, _ = await self._hub_ok(self.lifecycle.cancel_wake, key)
+            if not ok:
+                failed.append(key)
         for key, at in sorted(plan.items()):
             await self._hub(self.lifecycle.wake_at, key, at, "check on a scheduled clean")
-        if sorted(plan) != self.state["wakes"]:
-            self.state["wakes"] = sorted(plan)
+        if failed:
+            self.reconciled_at = now - RECONCILE_EVERY + RECORD_EVERY    # try again soon
+        wakes = sorted(set(plan) | set(failed))[:MAX_WAKES]
+        if wakes != self.state["wakes"]:
+            self.state["wakes"] = wakes
             self._save()
 
-    async def catch_up(self, want=None):
-        """Read every run not seen yet, in time order. Returns False when the robot didn't answer.
-
-        ``want`` is a run's first-seen time: returns the record that covers it as
-        well (``(ok, record, verdict)``).
-        """
+    async def catch_up(self):
+        """Read every run not seen yet, in time order. False when it couldn't read them all."""
         try:
             ids = parse_summary(await self.reader.summary())
         except Exception as err:  # noqa: BLE001
             _LOGGER.info("Roborock: clean summary unavailable (%s)", type(err).__name__)
-            return (False, None, None) if want is not None else False
+            return False
         if not ids:
-            return (True, None, None) if want is not None else True
-        seen = set(self.state["seen"])
-        if not seen:
-            # First look at this robot: only its latest run counts; older ones are history.
-            self.state["seen"] = ids[:-1][-KEEP_IDS:]
-            seen = set(self.state["seen"])
-        newest_seen = max(seen) if seen else 0
-        unseen = [i for i in ids if i not in seen and i > newest_seen]
-        found = (None, None)
+            if not self.state["seen"]:
+                self.state["seen"] = [0]     # no history at all: every run from now on is new
+                self._save()
+            return True
         changed = False
-        for rid in unseen:
-            try:
-                rec = parse_record(await self.reader.record(rid))
-            except Exception as err:  # noqa: BLE001
-                _LOGGER.info("Roborock: clean record unavailable (%s)", type(err).__name__)
-                break
+        if not self.state["seen"]:
+            # First look at this robot: older runs are history (no card, no push),
+            # but their start types teach the schedule straight away.
+            older = ids[:-1]
+            since = self.clock() - LEARN_DAYS * 86400
+            for rid in older:
+                if rid < since:
+                    continue
+                rec = await self._read(rid)
+                if rec is None:
+                    return False
+                remember_run(self.state, rec)
+            self.state["seen"] = older[-KEEP_IDS:] or [0]
+            changed = True
+        seen = set(self.state["seen"])
+        newest_seen = max(seen)
+        complete = True
+        for rid in [i for i in ids if i not in seen and i > newest_seen]:
+            rec = await self._read(rid)
             if rec is None:
+                complete = False          # the rest wait, in order, for the next try
                 break
             rmap = None
-            if rid == unseen[-1] or judge(rec) == FAILED:
+            if rid == ids[-1] or judge(rec) == FAILED:
                 try:
                     rmap = parse_record_map(await self.reader.record_map(rid), self.parse_lock)
                 except Exception:  # noqa: BLE001 - the card falls back to time and area
                     rmap = None
             verdict = apply(self.state, rec, rmap)
             remember_run(self.state, rec)
+            self.recent = (self.recent + [(rec, verdict)])[-10:]
             changed = True
-            if want is not None and rec.begin - RECORD_SLACK <= want <= rec.end + RECORD_SLACK:
-                found = (rec, verdict)
         if changed:
             times = learn_times(self.state["runs"], self.clock())
             if times != self.state["times"]:
                 self.state["times"] = times
                 self.reconciled_at = None
             self._save()
-        return (True, *found) if want is not None else True
+        return complete
+
+    async def _read(self, rid):
+        try:
+            return parse_record(await self.reader.record(rid))
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.info("Roborock: clean record unavailable (%s)", type(err).__name__)
+            return None
+
+    def _match(self, ending):
+        """The record read for ``ending``'s run: the one it falls inside, else the nearest within slack."""
+        first, best = ending["first"], None
+        for item in self.recent:
+            rec = item[0]
+            end = max(rec.end, rec.begin)
+            if not rec.begin - RECORD_SLACK <= first <= end + RECORD_SLACK:
+                continue
+            gap = 0 if rec.begin <= first <= end else min(abs(first - rec.begin), abs(first - end))
+            if best is None or gap < best[0]:
+                best = (gap, item)
+        return best[1] if best else None
 
     async def _record_wait(self, now):
-        ending = self.ending
-        ok, rec, verdict = await self.catch_up(want=ending["first"])
-        if rec is not None:
-            self.ending = None
-            if verdict == FAILED:
-                await self._push(ending, "record", rec.end or int(now), rec.error)
-            await self._release_run()
-            return
-        if now - ending["at"] >= RECORD_WAIT:
-            _LOGGER.info("Roborock: no record for the last run after %d min", RECORD_WAIT // 60)
-            self.ending = None
-            await self._release_run()
-            return
-        ending["next"] = now + RECORD_EVERY
+        if any(now >= e["next"] for e in self.endings):
+            await self.catch_up()
+        for ending in list(self.endings):
+            found = self._match(ending)
+            if found is not None:
+                self.recent.remove(found)
+                self.endings.remove(ending)
+                rec, verdict = found
+                if verdict == FAILED:
+                    await self._push(ending, "record", rec.end or int(now), rec.error)
+            elif now - ending["at"] >= RECORD_WAIT:
+                _LOGGER.info("Roborock: no record for a run after %d min", RECORD_WAIT // 60)
+                self.endings.remove(ending)
+            elif now >= ending["next"]:
+                ending["next"] = now + RECORD_EVERY
+        await self._release_run()
 
     async def _push(self, run, kind, at, error):
-        """At most one push per watched run: the claim is saved before the hub is asked."""
+        """At most one push per watched run: the claim is on disk before the hub is asked."""
         if not run.get("eligible"):
             return
-        claim = self.state.get("claim")
-        if claim is not None and claim.get("run") == run["first"]:
+        key = str(run["first"])
+        claims = claims_of(self.state)
+        if key in claims:
             return
-        self.state["claim"] = {"run": run["first"], "state": "open"}
-        self._save()
+        self.state["claim"] = dict(list(claims.items())[-(MAX_CLAIMS - 1):] + [(key, "open")])
+        if not self._save():
+            self.state["claim"] = claims or None    # fail closed: no durable claim, no push
+            return
         title, body = push_text(kind, at, error)
         ok = await self._hub(self.notify.phone, title, body, key=f"run:{run['first']}",
                              priority="default", click=PUSH_CLICK)
-        self.state["claim"] = {"run": run["first"], "state": "sent" if ok else "uncertain"}
+        self.state["claim"] = {**claims_of(self.state), key: "sent" if ok else "uncertain"}
         self._save()
 
     # -- marking seen (request thread) --

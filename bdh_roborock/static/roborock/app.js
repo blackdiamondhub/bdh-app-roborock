@@ -200,6 +200,12 @@
       MAP.gen === S.gen && MAP.gen === drawnGen && S.rooms_ok);
   }
   function tappable() { return tapOK() && !roomsLocked(); }
+  // The marker is "where it is now" only on the drawing the state vouched for:
+  // while a newer drawing is on its way, the old one shows the hollow last-known ring.
+  function markerNow() {
+    var mk = (S.robot || {}).marker;
+    return !!(mk && mk.current && drawnMap && !drawnMap.off && S.map && drawnMap.key === S.map.rev && drawnMap.gen === S.gen);
+  }
   function rectsOf(d) {   // "M x y h w v h h-w z" ... -> [[x, y, w, h]]
     var out = [], re = /M(-?[\d.]+) (-?[\d.]+)h(-?[\d.]+)v(-?[\d.]+)h-?[\d.]+z/g, m;
     while ((m = re.exec(d || ''))) out.push([+m[1], +m[2], +m[3], +m[4]]);
@@ -260,7 +266,7 @@
     // Stuck or needing help: a red marker where it stopped (UX: 32 px core on
     // the wall, 26 px on the phone). It blinks only when the drawing is newer
     // than the error; otherwise it is the hollow "Last known position" ring.
-    var mk = r.marker || null, mr = phoneMQ.matches ? 13 : 16;
+    var mk = r.marker || null, mr = phoneMQ.matches ? 13 : 16, mkNow = markerNow();
     if (mk && M.robot) { at = M.robot; rq = rp(at[0], at[1]); rr = (mr + 2) / s; }
     // Labels stay upright and never overlap: rooms before areas, bigger
     // first; one that would collide yields (its room still matches its chip
@@ -306,8 +312,8 @@
     }
     if (at && mk && M.robot) {
       var mp = rp(at[0], at[1]), u = 1 / s;   // marker units are screen px
-      h += '<g class="stuck ' + (mk.current ? 'current' : 'lastknown') + '" pointer-events="none" data-r="' + mr + '" transform="translate(' + mp[0] + ' ' + mp[1] + ') scale(' + u + ')">' +
-        (mk.current
+      h += '<g class="stuck ' + (mkNow ? 'current' : 'lastknown') + '" pointer-events="none" data-r="' + mr + '" transform="translate(' + mp[0] + ' ' + mp[1] + ') scale(' + u + ')">' +
+        (mkNow
           ? '<circle class="pulse" r="' + mr + '"/><circle class="edge-d" r="' + (mr + 2) + '"/><circle class="edge-w" r="' + mr + '"/><circle class="core" r="' + (mr - 3) + '"/>' +
             '<text class="bang" y="' + (mr * 0.36) + '" style="font-size:' + Math.round(mr * 1.15) + 'px">!</text>'
           : '<circle class="ring-d" r="' + (mr - 1.5) + '"/><circle class="hollow" r="' + (mr - 1.5) + '"/>' +
@@ -434,7 +440,7 @@
     if (!S.rooms_ok && S.link !== 'unreachable' && !r.dockbusy && !r.disabled && !S.job) h += '<div class="rr-note">' + IC.mapoff + '<div>' +
       (S.rooms_off === 'floors' ? 'This robot has more than one saved floor, so choosing rooms is off. “Whole home” still works.'
                                 : 'The hub can\'t check the robot\'s rooms right now. Choosing rooms is off until it can; “Whole home” still works.') + '</div></div>';
-    if (S.state === 'error') h += '<div class="rr-note bad">' + IC.warn + '<div>Once the robot is free, press its power button to carry on, or tap Send home.</div></div>';
+    if (S.state === 'error') h += '<div class="rr-note bad">' + IC.warn + '<div>' + esc(r.note || 'Once the robot is free, press its power button to carry on, or tap Send home.') + '</div></div>';
     return h;
   }
 
@@ -505,8 +511,8 @@
     var stale = S.map.stale || r.stale, un = unmatched();
     var areas = !un && drawnMap.rooms.some(function (room) { return room.kind === 'area'; });
     var mk = r.marker, legendRobot = mk && drawnMap.robot
-      ? (mk.current
-        ? '<span class="lg-stuck"><svg viewBox="0 0 20 20"><circle cx="10" cy="10" r="8.5" fill="#dc2626" stroke="#fff" stroke-width="2"/></svg>Stuck here</span>'
+      ? (markerNow()
+        ? '<span class="lg-stuck"><svg viewBox="0 0 20 20"><circle cx="10" cy="10" r="8.5" fill="#dc2626" stroke="#fff" stroke-width="2"/></svg>' + (mk.stuck === false ? 'Stopped here' : 'Stuck here') + '</span>'
         : '<span class="lg-last"><svg viewBox="0 0 20 20"><circle cx="10" cy="10" r="7.5" fill="none" stroke="#dc2626" stroke-width="3"/></svg>Last known position</span>')
       : '<span><svg viewBox="0 0 20 20"><circle cx="10" cy="10" r="7" fill="#fff" stroke="#0B0D10" stroke-width="1.5"/></svg>Robot</span>';
     h += (un ? '<div class="rr-note small rr-mapnote">' + IC.info + '<div>This map doesn\'t match the robot\'s rooms right now, so it can\'t be tapped. Choose rooms from the list.</div></div>' : '') +
@@ -558,9 +564,9 @@
     if (S.state === 'signedout' || S.state === 'notready') return fullNote();
     if (S.state === 'connecting') return connecting();
     var pg = '<div class="rr-pg rr-cleanpg' + (!S.job ? ' has-dockbar' : '') + '">';
-    // Phone and overlay: while it needs help, the map (and its marker) sits right under the header.
+    // Phone and overlay: while it needs help, the red note and then the map (and its marker) sit right under the header.
     if (S.state === 'error' && narrowMQ.matches) {
-      return pg + statusStrip() + mapCard(true) + notes() + '<div class="rr-row"><div class="rr-col">' + lastCard() + coreCard() + '</div></div></div>';
+      return pg + statusStrip() + notes() + mapCard(true) + '<div class="rr-row"><div class="rr-col">' + lastCard() + coreCard() + '</div></div></div>';
     }
     return pg + statusStrip() + notes() +
       '<div class="rr-row' + (mapDrawn() && land() ? ' land' : '') + '"><div class="rr-col">' + lastCard() + coreCard() + '</div>' + mapCard() + '</div></div>';

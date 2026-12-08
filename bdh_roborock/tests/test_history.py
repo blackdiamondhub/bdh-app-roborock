@@ -49,6 +49,7 @@ class Reader:
         self.maps = {}
         self.listed = None      # ids get_clean_summary returns (None = all of self.records)
         self.down = False
+        self.missing = set()    # ids whose body isn't readable yet (a timeout, or not written)
         self.calls = []
 
     async def summary(self):
@@ -60,7 +61,7 @@ class Reader:
 
     async def record(self, rid):
         self.calls.append(("record", rid))
-        if self.down:
+        if self.down or rid in self.missing:
             raise OSError("down")
         return [dict(self.records[rid])]
 
@@ -208,6 +209,11 @@ class ReaderTests(fakes.Base, SimpleTestCase):
         reader = connection._Reader(conn)
         conn.call(reader.record_map(1234), 5)
         self.assertIn("get_clean_record_map", channel.mqtt)
+        sent = [p for m, p in channel.map_rpc_channel.params + channel.rpc_channel.params
+                if m == "get_clean_record_map"]
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0].get("start_time") if isinstance(sent[0], dict) else None, 1234,
+                         "the record asked for is the record read")
         self.assertEqual(channel.mqtt_writes(), [])
         conn.call(reader.summary(), 5)
         self.assertEqual(conn.fake_robot.writes, [])
@@ -304,7 +310,7 @@ class PushTests(WatcherBase, SimpleTestCase):
         self.sample(CLEANING)
         self.sample(HEALTHY)
         self.sample(HEALTHY, step=history.RECORD_WAIT + 1)
-        self.assertIsNone(self.watcher.ending)
+        self.assertEqual(self.watcher.endings, [])
         self.assertNotIn("run", self.broker.holds)
         self.assertEqual(self.pushes(), [])
 
@@ -318,17 +324,86 @@ class PushTests(WatcherBase, SimpleTestCase):
             self.sample(CLEANING)
             self.sample(STUCK)
             self.assertEqual(phone.call_count, 1)
-        self.assertEqual(history.peek(self.robot)["claim"], {"run": int(first), "state": "uncertain"})
+        self.assertEqual(history.peek(self.robot)["claim"], {str(first): "uncertain"})
         self.sample(BRUSH)
         self.assertEqual(self.pushes(), [])
 
     def test_the_claim_survives_a_restart(self):
         first = self.watched_run()
         self.watcher = self.make()
-        self.assertEqual(self.watcher.state["claim"], {"run": int(first), "state": "sent"})
+        self.assertEqual(self.watcher.state["claim"], {str(first): "sent"})
+
+
+class RunBindingTests(WatcherBase, SimpleTestCase):
+    def test_a_failed_claim_write_sends_nothing(self):
+        from unittest.mock import patch
+
+        with patch.object(history, "save", side_effect=OSError("disk")):
+            self.watched_run()
+        self.assertEqual(self.pushes(), [])
+        self.assertIsNone(self.watcher.state["claim"])
+
+    def test_back_to_back_runs_keep_their_own_records(self):
+        """Run 1 fails (its record late), run 2 starts at once and is stopped by hand: one push, for run 1."""
+        self.sample(HEALTHY)
+        first1 = self.sample(CLEANING)
+        self.sample(HEALTHY)                          # run 1 over, no live error
+        first2 = self.sample(CLEANING)                # run 2 right after
+        self.sample(HEALTHY)                          # stopped by hand
+        self.assertEqual([e["first"] for e in self.watcher.endings], [first1, first2])
+        r1 = dict(record(first1 - 5, error=5, complete=0, finish=34), end=first2 - 10)
+        r2 = dict(record(first2 - 5, complete=0, finish=60), end=first2 + 40)
+        self.reader.records.update({first1 - 5: r1, first2 - 5: r2})
+        self.sample(HEALTHY, step=history.RECORD_EVERY)
+        self.assertEqual([p["title"] for p in self.pushes()], ["Clean didn't finish"])
+        self.assertEqual(self.watcher.state["claim"], {str(first1): "sent"})
+        self.assertEqual(self.watcher.endings, [])
+        self.assertNotIn("run", self.broker.holds)
+
+    def test_the_record_a_run_falls_inside_wins_over_a_neighbour(self):
+        x = int(self.clock.now)
+        before = history.parse_record([record(x - 200, minutes=3)])           # ends x - 20: within slack
+        inside = history.parse_record([record(x - 5, error=5, complete=0, finish=34)])
+        self.watcher.recent = [(before, history.COMPLETED), (inside, history.FAILED)]
+        self.assertIs(self.watcher._match({"first": x})[0], inside)
+
+    def test_a_live_error_is_pushed_for_its_own_run(self):
+        self.sample(HEALTHY)
+        first1 = self.sample(CLEANING)
+        self.watcher.on_status(dict(STUCK), self.clock.step(30))     # queued, not ticked yet
+        self.watcher.on_status(dict(HEALTHY), self.clock.step(30))   # run 1 over
+        self.watcher.on_status(dict(CLEANING), self.clock.step(30))  # run 2 begins
+        asyncio.run(self.watcher.tick())
+        self.assertEqual(self.watcher.state["claim"], {str(first1): "sent"})
 
 
 class CatchUpTests(WatcherBase, SimpleTestCase):
+    def test_a_missing_body_is_retried_in_order(self):
+        old = int(self.clock.now) - 3 * 86400
+        self.reader.records[old] = record(old)
+        self.sample(HEALTHY)
+        night, morning = old + 86400, old + 2 * 86400
+        self.reader.records[night] = record(night, error=8, complete=0, finish=34)
+        self.reader.records[morning] = record(morning, minutes=3, complete=0, finish=60)
+        self.reader.missing = {night}                  # its body times out this time
+        self.watcher = self.make()
+        self.sample(HEALTHY)
+        self.assertFalse(self.watcher.caught_up)
+        self.assertIsNone(history.peek(self.robot)["failure"])
+        self.assertNotIn(("record", morning), self.reader.calls, "nothing after the gap is read yet")
+        self.reader.missing = set()
+        self.sample(HEALTHY, step=history.RECORD_EVERY)
+        self.assertTrue(self.watcher.caught_up)
+        state = history.peek(self.robot)
+        self.assertEqual(state["failure"]["begin"], night, "the manual stop after it can't hide it")
+        self.assertEqual(state["last"]["begin"], morning)
+
+    def test_retrying_is_bounded(self):
+        self.reader.down = True
+        self.sample(HEALTHY)
+        self.sample(HEALTHY, step=history.RECORD_WAIT + history.RECORD_EVERY)
+        self.assertTrue(self.watcher.caught_up)
+
     def test_first_look_only_takes_the_latest_run(self):
         base = int(self.clock.now) - 5 * 86400
         for day in range(3):
@@ -336,7 +411,9 @@ class CatchUpTests(WatcherBase, SimpleTestCase):
         self.sample(HEALTHY)
         state = history.peek(self.robot)
         self.assertEqual(state["last"]["begin"], base + 2 * 86400)
-        self.assertEqual(len([c for c in self.reader.calls if c[0] == "record"]), 1)
+        self.assertEqual(state["failure"]["begin"], base + 2 * 86400, "older runs are history, not failures")
+        # The older ones are read only for their start types (the schedule).
+        self.assertEqual(sorted(state["runs"]), sorted(str(base + d * 86400) for d in range(3)))
         self.assertEqual(self.pushes(), [])
 
     def test_a_failure_then_a_manual_stop_while_asleep_keeps_the_failure(self):
@@ -450,6 +527,109 @@ class ScheduleTests(WatcherBase, SimpleTestCase):
         self.assertEqual(set(self.broker.wakes), {"pre:0300", "check:0300"})
         self.assertEqual(history.peek(self.robot)["wakes"], ["check:0300", "pre:0300"])
 
+    def test_an_existing_schedule_is_learned_at_install(self):
+        for rid in self.nightly(5):
+            self.reader.records[int(rid)] = record(int(rid), start_type=101)
+        self.sample(HEALTHY)
+        self.assertEqual(self.watcher.state["times"], [120])
+        self.assertTrue({"pre:0200", "check:0200"} <= set(self.broker.wakes))
+        self.assertEqual(self.pushes(), [])
+
+    def test_a_late_scheduled_start_is_watched_from_the_wake(self):
+        import datetime
+
+        from django.utils import timezone
+
+        self.watcher.state["times"] = [120]
+        tomorrow = timezone.localtime(datetime.datetime.fromtimestamp(self.clock.now, datetime.UTC)).date() \
+            + datetime.timedelta(days=1)
+        start = int(datetime.datetime(tomorrow.year, tomorrow.month, tomorrow.day, 2, 0,
+                                      tzinfo=timezone.get_current_timezone()).timestamp())
+        self.clock.now = start - history.PRE_WAKE + 10       # the pre-start wake
+        self.sample(HEALTHY, step=0)
+        self.assertIn("watch", self.broker.holds)
+        for _ in range(40):                                   # 20 min late
+            self.sample(HEALTHY)
+        self.sample(CLEANING)
+        self.assertNotIn("watch", self.broker.holds)
+        self.assertIn("run", self.broker.holds)
+        self.sample(STUCK)
+        self.assertEqual([p["title"] for p in self.pushes()], ["Robot is stuck"])
+
+    def test_a_failed_wake_cancel_is_kept_and_retried(self):
+        from bdh_sdk import lifecycle
+
+        failing = {"n": 1}
+
+        def cancel(key):
+            if failing["n"]:
+                failing["n"] -= 1
+                raise OSError("broker")
+            return lifecycle.cancel_wake(key)
+
+        self.watcher.lifecycle = SimpleNamespace(cancel_wake=cancel, wake_at=lifecycle.wake_at,
+                                                 hold=lifecycle.hold, release=lifecycle.release)
+        self.watcher.state["times"] = [120]
+        asyncio.run(self.watcher.reconcile(self.clock.now))
+        self.watcher.state["times"] = [180]
+        asyncio.run(self.watcher.reconcile(self.clock.now))
+        self.assertIn("check:0200", self.broker.wakes)
+        self.assertIn("check:0200", history.peek(self.robot)["wakes"], "kept for the next try")
+        asyncio.run(self.watcher.reconcile(self.clock.now + history.RECORD_EVERY))
+        self.assertNotIn("check:0200", self.broker.wakes)
+        self.assertEqual(history.peek(self.robot)["wakes"], ["check:0300", "pre:0300"])
+
+    def test_unlink_keeps_only_the_wakes_it_couldnt_cancel(self):
+        from unittest.mock import patch
+
+        from bdh_sdk import lifecycle
+
+        state = history._empty(self.robot)
+        state["wakes"] = ["pre:0157"]
+        state["seen"] = [1]
+        history.save(state)
+        self.broker.wakes["pre:0157"] = {"at": None, "reason": ""}
+        with patch.object(lifecycle, "cancel_wake", side_effect=OSError("broker")):
+            history.forget()
+        left = json.loads((store.data_dir() / history.STATE_FILE).read_text("utf-8"))
+        self.assertEqual((left["robot"], left["wakes"], left["seen"]), (None, ["pre:0157"], []))
+        fresh = history.load("robot-hash-2")               # the next robot linked
+        self.assertNotIn("pre:0157", self.broker.wakes)
+        self.assertEqual(fresh["wakes"], [])
+
+    def test_the_hold_outlasts_the_record_wait_despite_a_broker_blip(self):
+        from bdh_sdk import lifecycle
+
+        blip = {"n": 1}
+
+        def hold(key, until, reason):
+            if reason == "reading the last clean" and blip["n"]:
+                blip["n"] -= 1
+                raise OSError("broker")
+            return lifecycle.hold(key, until, reason)
+
+        self.watcher.lifecycle = SimpleNamespace(cancel_wake=lifecycle.cancel_wake, wake_at=lifecycle.wake_at,
+                                                 hold=hold, release=lifecycle.release)
+        self.sample(HEALTHY)
+        first = self.sample(CLEANING)
+        ended = self.sample(HEALTHY)
+        self.assertEqual(blip["n"], 0, "the first try failed")
+        self.sample(HEALTHY, step=history.RECORD_EVERY)
+        self.assertGreaterEqual(self.watcher.hold_until, ended + history.RECORD_WAIT)
+        self.reader.records[first] = record(first, minutes=1, error=5, complete=0, finish=34)
+        self.clock.now = ended + 15 * 60
+        self.sample(HEALTHY, step=0)
+        self.assertEqual([p["title"] for p in self.pushes()], ["Clean didn't finish"])
+        self.assertNotIn("run", self.broker.holds)
+
+    def test_the_record_wait_hold_stays_under_the_run_horizon(self):
+        self.sample(HEALTHY)
+        first = self.sample(CLEANING)
+        self.clock.now = first + history.RUN_HORIZON - 5 * 60
+        self.sample(CLEANING, step=0)
+        self.sample(HEALTHY)
+        self.assertLessEqual(self.watcher.hold_until, first + history.RUN_HORIZON)
+
     def test_the_run_hold_is_capped(self):
         self.sample(HEALTHY)
         first = self.sample(CLEANING)
@@ -520,7 +700,25 @@ class PageDataTests(fakes.Base, SimpleTestCase):
         out = ui.build(conn, False)
         self.assertFalse(out["robot"]["marker"]["current"])
         self.assertEqual(out["robot"]["t"], "Stuck")
-        self.assertEqual(out["robot"]["facts2"], "Finding where it stopped…")
+        self.assertRegex(out["robot"]["sub"], r"^Since .+ · Finding where it stopped…$")
+
+    def test_each_fact_once_in_the_error_header(self):
+        start = time.time() - 120
+        out = ui.build(self.proven(STUCK, start, asked=start + 5), False)["robot"]
+        self.assertNotIn("pill", out, "the title says Stuck")
+        self.assertNotIn("battery", out["sub"].lower(), "the battery has its own pill")
+        self.assertEqual(out["batt"], 62)
+        self.assertIsNone(out.get("facts2"))
+        self.assertEqual(out["note"], ui.NOTE_STUCK)
+        self.assertTrue(out["marker"]["stuck"])
+
+    def test_a_stale_sample_never_makes_the_marker_current(self):
+        start = time.time() - 300
+        conn = self.proven(STUCK, start, asked=start + 5)
+        conn.status_at = time.time() - connection.STALE_AFTER - 5
+        out = ui.build(conn, False)
+        self.assertEqual(out["link"], "stale")
+        self.assertFalse(out["robot"]["marker"]["current"])
 
     def test_a_replaced_map_in_the_same_slot_is_not_current(self):
         import dataclasses
@@ -544,6 +742,11 @@ class PageDataTests(fakes.Base, SimpleTestCase):
         conn = self.proven(BRUSH, start, asked=start - 5)
         out = ui.build(conn, False)
         self.assertEqual(out["robot"]["t"], "Needs help: main brush jammed")
+        self.assertNotIn("pill", out["robot"])
+        self.assertFalse(out["robot"]["marker"]["stuck"])
+        self.assertEqual(out["robot"]["note"], "Clear hair or string from the main brush, then press the robot's "
+                                               "power button to carry on, or tap Send home.")
+        self.assertNotIn("main brush", out["robot"]["sub"].lower())
 
     def test_card_failure_then_seen(self):
         self.failure()

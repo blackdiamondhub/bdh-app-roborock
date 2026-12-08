@@ -1191,13 +1191,13 @@ class ScreenTests(StaticLiveServerTestCase):
 
     WALL_OVERLAY_PHONE = ((1920, 1080), (1098, 618), (390, 844))
 
-    def stuck_scene(self, current=True, error=8):
+    def stuck_scene(self, current=True, error=8, **extra):
         """In error since 5 min ago; the drawing was asked for after (current) or before it began."""
         import dataclasses
         from types import SimpleNamespace
 
         start = time.time() - 300
-        conn = scene(status=status(12, 62, error_code=error, in_cleaning=1), job=None)
+        conn = scene(status=status(12, 62, error_code=error, in_cleaning=1), job=None, **extra)
         conn.watcher = SimpleNamespace(episode={"start": start, "error": error})
         conn._map = dataclasses.replace(conn._map, asked=start + (5 if current else -5), made=conn.binding.add_time)
         return conn
@@ -1211,7 +1211,12 @@ class ScreenTests(StaticLiveServerTestCase):
         return {cls: g.getAttribute('class'), edge: d(g.querySelector('.edge-w')), hollow: d(g.querySelector('.hollow')),
                 pulse: anim(g.querySelector('.pulse')), core: anim(g.querySelector('.core')),
                 legend: [...document.querySelectorAll('.rr-legend span')].map(s => s.textContent.trim()),
-                mapAbove: !!(map && core && map.getBoundingClientRect().top < core.getBoundingClientRect().top)};"""
+                mapAbove: !!(map && core && map.getBoundingClientRect().top < core.getBoundingClientRect().top),
+                noteAbove: (() => { const n = document.querySelector('.rr-note.bad');
+                  return !!(n && map && n.getBoundingClientRect().bottom <= map.getBoundingClientRect().top); })(),
+                note: (document.querySelector('.rr-note.bad') || {}).textContent || '',
+                pills: [...document.querySelectorAll('.rr-stitle .rr-pill')].map(s => s.textContent.trim()),
+                facts: (document.querySelector('.rr-strip .rr-facts') || {}).textContent || ''};"""
 
     def test_stuck_marker_screens(self):
         fakes.seed_account()
@@ -1227,7 +1232,11 @@ class ScreenTests(StaticLiveServerTestCase):
             self.assertAlmostEqual(m["edge"], 26 if width < 600 else 32, delta=1, msg=f"marker size @{width}")
             self.assertEqual((m["pulse"], m["core"]), ("rr-pulse", "rr-core"), f"animated @{width}")
             self.assertIn("Stuck here", m["legend"])
-            self.assertEqual(m["mapAbove"], width <= 1100, f"the map sits right under the header @{width}")
+            self.assertEqual(m["mapAbove"], width <= 1100, f"the map sits high @{width}")
+            self.assertTrue(m["noteAbove"], f"header, then the red note, then the map @{width}")
+            self.assertTrue(m["note"].startswith("Once the robot is free"), m["note"])
+            self.assertEqual(m["pills"], [], "the title says Stuck: no state pill")
+            self.assertNotIn("battery", m["facts"].lower(), "the battery is in its own pill")
         # Last known: the drawing was asked for before the error began.
         self.app("stuck-lastknown", self.stuck_scene(current=False), "finding where it stopped", ready=drawn,
                  sizes=self.WALL_OVERLAY_PHONE)
@@ -1236,7 +1245,13 @@ class ScreenTests(StaticLiveServerTestCase):
         self.assertIn("Last known position", m["legend"])
         self.assertNotIn("stuck in", self.css("#rr").text.lower(), "no room named from an old drawing")
         # Another error: "Needs help: <reason>", same marker.
-        self.app("needshelp", self.stuck_scene(error=5), "needs help in " + here, ready=drawn)
+        self.app("needshelp", self.stuck_scene(error=5), "needs help in " + here, ready=drawn,
+                 sizes=self.WALL_OVERLAY_PHONE)
+        m = self.driver.execute_script(self.MARKER)
+        self.assertIn("Stopped here", m["legend"])
+        self.assertTrue(m["note"].startswith("Clear hair or string from the main brush, then press"), m["note"])
+        self.assertEqual(m["pills"], [])
+        self.assertNotIn("main brush", m["facts"].lower(), "the fix hint is in the note, not the facts")
         # Reduced motion: no animation, a static ring.
         self.driver.execute_cdp_cmd("Emulation.setEmulatedMedia",
                                     {"features": [{"name": "prefers-reduced-motion", "value": "reduce"}]})
@@ -1251,6 +1266,36 @@ class ScreenTests(StaticLiveServerTestCase):
         self.app("night-stuck", self.stuck_scene(), "stuck in " + here, ready=dark, sizes=self.WALL_OVERLAY_PHONE)
         self.assertEqual(self.driver.execute_script(self.MARKER)["pulse"], "rr-pulse-night")
         self.assertNoProblems()
+
+    HOLD_MAP = """
+        if (!window.__rrHeld) {
+          const real = window.fetch;
+          window.__rrHeld = []; window.__rrHold = true;
+          window.fetch = function (u, o) {
+            if (window.__rrHold && String(u).indexOf('/api/map') >= 0)
+              return new Promise(res => window.__rrHeld.push(() => res(real(u, o))));
+            return real(u, o);
+          };
+        }"""
+
+    def test_a_new_error_drawing_on_its_way_never_marks_the_old_one_stuck_here(self):
+        fakes.seed_account()
+        marker = "const g = document.querySelector('svg.rr-map g.stuck'); return g && g.getAttribute('class');"
+        self.size(1920, 1080)
+        connection.set_manager(self.stuck_scene(current=False))
+        self.driver.get(self.live_server_url + reverse("roborock_index"))
+        self.until(lambda d: "lastknown" in (d.execute_script(marker) or ""), "the last-known marker")
+        self.driver.execute_script(self.HOLD_MAP)
+        # The robot reports a fresh drawing made after the error (other bytes, so a new key).
+        connection.set_manager(self.stuck_scene(map_raw=fakes.ten_r_like(robot=(80, 10))))
+        self.until(lambda d: d.execute_script("return window.__rrHeld.length > 0"), "the new map request")
+        self.until(lambda d: "stuck in" in self.css("#rr").text.lower(), "the new state")
+        time.sleep(0.5)
+        self.assertIn("lastknown", self.driver.execute_script(marker), "old drawing, new state: not 'Stuck here'")
+        self.assertNotIn("Stuck here", self.css(".rr-legend").text)
+        self.driver.execute_script("window.__rrHold = false; window.__rrHeld.forEach(f => f());")
+        self.until(lambda d: "current" in (d.execute_script(marker) or ""), "the current marker on the new drawing")
+        self.assertIn("Stuck here", self.css(".rr-legend").text)
 
     def save_last(self, verdict="failed", acked=False):
         from bdh_roborock import history
@@ -1460,6 +1505,7 @@ class NotReadyScreenTests(ScreenTests):
     test_reply_decoding = test_a_contradictory_reply_after_a_real_send_is_not_confirmed = None
     test_room_chips_fit_at_real_widths_including_the_voice_popup = None
     test_stuck_marker_screens = test_last_clean_card_and_mark_as_seen = None
+    test_a_new_error_drawing_on_its_way_never_marks_the_old_one_stuck_here = None
 
 
 @tag("selenium")
@@ -1532,3 +1578,4 @@ class SettingsScreenTests(ScreenTests):
     test_reply_decoding = test_a_contradictory_reply_after_a_real_send_is_not_confirmed = None
     test_room_chips_fit_at_real_widths_including_the_voice_popup = None
     test_stuck_marker_screens = test_last_clean_card_and_mark_as_seen = None
+    test_a_new_error_drawing_on_its_way_never_marks_the_old_one_stuck_here = None
