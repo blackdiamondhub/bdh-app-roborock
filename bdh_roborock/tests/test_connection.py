@@ -496,6 +496,16 @@ class BindingTests(LiveBase, SimpleTestCase):
                 finally:
                     self.robot.on_map, self.robot.map_bytes = None, good
 
+    def test_failed_map_fetch_drops_a_drawing_of_a_map_remade_in_the_same_slot(self):
+        self.assertIsNotNone(self.conn.map_raw)
+        self.robot.add_time += 1                  # the robot re-made its map; same slot
+        self.robot.map_bytes = b"not a map"
+        self.assertFalse(self.conn.call(self.conn.refresh_map(), 5))
+        self.assertEqual(self.conn.binding.flag, fakes.MAP_INDEX, "same slot")
+        self.assertIsNone(self.conn.map_raw, "a drawing of the old map is not kept")
+        self.assertFalse(self.build()["map"]["available"])
+        self.assertEqual(ui.map_json(self.conn)["off"], "unavailable")
+
     def test_failed_map_fetch_drops_a_drawing_of_another_map(self):
         self.robot.map_bytes = b"not a map"
         self.robot.status["map_status"] = (1 << 2) | 3     # now on another floor

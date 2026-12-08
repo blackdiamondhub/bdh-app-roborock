@@ -201,6 +201,9 @@ class MapSnap:
     # The binding revision this drawing was fetched between (the same on a
     # local binding read just before and just after the fetch), else None.
     bind: str = None
+    # When the robot made the map drawn (the binding's add_time, equal on both
+    # reads), else None: with ``index`` it says which map this drawing is.
+    made: int = None
 
 
 NO_DRAWING = MapSnap()
@@ -797,6 +800,7 @@ class Connection:
         self.room_names = {}
         self.map_id = None          # stable id of the robot's map (rotation key), see Binding.map_id
         self.map_error = None
+        self._map_failed = None     # the (reason, kept) last logged: a repeat isn't logged again
         self._map_views = {}
         self.viewer_at = 0.0
         self.job = None
@@ -1313,21 +1317,28 @@ class Connection:
                 self._drop_map("MapChanged")
                 return False
             proof = first.rev if first and second and first.rev == second.rev else None
-            self._map = MapSnap(bytes(raw), before, self._clock(), proof)
+            made = first.add_time if first and second and first.add_time == second.add_time else None
+            self._map = MapSnap(bytes(raw), before, self._clock(), proof, made)
             self.map_error = None
+            self._map_failed = None
             return True
 
     def _drop_map(self, reason):
-        """A failed refresh keeps a good drawing of the map that is still the
-        active one (the cloud map channel times out now and then, mostly while
-        cleaning); a drawing of another map is dropped. Taps still need the
-        drawing's own binding proof, so a kept drawing never widens them."""
-        old = self._map
-        if old.raw is None or old.index is None or old.index != current_map(self.status):
+        """A failed refresh keeps a good drawing only while it is provably of
+        the map the robot has now: the same slot and the same creation time on
+        a fresh local binding (the cloud map channel times out now and then,
+        mostly while cleaning). A re-made map, another map, or no local
+        binding to confirm it drops the drawing. Taps still need the drawing's
+        own binding proof, so a kept drawing never widens them."""
+        old, b = self._map, self.binding
+        keep = (old.raw is not None and old.made is not None and b is not None
+                and old.index == b.flag == current_map(self.status) and old.made == b.add_time)
+        if not keep:
             self._map = NO_DRAWING
-        if reason != self.map_error:
+        if (reason, keep) != self._map_failed:
+            self._map_failed = (reason, keep)
             _LOGGER.info("map refresh failed (%s); %s", reason,
-                         "kept the last drawing" if self._map is old else "no drawing")
+                         "kept the last drawing" if keep else "no drawing")
         self.map_error = reason
 
     async def _check_account(self, user_data):

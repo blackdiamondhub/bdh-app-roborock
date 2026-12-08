@@ -76,6 +76,12 @@ class MatcherTests(SimpleTestCase):
         self.assertIsNone(voice.match_one("gallery floor", rooms)[0])
         self.assertIsNone(voice.match_one("studio nook floor", rooms)[0])
         self.assertIn("ambiguous", voice.match_rooms("studio floor and gallery", rooms))
+        # The exact tiers (as said, then with the trailing word dropped) come before any split.
+        rooms = {1: "Bed", 2: "Bath", 3: "Bed and Bath", 4: "Living, Dining"}
+        for said, want in (("bed and bath floor", [3]), ("bed and bath", [3]), ("Living, Dining floor", [4]),
+                           ("bed floor and bath", [1, 2]), ("bed, bath room", [1, 2]),
+                           ("bed and bath floor, living, dining", [3, 4])):
+            self.assertEqual(voice.match_rooms(said, rooms), {"segs": want}, said)
 
     def test_lists_and_joined_names(self):
         self.assertEqual(voice.match_rooms("studio and the pantry", NAMES), {"segs": [16, 17]})
@@ -155,6 +161,22 @@ class VoiceTests(LiveBase, SimpleTestCase):
         out = self.run_tool("clean_rooms", {"rooms": "the studio floor"})
         self.assertEqual(out.answer, {"result": "sent", "say": "Sent to the robot to clean Studio."})
         self.assertEqual(self.robot.writes, [("app_segment_clean", [{"segments": [16]}])])
+
+    def test_a_compound_name_with_a_trailing_floor_is_one_room_not_split(self):
+        # Reviewer's repro: "Bed and bath floor" must be the one room, never Bed + Bath.
+        name_rooms(self.robot, {**NAMES, 16: "Bed", 17: "Bath"})
+        out = self.run_tool("clean_rooms", {"rooms": "bed and bath floor"})
+        self.assertEqual(out.answer, {"result": "sent", "say": "Sent to the robot to clean Bed and bath."})
+        self.assertEqual(self.robot.writes, [("app_segment_clean", [{"segments": [20]}])])
+
+    def test_a_real_list_still_splits_next_to_a_compound_name(self):
+        name_rooms(self.robot, {**NAMES, 16: "Bed", 17: "Bath"})
+        out = self.run_tool("clean_rooms", {"rooms": "bed and the pantry floor, bath"})
+        self.assertEqual(out["result"], "unknown_room")
+        self.nothing_sent()   # "pantry floor" isn't a room now: nothing goes until it's all resolved
+        out = self.run_tool("clean_rooms", {"rooms": "bed floor and bath, gallery 2"})
+        self.assertEqual(out.answer["result"], "sent")
+        self.assertEqual(self.robot.writes, [("app_segment_clean", [{"segments": [16, 17, 19]}])])
 
     def test_a_partly_resolved_request_sends_nothing(self):
         for rooms in ("studio, gallery", "studio, garage", "studio and garage"):
