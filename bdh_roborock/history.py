@@ -750,6 +750,8 @@ class Watcher:
         A neighbour that merely ended near the run's start is never taken: the
         run's own record may still be on its way. With no such record by the
         end of the wait, the run gets no push (the tile still shows the record).
+        A record more than one watched run fits, by any route, is ambiguous:
+        no run takes it, so it never sends a final push (a live push stands).
         """
         first, best = ending["first"], None
         others = [e["first"] for e in self.endings if e is not ending] + ([self.run["first"]] if self.run else [])
@@ -759,8 +761,8 @@ class Watcher:
             if not rec.begin - RECORD_SLACK <= first <= end:
                 continue
             gap = max(0, rec.begin - first)
-            if gap and any(rec.begin - RECORD_SLACK <= o <= end for o in others):
-                continue          # on slack alone, and another run fits it too: not this run's to claim
+            if any(rec.begin - RECORD_SLACK <= o <= end for o in others):
+                continue          # another watched run fits it too: ambiguous, tile only, no push
             if best is None or gap < best[0]:
                 best = (gap, item)
         return best[1] if best else None

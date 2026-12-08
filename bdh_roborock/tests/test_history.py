@@ -402,6 +402,24 @@ class RunBindingTests(WatcherBase, SimpleTestCase):
         self.assertNotIn(str(first_a), self.watcher.state["claim"])
         self.assertIn(f"rec:{first_b - 5}", self.watcher.state["claim"], "B's record is spoken for")
 
+    def test_a_record_both_runs_fall_inside_never_sends_a_final_push(self):
+        """Overlap: with clock skew B's record starts before A's first sample, so both runs fit it."""
+        self.sample(HEALTHY)
+        first_a = self.sample(CLEANING)
+        self.sample(HEALTHY)                          # A stopped by hand; its record is late
+        first_b = self.sample(CLEANING)
+        self.sample(STUCK)                            # B's live error: the one push
+        self.sample(HEALTHY)
+        self.assertEqual(len(self.pushes()), 1)
+        begin = first_a - 20                          # robot clock 20 s+ ahead: A and B both inside
+        self.reader.records[begin] = dict(record(begin, error=8, complete=0, finish=34), end=first_b + 90)
+        self.sample(HEALTHY, step=history.RECORD_EVERY)
+        self.sample(HEALTHY, step=history.RECORD_WAIT)
+        self.assertEqual([p["key"] for p in self.pushes()], [f"run:{first_b}"], "the live push stays the only one")
+        self.assertNotIn(str(first_a), self.watcher.state["claim"])
+        self.assertEqual(self.watcher.state["last"]["begin"], begin, "the tile still has the record")
+        self.assertEqual(self.watcher.endings, [])
+
     def test_a_live_error_is_pushed_for_its_own_run(self):
         self.sample(HEALTHY)
         first1 = self.sample(CLEANING)
