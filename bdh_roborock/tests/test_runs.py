@@ -5,12 +5,13 @@ Synthetic data only: segment ids and placeholder names, no real map or ids.
 
 import asyncio
 import json
+import os
 import struct
 import threading
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from django.test import RequestFactory, TestCase
+from django.test import RequestFactory, TestCase, TransactionTestCase
 from django.urls import reverse
 
 from bdh_roborock import connection, history, masks, runs, schedule, signin, store, ui, views
@@ -26,14 +27,19 @@ async def inline(fn, *args):
     return fn(*args)
 
 
-class Base(fakes.Base, TestCase):
+class Base(fakes.Base, TransactionTestCase):
+    # Not TestCase: code run under asyncio.run gets its own DB connection, whose
+    # writes land outside the test's transaction; flushing after each test is exact.
     robot = "robot-hash-1"
 
     def setUp(self):
         super().setUp()
-        patcher = patch.object(history, "db", inline)     # one test DB connection, no threads
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        # One test DB connection, no threads: the ORM runs on the loop here, which
+        # Django only allows when told (the app itself always hops via history.db).
+        for patcher in (patch.object(history, "db", inline),
+                        patch.dict(os.environ, {"DJANGO_ALLOW_ASYNC_UNSAFE": "true"})):
+            patcher.start()
+            self.addCleanup(patcher.stop)
         self.reader = Reader()
         self.clock = Clock()
         self.rows = runs.Rows(self.robot, LINK)
@@ -277,7 +283,8 @@ class JobTests(Base):
         for day in range(3):
             self.reader.records[base + day * 86400] = record(base + day * 86400)
             self.reader.maps[base + day * 86400] = run_map([16])
-        self.sample(HEALTHY)
+        self.sample(HEALTHY)                         # first look (reads the newest map)
+        self.reader.calls.clear()
         with patch.object(runs, "JOB_BUDGET", runs.MAP_READ + 0.5):
             self.assertEqual(self.refresh(), "partial")
         self.assertFalse([c for c in self.reader.calls if c[0] == "map"])
@@ -355,7 +362,9 @@ class LabelTests(TestCase):
         # Staggered: first only one run is on record, then its neighbour arrives.
         s = [sent(1, "hub", 1030)]
         self.assertEqual(runs.start_labels([row(1000)], s), {1000: "hub"})
-        self.assertEqual(runs.start_labels([row(1000), row(1080)], s), {}, "two runs fit: no label")
+        # 1050 is inside the window too (begin <= ran_at + SENT_AFTER): two runs fit, so no label.
+        self.assertEqual(runs.start_labels([row(1000), row(1050)], s), {}, "two runs fit: no label")
+        self.assertEqual(runs.start_labels([row(1000), row(1080)], s), {1000: "hub"}, "outside the window")
 
     def test_two_starts_one_run_is_no_label(self):
         self.assertEqual(runs.start_labels([row(1000)], [sent(1, "hub", 1010), sent(2, "voice", 1040)]), {})

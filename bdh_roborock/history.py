@@ -769,6 +769,9 @@ class Watcher:
             _LOGGER.warning("Roborock: couldn't save the routine schedule: %s", type(err).__name__)
         self._apply_times(now)
         self._save()
+        # Every good read says so, changed or not: counts and wake keys only, never Routine names.
+        _LOGGER.info("Roborock: routine list read: %d start(s); wakes %s", len(starts),
+                     ", ".join(sorted(wake_plan(self.starts, now))) or "none")
 
     def _apply_times(self, now):
         starts = effective_starts(self.sched, self.state["runs"], now)

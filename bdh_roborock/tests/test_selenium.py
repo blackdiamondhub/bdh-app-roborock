@@ -162,7 +162,7 @@ class ScreenTests(StaticLiveServerTestCase):
             raise AssertionError(f"timed out waiting for {what}; page says:\n"
                                  f"{d.find_element('tag name', 'body').text[:2000]}\nconsole: {logs}") from None
 
-    def screens(self, name, url, root, expect, ready=None, scroll=None, sizes=SIZES):
+    def screens(self, name, url, root, expect, ready=None, scroll=None, sizes=SIZES, after=None):
         """Load ``url`` at each size, wait for ``expect`` text, check and keep a shot.
 
         ``scroll``: a selector to bring into view before the phone-size shot.
@@ -173,6 +173,8 @@ class ScreenTests(StaticLiveServerTestCase):
             self.until(lambda d: expect.lower() in self.css(root).text.lower(), f"{expect!r} on {name}")
             if ready:
                 self.until(lambda d: d.execute_script(ready), f"{ready} on {name}")
+            if after:
+                after(width)
             if scroll and width < 600:
                 self.driver.execute_script("document.querySelector(arguments[0]).scrollIntoView({block:'start'})", scroll)
             time.sleep(0.4)  # let transitions settle before measuring and shooting
@@ -1466,6 +1468,158 @@ class ScreenTests(StaticLiveServerTestCase):
         self.app("reauth", scene(), "sign in again")
         self.assertNoProblems()
 
+    # ---- 0.4: History (issue #15) -----------------------------------------------
+
+    def history_map(self, segs, robot):
+        """A run's own map: today's plan, the rooms it covered and a path ending at ``robot``."""
+        import struct
+
+        from bdh_roborock import history, masks
+
+        def mm(px, py, height=60, left=200, top=180):
+            return ((px + left) * masks.MM_PER_PIXEL, (height - py + top) * masks.MM_PER_PIXEL)
+
+        points = [mm(12, 10), mm(50, 10), mm(50, 20), mm(80, 20), mm(80, 45), mm(30, 45), robot and mm(*robot)]
+        points = [p for p in points if p]
+        path = fakes.block(3, b"".join(struct.pack("<HH", x, y) for x, y in points),
+                           struct.pack("<III", len(points), 4, 0))
+        rooms = fakes.block(11, bytes(segs), struct.pack("<I", len(segs)))
+        raw = fakes.ten_r_like(robot=robot or (12, 10), extra=[rooms, path])
+        return history.parse_record_map(raw)
+
+    def seed_runs(self, failed_begin=None):
+        """Runs on today's map over three days: failed, by Routine, by voice, by hand, an old map, no map."""
+        from bdh_roborock import history, runs
+        from bdh_roborock.models import Run, Sent
+
+        link, robot, now = runs.ensure_link(), store.duid_hash(fakes.CANARY["duid"]), int(time.time())
+        failed_begin = failed_begin or now - 3 * 3600
+
+        def run(begin, verdict, start_type, segs, minutes=40, error=0, robot_at=None, **extra):
+            rmap = self.history_map(segs, robot_at) if segs else None
+            fields = {"segs": rmap["segs"], "stop": rmap["stop"], "hid": rmap["hid"], "drawing": rmap["drawing"],
+                      "map": "kept"} if rmap else {}
+            fields.update(extra)
+            Run.objects.create(robot=robot, link=link, begin=begin, end=begin + minutes * 60,
+                               duration=minutes * 60 - 120, area=minutes * 700_000, error=error,
+                               complete=int(verdict == history.COMPLETED), start_type=start_type,
+                               map_flag=fakes.MAP_INDEX, verdict=verdict, **fields)
+
+        run(failed_begin, history.FAILED, 101, [16, 17, 18], error=8, robot_at=(30, 45), routine="Morning clean")
+        run(now - 26 * 3600, history.COMPLETED, 2, [16, 17, 18, 19, 20], minutes=62)
+        Sent.objects.create(robot=robot, link=link, via=Sent.VOICE, ran_at=now - 26 * 3600 + 20)
+        run(now - 30 * 3600, history.STOPPED, 2, [19], minutes=9, robot_at=(90, 45))
+        run(now - 50 * 3600, history.COMPLETED, 101, [16, 17], hid=fakes.HEADER_ID + 1, routine="Morning clean")
+        run(now - 54 * 3600, history.COMPLETED, 2, None, map="failed")
+        return failed_begin
+
+    def history_scene(self, **extra):
+        import dataclasses
+
+        conn = scene(**extra)
+        conn._map = dataclasses.replace(conn._map, made=conn.binding.add_time)   # the runs' map is today's
+        return conn
+
+    def open_history(self, width, height, query=""):
+        self.size(width, height)
+        self.driver.get(self.live_server_url + reverse("roborock_index") + query + "#history")
+
+    ROWS = "return [...document.querySelectorAll('#rr-hist .rr-hrow:not(.sk)')].map(r => r.innerText.replace(/\\s+/g, ' '))"
+
+    def test_history_screens(self):
+        """Shots for the UX review: list, detail with the map, states, night; tabs at every size."""
+        fakes.seed_account()
+        listed = "return document.querySelectorAll('#rr-hist .rr-hrow:not(.sk)').length >= 5"
+        url = reverse("roborock_index") + "#history"
+        connection.set_manager(self.history_scene())
+        self.seed_runs()
+        self.screens("history", url, "#rr-hist", "last 2 weeks", ready=listed)
+        rows = self.driver.execute_script(self.ROWS)
+        self.assertEqual(len(rows), 5, rows)
+        self.assertIn("Didn't finish: stuck in " + fakes.ROOM_NAMES["9003"], rows[0])
+        self.assertIn("Morning clean", rows[0])
+        self.assertIn("Started by voice", rows[1])
+        self.assertIn("Started by hand", rows[2])
+        self.assertIn("names unavailable", rows[3])
+        self.assertIn("Rooms not recorded", rows[4])
+        self.assertNotIn("Studio", " ".join(rows[3:]), "an old map names nothing")
+        # The failed run open: side by side on the wall, inline on a phone; the map has the path and the end.
+        drawn = "return !!document.querySelector('#rr-hist svg.rr-hmap .rr-path')"
+
+        def open_first(width):
+            self.tap("#rr-hist .rr-hrow.failed")
+            self.until(lambda d: d.execute_script(drawn), f"the run's map @{width}")
+            side = self.driver.execute_script("return !!document.querySelector('.rr-hdet.side')")
+            self.assertEqual(side, width >= 1280, f"detail beside the list only on a wide screen @{width}")
+            self.driver.execute_script("document.querySelector('.rr-hdet').scrollIntoView({block:'start'})")
+
+        self.screens("history-failed", url, "#rr-hist", "last 2 weeks", ready=listed, after=open_first)
+        self.assertIn("Stopped here", self.css(".rr-hdet").text)
+        # Tabs: on the wall and the phone, never in the voice pop-up.
+        for width, height in SIZES:
+            self.open_history(width, height)
+            self.until(lambda d: d.execute_script(listed), f"history @{width}")
+            tab = self.driver.execute_script(
+                "const t = document.querySelector('.rr-tab[data-tab=history]'), b = t.getBoundingClientRect();"
+                "return [t.getAttribute('aria-current'), b.width, b.height, document.getElementById('rr-main').hidden];")
+            self.assertEqual(tab[0], "page")
+            self.assertGreaterEqual(min(tab[1], tab[2]), 48)
+            self.assertTrue(tab[3], "the Clean view is hidden on History")
+        self.screens("history-overlay", reverse("roborock_index") + "?view=overlay#history", "#rr", "docked",
+                     sizes=((1098, 618),))
+        self.assertFalse(self.driver.execute_script("return !!document.querySelector('.rr-tabs, #rr-hist')"),
+                         "no tabs or History in the pop-up")
+        # States.
+        from types import SimpleNamespace
+
+        from bdh_roborock.models import Run
+
+        Run.objects.all().delete()
+        self.screens("history-empty", url, "#rr-hist", "no cleans in the last 2 weeks")
+        conn = self.history_scene()
+        conn.history_job = SimpleNamespace(view=lambda: {"running": True, "result": None, "ok_at": None})
+        connection.set_manager(conn)
+        self.screens("history-loading", url, "#rr-hist", "checking")
+        conn.history_job = SimpleNamespace(view=lambda: {"running": False, "result": "error", "ok_at": None})
+        self.screens("history-error", url, "#rr-hist", "couldn't get the run history")
+        self.seed_runs()
+        conn.history_job = SimpleNamespace(view=lambda: {"running": False, "result": "error",
+                                                         "ok_at": time.time() - 5400})
+        self.screens("history-error-runs", url, "#rr-hist", "newer runs may be missing", ready=listed)
+        self.night()
+        connection.set_manager(self.history_scene())
+        self.screens("night-history-failed", url, "#rr-hist", "last 2 weeks", ready=listed, after=open_first)
+        self.assertNoProblems()
+
+    def test_history_link_on_the_last_clean_card_opens_that_run(self):
+        fakes.seed_account()
+        robot = self.save_last()
+        conn = self.last_scene(robot)
+        conn._map = self.history_scene()._map
+        connection.set_manager(conn)
+        from bdh_roborock import history
+
+        self.seed_runs(failed_begin=history.peek(robot)["last"]["begin"])
+        for width, height in ((1920, 1080), (390, 844)):
+            self.size(width, height)
+            self.driver.get(self.live_server_url + reverse("roborock_index"))
+            self.until(lambda d: d.find_elements("css selector", ".rr-tohist"), f"History › @{width}")
+            self.driver.execute_script("document.querySelector('.rr-tohist').scrollIntoView({block:'center'})")
+            self.tap(".rr-tohist")
+            self.until(lambda d: d.execute_script("return location.hash") == "#history", "the History tab")
+            self.until(lambda d: d.execute_script(
+                "const r = document.querySelector('#rr-hist .rr-hrow.open'); return r && r.classList.contains('failed')"),
+                f"the failed run open @{width}")
+            # Back to Clean: the poll runs again and the card is there.
+            self.tap(".rr-tab[data-tab=clean]")
+            self.until(lambda d: not d.execute_script("return document.getElementById('rr-main').hidden"), "Clean")
+        # The voice pop-up has the card but no way to History.
+        self.size(1098, 618)
+        self.driver.get(self.live_server_url + reverse("roborock_index") + "?view=overlay")
+        self.until(lambda d: d.find_elements("css selector", "#last"), "the card in the pop-up")
+        self.assertFalse(self.driver.execute_script(
+            "const a = document.querySelector('.rr-tohist'); return !!a && a.offsetParent !== null"))
+
 
 @tag("selenium")
 class NotReadyScreenTests(ScreenTests):
@@ -1506,6 +1660,7 @@ class NotReadyScreenTests(ScreenTests):
     test_room_chips_fit_at_real_widths_including_the_voice_popup = None
     test_stuck_marker_screens = test_last_clean_card_and_mark_as_seen = None
     test_a_new_error_drawing_on_its_way_never_marks_the_old_one_stuck_here = None
+    test_history_screens = test_history_link_on_the_last_clean_card_opens_that_run = None
 
 
 @tag("selenium")
@@ -1579,3 +1734,4 @@ class SettingsScreenTests(ScreenTests):
     test_room_chips_fit_at_real_widths_including_the_voice_popup = None
     test_stuck_marker_screens = test_last_clean_card_and_mark_as_seen = None
     test_a_new_error_drawing_on_its_way_never_marks_the_old_one_stuck_here = None
+    test_history_screens = test_history_link_on_the_last_clean_card_opens_that_run = None

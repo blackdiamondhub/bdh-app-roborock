@@ -137,6 +137,26 @@ class WatcherScheduleTests(WatcherBase, SimpleTestCase):
         self.assertEqual(self.watcher.state["times"], [120])
         self.assertEqual(set(self.broker.wakes), {"pre:0200", "check:0200"})
 
+    def test_every_good_read_is_logged_even_when_nothing_changed(self):
+        self.cloud.times = [st(2, 0)]
+        with self.assertLogs("bdh_roborock.history", logging.INFO) as logs:
+            self.sample(HEALTHY)
+        self.assertIn("routine list read: 1 start(s); wakes check:0200, pre:0200", "\n".join(logs.output))
+        # Unchanged on the next read (a restart): still one line.
+        self.watcher = self.make()
+        self.cloud.times = [st(2, 0)]
+        with self.assertLogs("bdh_roborock.history", logging.INFO) as again:
+            self.sample(HEALTHY)
+        text = "\n".join(again.output)
+        self.assertIn("routine list read: 1 start(s)", text)
+        self.assertNotIn("schedule is now", text)
+        # A failed read logs only that it failed.
+        self.watcher = self.make()
+        self.cloud.down = True
+        with self.assertLogs("bdh_roborock.history", logging.INFO) as down:
+            self.sample(HEALTHY)
+        self.assertNotIn("routine list read", "\n".join(down.output))
+
     def test_cloud_unreachable_falls_back_to_learning(self):
         self.nightly(180)
         self.cloud.down = True
