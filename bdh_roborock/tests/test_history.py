@@ -154,7 +154,9 @@ class RecordTests(SimpleTestCase):
     def test_record_map_rooms_version_and_stop_room(self):
         raw = run_map([17, 16])
         out = history.parse_record_map(raw)
-        self.assertEqual(out, {"segs": [16, 17], "hid": fakes.HEADER_ID, "stop": 17})
+        self.assertEqual({k: out[k] for k in ("segs", "hid", "stop")},
+                         {"segs": [16, 17], "hid": fakes.HEADER_ID, "stop": 17})
+        self.assertEqual(out["drawing"]["path"], [], "no path block: an empty path, the drawing still kept")
         self.assertEqual(history.parse_record_map(gzip.compress(raw)), out)
         # Outside every room: no stop room.
         self.assertIsNone(history.parse_record_map(run_map([16], robot=(60, 30)))["stop"])

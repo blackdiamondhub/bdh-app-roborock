@@ -36,7 +36,11 @@ LIMITS = {
     "rooms": 64,
     "rects": 20_000,
     "svg": 1_500_000,
+    "path_points": 100_000,
 }
+
+# A run's cleaning path is kept at most this many points (first and last always kept).
+PATH_KEEP = 400
 
 # (major, minor) header versions whose image layer is checked by tests or the
 # live 10R check. Anything else is "map unsupported" (room list only).
@@ -51,6 +55,8 @@ MM_PER_PIXEL = 50
 IMAGE_BLOCK = 2
 CHARGER_BLOCK = 1
 ROBOT_BLOCK = 8
+PATH_BLOCK = 3
+PATH_HEADER = 20
 SUBMAP_BLOCK = 17
 _REMOVED_BITS = 8 | 16
 
@@ -152,6 +158,7 @@ class MapView:
     floor: list = field(default_factory=list)
     dock: tuple | None = None
     robot: tuple | None = None
+    path: list | None = None   # [(x, y)] view points, only when parsed with path=True
     rotated: bool = False
     boxes_only: bool = False
 
@@ -191,6 +198,8 @@ class MapView:
             "robot": [round(v, 1) for v in self.robot] if self.robot else None,
             "boxes": self.boxes_only,
         }
+        if self.path is not None:
+            out["path"] = [[round(x, 1), round(y, 1)] for x, y in self.path]
         size = sum(len(r["d"]) for r in rooms) + len(out["walls"]) + len(out["grey"]) + len(out["floor"])
         if size > LIMITS["svg"]:
             raise Unsupported("map drawing is too large")
@@ -216,18 +225,22 @@ def _blocks(raw, header_len):
     from roborock.map.dynamic_blocks import iter_blocks
 
     found = {}
+    paths = []
     count = 0
     try:
         for block in iter_blocks(raw, header_len):
             count += 1
             if count > LIMITS["blocks"]:
                 raise Unsupported("too many map blocks")
-            if block.block_type in (IMAGE_BLOCK, SUBMAP_BLOCK, CHARGER_BLOCK, ROBOT_BLOCK):
+            if block.block_type == PATH_BLOCK:
+                paths.append(block)
+            elif block.block_type in (IMAGE_BLOCK, SUBMAP_BLOCK, CHARGER_BLOCK, ROBOT_BLOCK):
                 if block.block_type in found:
                     raise Unsupported(f"duplicate map block {block.block_type}")
                 found[block.block_type] = block
     except RoborockException as err:
         raise Unsupported(f"bad map framing: {err}") from err
+    found["paths"] = paths
     return found
 
 
@@ -241,8 +254,44 @@ def _position(block, left, top, height):
     return (px, py)
 
 
-def parse(raw, *, versions=TESTED_VERSIONS):
-    """Decode room shapes from decompressed map bytes. Raises :class:`Unsupported`."""
+def path_points(block, left, top, height, keep=PATH_KEEP):
+    """A path block (type 3) as at most ``keep`` image points, or ``None`` when it isn't sound.
+
+    The header is exactly 20 bytes: point count (u32 at +8), point size (u32 at
+    +12, always 4: two u16 millimetre coordinates) and the angle. The payload
+    must be exactly count x 4 bytes. Points are taken at a fixed stride while
+    reading, so a long path is never held whole; the first and last points are
+    always kept. Each point goes through the robot marker's own transform.
+    """
+    extra = block.extra_header
+    if len(extra) != PATH_HEADER - 8:
+        return None
+    count, size = struct.unpack_from("<II", extra, 0)
+    if size != 4 or count > LIMITS["path_points"] or len(block.payload) != count * 4:
+        return None
+    if count == 0:
+        return []
+    stride = max(1, -(-(count - 1) // (keep - 1)))
+    picks = list(range(0, count, stride))
+    if picks[-1] != count - 1:
+        if len(picks) >= keep:
+            picks[-1] = count - 1
+        else:
+            picks.append(count - 1)
+    out = []
+    for i in picks:
+        x_mm, y_mm = struct.unpack_from("<HH", block.payload, i * 4)
+        out.append((x_mm / MM_PER_PIXEL - left, height - (y_mm / MM_PER_PIXEL - top)))
+    return out
+
+
+def parse(raw, *, versions=TESTED_VERSIONS, path=False):
+    """Decode room shapes from decompressed map bytes. Raises :class:`Unsupported`.
+
+    With ``path`` the run's cleaning path is read too (``view.path``); a path
+    block that isn't sound, or more than one, leaves ``path`` empty rather
+    than failing the map.
+    """
     header_len, version, map_index = read_header(raw)
     if versions is not None and version not in versions:
         raise Unsupported(f"untested map version {version}")
@@ -346,11 +395,18 @@ def parse(raw, *, versions=TESTED_VERSIONS):
             return None
         return (point[0] - x0, point[1] - y0)
 
+    route = None
+    if path:
+        found = blocks["paths"]
+        route = path_points(found[0], left, top, height) if len(found) == 1 else None
+        route = [shift(p) for p in route] if route else []
+
     view = MapView(
         width=crop_w, height=crop_h, map_index=map_index, version=version, rooms=rooms,
         walls=layers[WALL], grey=layers[GREY], floor=layers[FLOOR],
         dock=shift(_position(blocks.get(CHARGER_BLOCK), left, top, height)),
         robot=shift(_position(blocks.get(ROBOT_BLOCK), left, top, height)),
+        path=route,
         boxes_only=boxes_only,
     )
     if crop_w > crop_h:
@@ -402,5 +458,7 @@ def _rotate(view):
     view.floor = [rect(r) for r in view.floor]
     view.dock = point(view.dock)
     view.robot = point(view.robot)
+    if view.path is not None:
+        view.path = [point(p) for p in view.path]
     view.width, view.height = view.height, view.width
     view.rotated = True

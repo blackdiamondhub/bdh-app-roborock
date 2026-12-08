@@ -150,11 +150,16 @@ def reason(error):
 RUN_ROOMS_BLOCK = 11
 
 
+MAX_DRAWING = 96 * 1024
+
+
 def parse_record_map(raw, parse_lock=None):
-    """``{"segs", "hid", "stop"}`` from a run's map, or ``None`` if unreadable.
+    """``{"segs", "hid", "stop", "drawing"}`` from a run's map, or ``None`` if unreadable.
 
     ``segs`` the run's segment ids (block 11), ``hid`` the map version in the
-    header, ``stop`` the segment drawn where the robot stopped (or ``None``).
+    header, ``stop`` the segment drawn where the robot stopped (or ``None``),
+    ``drawing`` the run's own map as the page draws it, with its cleaning path
+    (``None`` when it can't be drawn or is over :data:`MAX_DRAWING`).
     """
     if not isinstance(raw, (bytes, bytearray)):
         return None
@@ -177,18 +182,21 @@ def parse_record_map(raw, parse_lock=None):
                 segs = sorted(set(body[:n]))
         pos += head + size
         count += 1
-    stop = None
+    stop, drawing = None, None
     try:
         if parse_lock is not None:
             with parse_lock:
-                view = masks.parse(raw)
+                view = masks.parse(raw, path=True)
         else:
-            view = masks.parse(raw)
+            view = masks.parse(raw, path=True)
         if view.robot is not None:
             stop = view.room_at(*view.robot)
+        drawing = view.as_json()
+        if len(json.dumps(drawing, separators=(",", ":"))) > MAX_DRAWING:
+            drawing = None
     except masks.Unsupported:
         pass
-    return {"segs": segs, "hid": hid, "stop": stop}
+    return {"segs": segs, "hid": hid, "stop": stop, "drawing": drawing}
 
 
 # ---- the state file --------------------------------------------------------------
