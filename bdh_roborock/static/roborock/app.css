@@ -286,3 +286,57 @@ body.theme-night .rr-toast{filter:brightness(.85)}
   .rr-rotbtn svg{width:24px;height:24px}
   .rr-mapcard.land{flex-basis:auto;width:auto}
 }
+
+/* ── Last clean card and the stuck marker (0.3) ── */
+.rr-col{flex:1;min-width:0;display:flex;flex-direction:column;gap:20px}
+.rr-col > .rr-core{flex:none}
+.rr-last{display:flex;align-items:center;gap:20px;padding:18px 24px}
+.rr-lbody{flex:1;min-width:0}
+.rr-last h2{font-size:22px;font-weight:600;margin:0 0 6px}
+.rr-l1{display:flex;flex-wrap:wrap;align-items:center;gap:4px 10px;font-size:20px}
+.rr-l1 .v{display:inline-flex;align-items:center;gap:8px;font-weight:600}
+.rr-l1 .v svg{width:22px;height:22px;flex:none}
+.rr-l1 .v.ok svg{color:#4ade80}
+.rr-l1 .v.bad{color:#fca5a5}
+.rr-l1 .v.bad svg{color:#f87171}
+.rr-l1 .v.slate{color:var(--t2)}
+.rr-l1 .when{color:var(--t2)}
+.rr-l2{font-size:18px;color:var(--t2);margin-top:4px;overflow-wrap:anywhere}
+.rr-seen{flex:none;min-height:56px}
+.rr-last.failed{box-shadow:inset 4px 0 0 #dc2626}
+/* While it needs help on the overlay or phone, the map sits right under the header. */
+.rr-mapcard.top{flex:none;width:auto;align-self:stretch}
+.rr-mapcard.top .rr-map{max-height:calc(100vh - 300px)}
+/* The marker: red core, white "!", 3 px white edge and a 2 px dark edge. A
+   1 Hz ring pulses out to 2.5x and fades; the core steps red/white every 500 ms. */
+.rr-map .stuck .core{fill:#dc2626}
+.rr-map .stuck .edge-w{fill:#fff}
+.rr-map .stuck .edge-d{fill:#0B0D10}
+.rr-map .stuck .bang{font-weight:800;fill:#fff;stroke:none;text-anchor:middle;paint-order:normal}
+.rr-map .stuck .pulse{fill:none;stroke:#dc2626;stroke-width:3;transform-box:fill-box;transform-origin:center;animation:rr-pulse 1s ease-out infinite}
+.rr-map .stuck.current .core{animation:rr-core 1s steps(1,end) infinite}
+.rr-map .stuck.current .bang{animation:rr-bang 1s steps(1,end) infinite}
+.rr-map .stuck .ring-d{fill:rgba(11,13,16,.55);stroke:#0B0D10;stroke-width:7}
+.rr-map .stuck .hollow{fill:none;stroke:#dc2626;stroke-width:3}
+.rr-map .stuck .bang.hollow{fill:#fca5a5}
+@keyframes rr-pulse{0%{transform:scale(1);opacity:.9}100%{transform:scale(2.5);opacity:0}}
+@keyframes rr-core{0%{fill:#dc2626}50%{fill:#fff}}
+@keyframes rr-bang{0%{fill:#fff}50%{fill:#dc2626}}
+body.theme-night .rr-map .stuck .core{fill-opacity:1;opacity:1}
+body.theme-night .rr-map .stuck .pulse{animation-name:rr-pulse-night}
+@keyframes rr-pulse-night{0%{transform:scale(1);opacity:.7}100%{transform:scale(2.5);opacity:0}}
+@media (prefers-reduced-motion:reduce){
+  .rr-map .stuck .pulse{animation:none;transform:scale(2);opacity:.45}
+  .rr-map .stuck.current .core{animation:none;fill:#dc2626}
+  .rr-map .stuck.current .bang{animation:none;fill:#fff}
+}
+@media (max-width:700px){
+  .rr-col{gap:14px}
+  .rr-last{flex-direction:column;align-items:stretch;gap:12px;padding:14px 16px}
+  .rr-last h2{font-size:18px}
+  .rr-l1{font-size:16px}
+  .rr-l1 .v svg{width:18px;height:18px}
+  .rr-l2{font-size:15px}
+  .rr-seen{width:100%;min-height:48px}
+  .rr-mapcard.top .rr-map{max-height:calc(100vh - 260px)}
+}

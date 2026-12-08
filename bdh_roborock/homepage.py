@@ -51,6 +51,11 @@ def status(mode=None):
         return Status("Paused" + pct, level=ON, refresh=30)
     if state in ui.RETURNING:
         return Status("Going back to the dock", level=ON, refresh=30)
+    from . import history
+
+    failure = history.peek(store.duid_hash(robot["device"]["duid"])).get("failure")
+    if failure is not None and not failure.get("acked"):
+        return Status("Last clean didn't finish", level=WARN)
     if state in ui.CHARGING | ui.CHARGED:
         return Status("Docked" + pct, level=INFO)
     return Status("Ready" + pct, level=INFO)

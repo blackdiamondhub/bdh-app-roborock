@@ -204,6 +204,9 @@ class MapSnap:
     # When the robot made the map drawn (the binding's add_time, equal on both
     # reads), else None: with ``index`` it says which map this drawing is.
     made: int = None
+    # When this drawing was asked for (the clock just before the request): a
+    # robot position is "where it is now" only if asked after the error began.
+    asked: float = None
 
 
 NO_DRAWING = MapSnap()
@@ -804,6 +807,14 @@ class Connection:
         self._map_views = {}
         self.viewer_at = 0.0
         self.job = None
+        self.watcher = None         # history.Watcher: runs, the last clean, the failure push
+        self._map_force = False     # an error began: fetch a new drawing (never join one in flight)
+
+    @property
+    def episode(self):
+        """``{"start", "error"}`` while the robot is in error, else ``None``."""
+        watcher = self.watcher
+        return watcher.episode if watcher is not None else None
 
     # ---- the drawing, one immutable snapshot -----------------------------------
 
@@ -877,6 +888,10 @@ class Connection:
                 self.room_names.update(cached["rooms"])
             if isinstance(cached.get("map_id"), str):
                 self.map_id = cached["map_id"]
+            from . import history
+
+            self.watcher = history.Watcher(store.duid_hash(robot["device"]["duid"]), _Reader(self),
+                                           self._clock, parse_lock=self._parse_lock)
             self.started = self._clock()
             self._loop = asyncio.new_event_loop()
             self._thread = threading.Thread(target=self._run, name="roborock", daemon=True)
@@ -1112,13 +1127,20 @@ class Connection:
                     if not self.mapping or now - (self.mapping_at or 0) > 60:
                         await self.refresh_mapping()
                 busy = bool(self.status and self.status.get("in_cleaning"))
+                # In error, until a drawing asked for after the error began is in,
+                # keep asking at the cleaning rate: it shows where the robot is.
+                episode = self.episode
+                if episode is not None and not (self._map.asked is not None
+                                                and self._map.asked >= episode["start"]):
+                    busy = True
                 # A new binding revision (rooms renamed, merged or split) gets a
                 # drawing fetched under it straight away, once per revision.
                 rebind = (self.binding is not None and self._map.bind != self.binding.rev
                           and self._map_asked != self.binding.rev)
                 if rebind:
                     self._map_asked = self.binding.rev
-                if rebind or now - last_map > (MAP_REFRESH_ACTIVE if busy else MAP_REFRESH_IDLE) \
+                force, self._map_force = self._map_force, False
+                if force or rebind or now - last_map > (MAP_REFRESH_ACTIVE if busy else MAP_REFRESH_IDLE) \
                         or self.map_raw is None:
                     if await self.refresh_map():
                         last_map = now
@@ -1127,6 +1149,13 @@ class Connection:
                 if now - last_names > 3600:
                     last_names = now
                     await self._check_account(user_data)
+                if self.watcher is not None and not self.closed:
+                    try:
+                        await self.watcher.tick()
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as err:  # noqa: BLE001 - the watch never stops the poll
+                        _LOGGER.warning("Roborock run watch failed: %s", type(err).__name__)
             active = self._clock() - self.viewer_at < VIEWER_TTL
             self._wake.clear()
             try:
@@ -1161,6 +1190,16 @@ class Connection:
         self.last_error = None
         if self.binding is not None and current_map(status) != self.binding.flag:
             self._unbind("map_changed")
+        watcher = self.watcher
+        if watcher is not None:
+            before = watcher.episode
+            watcher.on_status(status, self.status_at)
+            if watcher.episode is not None and watcher.episode is not before:
+                # A new error: ask for a new drawing after this moment (one already
+                # in flight was asked before it, so it can't show where it stopped).
+                self._map_force = True
+                if self._wake is not None:
+                    self._wake.set()
         self._track_job()
         try:
             # status_at is when this sample was read: the cache's own "updated"
@@ -1303,6 +1342,7 @@ class Connection:
             try:
                 if before is None:
                     raise masks.Unsupported("no active map flag")
+                asked = self._clock()
                 raw = await asyncio.wait_for(
                     self._channel.map_rpc_channel.send_command("get_map_v1"), 20)
                 if not isinstance(raw, (bytes, bytearray)):
@@ -1318,7 +1358,7 @@ class Connection:
                 return False
             proof = first.rev if first and second and first.rev == second.rev else None
             made = first.add_time if first and second and first.add_time == second.add_time else None
-            self._map = MapSnap(bytes(raw), before, self._clock(), proof, made)
+            self._map = MapSnap(bytes(raw), before, self._clock(), proof, made, asked)
             self.map_error = None
             self._map_failed = None
             return True
@@ -1630,6 +1670,42 @@ class Connection:
 
 def _first(result):
     return result[0] if isinstance(result, list) and result else result
+
+
+class _Reader:
+    """The run history reads for :class:`history.Watcher`: guarded reads, never writes.
+
+    Local TCP when it is up, else the cloud RPC channel (a read either way;
+    the guard's two layers check each one). The run's map only comes over
+    the cloud map channel.
+    """
+
+    def __init__(self, conn):
+        self.conn = conn
+
+    async def _read(self, method, params=None):
+        channel = self.conn._channel
+        if channel is None:
+            raise Refused("unverified")
+        if channel.is_local_connected:
+            try:
+                return await self.conn._local_call(method, params, READ_TIMEOUT)
+            except (Unconfirmed, RobotError):
+                raise Refused("unverified") from None
+        return await asyncio.wait_for(channel.rpc_channel.send_command(method, params=params), READ_TIMEOUT)
+
+    async def summary(self):
+        return await self._read("get_clean_summary")
+
+    async def record(self, record_id):
+        return await self._read("get_clean_record", [record_id])
+
+    async def record_map(self, record_id):
+        channel = self.conn._channel
+        if channel is None:
+            raise Refused("unverified")
+        return await asyncio.wait_for(
+            channel.map_rpc_channel.send_command("get_clean_record_map", params={"start_time": record_id}), 20)
 
 
 def _identity(robot=None, user_data=None):

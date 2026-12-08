@@ -30,8 +30,9 @@ def _admin_or_404(request):
 @require_GET
 def index(request):
     admin = is_admin(request)
+    show = "last" if request.GET.get("show") == "last" else ""
     return render(request, "roborock/index.html",
-                  {"admin": admin, "initial": ui.build(connection.manager(), admin)})
+                  {"admin": admin, "show": show, "initial": ui.build(connection.manager(), admin)})
 
 
 @require_GET
@@ -77,6 +78,23 @@ def command(request):
     _LOGGER.info("Roborock %s by %s: %s (%s)", data["action"], "admin" if is_admin(request) else "guest",
                  result["result"], result["reason"])
     return JsonResponse(result)
+
+
+@require_POST
+def seen(request):
+    """Mark the failed last clean as seen. Anyone at the screen may; only while it is back and healthy."""
+    from . import history
+
+    if not connection.lan_granted() or not store.home_data():
+        return JsonResponse({"ok": False, "reason": "notready"}, status=400)
+    conn = connection.manager()
+    status = conn.status
+    fresh = conn.status_at is not None and time.time() - conn.status_at < connection.STALE_AFTER
+    if conn.watcher is None or status is None or not fresh or not history.is_healthy(status):
+        return JsonResponse({"ok": False, "reason": "busy"}, status=409)
+    done = conn.watcher.acknowledge()
+    _LOGGER.info("Roborock last clean marked seen by %s", "admin" if is_admin(request) else "guest")
+    return JsonResponse({"ok": done})
 
 
 # ---- settings (admin only) ------------------------------------------------------

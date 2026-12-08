@@ -12,6 +12,8 @@
      data-state-url="{% url 'roborock_state' %}"
      data-map-url="{% url 'roborock_map' %}"
      data-command-url="{% url 'roborock_command' %}"
+     data-seen-url="{% url 'roborock_seen' %}"
+     data-show="{{ show }}"
      data-settings-url="{% url 'roborock_settings' %}"
      data-admin="{{ admin|yesno:'1,0' }}">
   {% csrf_token %}

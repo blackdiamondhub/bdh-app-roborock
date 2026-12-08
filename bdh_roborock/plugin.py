@@ -28,4 +28,6 @@ spec = PluginSpec(
     # Phase 0 peaked at 124 MB with the library's device manager; this app
     # connects one robot directly. Measured in the sandbox: see the README.
     memory_mb=192,
+    # Only to tell the admin when a clean didn't finish (once per run; see history.py).
+    permissions=("notify.phone",),
 )
