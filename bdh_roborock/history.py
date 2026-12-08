@@ -71,7 +71,7 @@ RECORD_SLACK = 120           # robot clock vs hub clock when matching a run to i
 RECONCILE_EVERY = 3600
 KEEP_IDS = 40
 MAX_WAKES = 24             # learned wakes plus any whose cancel is still failing
-MAX_CLAIMS = 8
+MAX_CLAIMS = 16
 
 _lock = threading.RLock()
 
@@ -249,9 +249,10 @@ def load(robot):
 
 
 def claims_of(state):
-    """``{run id: "open" | "sent" | "uncertain"}``: the runs a push was claimed for."""
+    """``{run id or "rec:" record id: "open" | "sent" | "uncertain"}``: what a push was claimed for."""
     claim = state.get("claim") or {}
-    return {k: v for k, v in claim.items() if isinstance(k, str) and k.isdigit() and isinstance(v, str)}
+    return {k: v for k, v in claim.items()
+            if isinstance(k, str) and k.removeprefix("rec:").isdigit() and isinstance(v, str)}
 
 
 def save(state):
@@ -294,12 +295,18 @@ def _cancel_all(value):
         except Exception as err:  # noqa: BLE001
             _LOGGER.warning("Roborock: couldn't cancel wake %s: %s", key, type(err).__name__)
             left.append(key)
-    for key in ("run", "watch"):
+    _release_holds()
+    return left
+
+
+def _release_holds():
+    from bdh_sdk import lifecycle
+
+    for key in ("run", "watch", "check"):
         try:
             lifecycle.release(key)
         except Exception:  # noqa: BLE001
             pass
-    return left
 
 
 def forget():
@@ -311,6 +318,8 @@ def forget():
     with _lock:
         value = _read_raw()
         left = _cancel_all(value) if value is not None else []
+        if value is None:
+            _release_holds()          # a first catch-up may hold the app before any state is written
         _unlink()
         if left:
             tomb = _empty(None)
@@ -743,12 +752,15 @@ class Watcher:
         end of the wait, the run gets no push (the tile still shows the record).
         """
         first, best = ending["first"], None
+        others = [e["first"] for e in self.endings if e is not ending] + ([self.run["first"]] if self.run else [])
         for item in self.recent:
             rec = item[0]
             end = max(rec.end, rec.begin)
             if not rec.begin - RECORD_SLACK <= first <= end:
                 continue
             gap = max(0, rec.begin - first)
+            if gap and any(rec.begin - RECORD_SLACK <= o <= end for o in others):
+                continue          # on slack alone, and another run fits it too: not this run's to claim
             if best is None or gap < best[0]:
                 best = (gap, item)
         return best[1] if best else None
@@ -763,7 +775,7 @@ class Watcher:
                 self.endings.remove(ending)
                 rec, verdict = found
                 if verdict == FAILED:
-                    await self._push(ending, "record", rec.end or int(now), rec.error)
+                    await self._push(ending, "record", rec.end or int(now), rec.error, record=rec.begin)
             elif now - ending["at"] >= RECORD_WAIT:
                 _LOGGER.info("Roborock: no record for a run after %d min", RECORD_WAIT // 60)
                 self.endings.remove(ending)
@@ -771,22 +783,28 @@ class Watcher:
                 ending["next"] = now + RECORD_EVERY
         await self._release_run()
 
-    async def _push(self, run, kind, at, error):
-        """At most one push per watched run: the claim is on disk before the hub is asked."""
+    async def _push(self, run, kind, at, error, record=None):
+        """At most one push per watched run and per record: the claim is on disk before the hub is asked."""
         if not run.get("eligible"):
             return
         key = str(run["first"])
         claims = claims_of(self.state)
-        if key in claims:
+        rkey = None if record is None else f"rec:{record}"
+        if key in claims or rkey in claims:
+            if rkey is not None and rkey not in claims:
+                # Its run already pushed (a live error): the record is spoken for too.
+                self.state["claim"] = dict(list(claims.items())[-(MAX_CLAIMS - 1):] + [(rkey, claims[key])])
+                self._save()
             return
-        self.state["claim"] = dict(list(claims.items())[-(MAX_CLAIMS - 1):] + [(key, "open")])
+        new = [(key, "open")] + ([(f"rec:{record}", "open")] if record is not None else [])
+        self.state["claim"] = dict(list(claims.items())[-(MAX_CLAIMS - len(new)):] + new)
         if not self._save():
             self.state["claim"] = claims or None    # fail closed: no durable claim, no push
             return
         title, body = push_text(kind, at, error)
         ok = await self._hub(self.notify.phone, title, body, key=f"run:{run['first']}",
                              priority="default", click=PUSH_CLICK)
-        self.state["claim"] = {**claims_of(self.state), key: "sent" if ok else "uncertain"}
+        self.state["claim"] = {**claims_of(self.state), **{k: "sent" if ok else "uncertain" for k, _ in new}}
         self._save()
 
     # -- marking seen (request thread) --

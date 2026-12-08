@@ -356,7 +356,7 @@ class RunBindingTests(WatcherBase, SimpleTestCase):
         self.reader.records.update({first1 - 5: r1, first2 - 5: r2})
         self.sample(HEALTHY, step=history.RECORD_EVERY)
         self.assertEqual([p["title"] for p in self.pushes()], ["Clean didn't finish"])
-        self.assertEqual(self.watcher.state["claim"], {str(first1): "sent"})
+        self.assertEqual(self.watcher.state["claim"], {str(first1): "sent", f"rec:{first1 - 5}": "sent"})
         self.assertEqual(self.watcher.endings, [])
         self.assertNotIn("run", self.broker.holds)
 
@@ -384,6 +384,23 @@ class RunBindingTests(WatcherBase, SimpleTestCase):
         self.assertEqual(self.pushes(), [])
         self.assertEqual(self.watcher.endings, [])
         self.assertIsNone(self.watcher.state["claim"])
+
+    def test_a_manual_stop_never_pushes_for_the_next_runs_failed_record(self):
+        """Reverse order: A is stopped by hand, B starts, gets stuck (one push), and B's record lands before A's."""
+        self.sample(HEALTHY)
+        first_a = self.sample(CLEANING)
+        self.sample(HEALTHY)                          # A stopped by hand; its record is late
+        first_b = self.sample(CLEANING)
+        self.sample(STUCK)                            # B's live error: the one push
+        self.sample(HEALTHY)                          # B sent home
+        self.assertEqual(len(self.pushes()), 1)
+        self.reader.records[first_b - 5] = dict(record(first_b - 5, error=8, complete=0, finish=34), end=first_b + 90)
+        self.sample(HEALTHY, step=history.RECORD_EVERY)
+        self.reader.records[first_a - 5] = dict(record(first_a - 5, complete=0, finish=60), end=first_a + 35)
+        self.sample(HEALTHY, step=history.RECORD_WAIT)
+        self.assertEqual([p["key"] for p in self.pushes()], [f"run:{first_b}"], "one push, none for A")
+        self.assertNotIn(str(first_a), self.watcher.state["claim"])
+        self.assertIn(f"rec:{first_b - 5}", self.watcher.state["claim"], "B's record is spoken for")
 
     def test_a_live_error_is_pushed_for_its_own_run(self):
         self.sample(HEALTHY)
@@ -629,6 +646,14 @@ class ScheduleTests(WatcherBase, SimpleTestCase):
         asyncio.run(self.watcher.reconcile(self.clock.now + history.RECORD_EVERY))
         self.assertNotIn("check:0200", self.broker.wakes)
         self.assertEqual(history.peek(self.robot)["wakes"], ["check:0300", "pre:0300"])
+
+    def test_unlink_releases_a_catch_up_lease_before_any_state(self):
+        from bdh_sdk import lifecycle
+
+        lifecycle.hold("check", self.watcher._at(self.clock.now + 600), "reading a scheduled clean")
+        self.assertIsNone(history._read_raw())
+        history.forget()
+        self.assertNotIn("check", self.broker.holds)
 
     def test_unlink_keeps_only_the_wakes_it_couldnt_cancel(self):
         from unittest.mock import patch
