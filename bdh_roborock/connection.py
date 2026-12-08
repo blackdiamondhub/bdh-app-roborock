@@ -201,6 +201,9 @@ class MapSnap:
     # The binding revision this drawing was fetched between (the same on a
     # local binding read just before and just after the fetch), else None.
     bind: str = None
+    # When the robot made the map drawn (the binding's add_time, equal on both
+    # reads), else None: with ``index`` it says which map this drawing is.
+    made: int = None
 
 
 NO_DRAWING = MapSnap()
@@ -797,6 +800,7 @@ class Connection:
         self.room_names = {}
         self.map_id = None          # stable id of the robot's map (rotation key), see Binding.map_id
         self.map_error = None
+        self._map_failed = None     # the (reason, kept) last logged: a repeat isn't logged again
         self._map_views = {}
         self.viewer_at = 0.0
         self.job = None
@@ -1287,8 +1291,9 @@ class Connection:
         Without the local session the drawing is display-only.
 
         The drawing is labelled with the status flag read just before and
-        after the fetch; on a mismatch or any failure the old drawing is
-        dropped too. The drawing never authorises a write: see
+        after the fetch; on a mismatch or any failure the old drawing is kept
+        only while it is of the still-active map (:meth:`_drop_map`). The
+        drawing never authorises a write: see
         :meth:`_read_binding`.
         """
         async with self._map_lock:
@@ -1304,20 +1309,37 @@ class Connection:
                     raise masks.Unsupported("map reply is not bytes")
                 masks.read_header(bytes(raw))
             except Exception as err:  # noqa: BLE001
-                self._drop_map(type(err).__name__)
+                self._drop_map(type(err).__name__, first)
                 return False
             second = self.binding if first and await self.refresh_binding() else None
             after = second.flag if second else (current_map(self.status) if await self.refresh_status() else None)
             if after != before:
-                self._drop_map("MapChanged")
+                self._drop_map("MapChanged", second)
                 return False
             proof = first.rev if first and second and first.rev == second.rev else None
-            self._map = MapSnap(bytes(raw), before, self._clock(), proof)
+            made = first.add_time if first and second and first.add_time == second.add_time else None
+            self._map = MapSnap(bytes(raw), before, self._clock(), proof, made)
             self.map_error = None
+            self._map_failed = None
             return True
 
-    def _drop_map(self, reason):
-        self._map = NO_DRAWING
+    def _drop_map(self, reason, fresh=None):
+        """A failed refresh keeps a good drawing only while it is provably of
+        the map the robot has now: the same slot and the same creation time on
+        ``fresh``, a local binding read during this very refresh (the cloud map
+        channel times out now and then, mostly while cleaning). A re-made map,
+        another map, or no binding read now (an older one proves nothing)
+        drops the drawing. Taps still need the drawing's
+        own binding proof, so a kept drawing never widens them."""
+        old, b = self._map, fresh
+        keep = (old.raw is not None and old.made is not None and b is not None
+                and old.index == b.flag == current_map(self.status) and old.made == b.add_time)
+        if not keep:
+            self._map = NO_DRAWING
+        if (reason, keep) != self._map_failed:
+            self._map_failed = (reason, keep)
+            _LOGGER.info("map refresh failed (%s); %s", reason,
+                         "kept the last drawing" if keep else "no drawing")
         self.map_error = reason
 
     async def _check_account(self, user_data):

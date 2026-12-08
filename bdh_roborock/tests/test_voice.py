@@ -63,6 +63,26 @@ class MatcherTests(SimpleTestCase):
         self.assertEqual(voice.match_one("gallery", NAMES), (None, [18, 19]))
         self.assertEqual(voice.match_one("garage", NAMES), (None, []))
 
+    def test_a_trailing_floor_or_room_is_dropped_only_for_an_exact_name(self):
+        rooms = {1: "Studio", 2: "Studio Nook area", 3: "Gallery 1", 4: "Gallery 2", 5: "Media room", 6: "Media",
+                 7: "Ground floor"}
+        for said, seg in (("studio floor", 1), ("the Studio floors", 1), ("studio room", 1),
+                          ("studio nook area floor", 2),
+                          # The word is part of a name: that name wins, nothing is dropped.
+                          ("media room", 5), ("media", 6), ("ground floor", 7)):
+            self.assertEqual(voice.match_one(said, rooms), (seg, None), said)
+        # Still ambiguous or unknown: never a guess.
+        self.assertEqual(voice.match_one("gallery", rooms), (None, [3, 4]))
+        self.assertIsNone(voice.match_one("gallery floor", rooms)[0])
+        self.assertIsNone(voice.match_one("studio nook floor", rooms)[0])
+        self.assertIn("ambiguous", voice.match_rooms("studio floor and gallery", rooms))
+        # The exact tiers (as said, then with the trailing word dropped) come before any split.
+        rooms = {1: "Bed", 2: "Bath", 3: "Bed and Bath", 4: "Living, Dining"}
+        for said, want in (("bed and bath floor", [3]), ("bed and bath", [3]), ("Living, Dining floor", [4]),
+                           ("bed floor and bath", [1, 2]), ("bed, bath room", [1, 2]),
+                           ("bed and bath floor, living, dining", [3, 4])):
+            self.assertEqual(voice.match_rooms(said, rooms), {"segs": want}, said)
+
     def test_lists_and_joined_names(self):
         self.assertEqual(voice.match_rooms("studio and the pantry", NAMES), {"segs": [16, 17]})
         self.assertEqual(voice.match_rooms("Studio, gallery 1; studio", NAMES), {"segs": [16, 18]})
@@ -136,6 +156,27 @@ class VoiceTests(LiveBase, SimpleTestCase):
         self.assertEqual(out, {"result": "ambiguous", "candidates": ["Gallery 1", "Gallery 2"], "resolved": [],
                                "say": "Which one: Gallery 1 or Gallery 2?"})
         self.nothing_sent()
+
+    def test_clean_the_studio_floor_sends_without_asking(self):
+        out = self.run_tool("clean_rooms", {"rooms": "the studio floor"})
+        self.assertEqual(out.answer, {"result": "sent", "say": "Sent to the robot to clean Studio."})
+        self.assertEqual(self.robot.writes, [("app_segment_clean", [{"segments": [16]}])])
+
+    def test_a_compound_name_with_a_trailing_floor_is_one_room_not_split(self):
+        # Reviewer's repro: "Bed and bath floor" must be the one room, never Bed + Bath.
+        name_rooms(self.robot, {**NAMES, 16: "Bed", 17: "Bath"})
+        out = self.run_tool("clean_rooms", {"rooms": "bed and bath floor"})
+        self.assertEqual(out.answer, {"result": "sent", "say": "Sent to the robot to clean Bed and bath."})
+        self.assertEqual(self.robot.writes, [("app_segment_clean", [{"segments": [20]}])])
+
+    def test_a_real_list_still_splits_next_to_a_compound_name(self):
+        name_rooms(self.robot, {**NAMES, 16: "Bed", 17: "Bath"})
+        out = self.run_tool("clean_rooms", {"rooms": "bed and the pantry floor, bath"})
+        self.assertEqual(out["result"], "unknown_room")
+        self.nothing_sent()   # "pantry floor" isn't a room now: nothing goes until it's all resolved
+        out = self.run_tool("clean_rooms", {"rooms": "bed floor and bath, gallery 2"})
+        self.assertEqual(out.answer["result"], "sent")
+        self.assertEqual(self.robot.writes, [("app_segment_clean", [{"segments": [16, 17, 19]}])])
 
     def test_a_partly_resolved_request_sends_nothing(self):
         for rooms in ("studio, gallery", "studio, garage", "studio and garage"):

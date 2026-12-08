@@ -121,6 +121,8 @@ def normalise(text):
 
 # Words that may surround a room's name without naming another room ("the pantry room").
 _FILLER = frozenset({"room", "area", "please", "just", "only", "too", "also", "now"})
+# A trailing word that may be dropped when the rest is a room's exact full name.
+_GENERIC = frozenset({"floor", "floors", "room"})
 
 
 def _contains(words, part):
@@ -140,22 +142,39 @@ def _digits(key):
     return [w for w in key.split() if w.isdigit()]
 
 
-def match_one(piece, rooms):
-    """``piece`` against ``{seg: name}``: ``(seg, None)`` or ``(None, candidates)``.
-
-    Tiers, first that hits wins: the exact name; a whole-word part of a name
-    (or a name inside what was said); a close spelling. More than one hit in a
-    tier is ambiguous (candidates); none at all is ``(None, [])``.
-    """
-    key = normalise(piece)
-    if not key:
-        return None, []
-    norm = {seg: normalise(name) for seg, name in rooms.items()}
+def _exact(key, norm):
+    """The exact-name tiers, on a normalised ``key`` against ``{seg: normalised
+    name}``: the full name, else the full name once a trailing floor/floors/room
+    is dropped ("kitchen floor"). ``(seg, None)``, ``(None, [segs])`` for two
+    rooms with that very name, or ``None`` when neither tier hits."""
     exact = [seg for seg, n in norm.items() if n == key]
     if len(exact) == 1:
         return exact[0], None
     if exact:
         return None, exact
+    words = key.split()
+    if len(words) > 1 and words[-1] in _GENERIC:
+        trimmed = [seg for seg, n in norm.items() if n == " ".join(words[:-1])]
+        if len(trimmed) == 1:
+            return trimmed[0], None
+    return None
+
+
+def match_one(piece, rooms):
+    """``piece`` against ``{seg: name}``: ``(seg, None)`` or ``(None, candidates)``.
+
+    Tiers, first that hits wins: the exact name (or exact once a trailing
+    floor/room is dropped); a whole-word part of a name (or a name inside what
+    was said); a close spelling. More than one hit in a tier is ambiguous
+    (candidates); none at all is ``(None, [])``.
+    """
+    key = normalise(piece)
+    if not key:
+        return None, []
+    norm = {seg: normalise(name) for seg, name in rooms.items()}
+    hit = _exact(key, norm)
+    if hit is not None:
+        return hit
     words = key.split()
     part = [seg for seg, n in norm.items() if _contains(n.split(), words) or _within(words, n.split())]
     if len(part) == 1:
@@ -170,14 +189,15 @@ def match_one(piece, rooms):
     return None, close
 
 
-def _pieces(text, names):
+def _pieces(text, norm):
     """``text`` split at commas and semicolons, except where consecutive pieces
-    together are exactly one room's full name ("Living, Dining")."""
+    together are exactly one room's full name ("Living, Dining", or with a
+    trailing floor/room: "Living, Dining floor")."""
     pieces = [p.strip() for p in re.split(r"[,;]", text) if p.strip()]
     out, i = [], 0
     while i < len(pieces):
         for j in range(len(pieces), i, -1):
-            if j == i + 1 or normalise(" ".join(pieces[i:j])) in names:
+            if j == i + 1 or _exact(normalise(" ".join(pieces[i:j])), norm) is not None:
                 out.append(" ".join(pieces[i:j]))
                 i = j
                 break
@@ -189,11 +209,13 @@ def match_rooms(text, rooms):
     ``{"ambiguous": piece, "candidates": [seg...]}`` / ``{"unknown": piece}``, with
     the rooms that did resolve as ``resolved`` (never sendable: no ``segs``)."""
     segs, problems = [], []
-    for piece in _pieces(text, {normalise(n) for n in rooms.values()}):
+    norm = {seg: normalise(name) for seg, name in rooms.items()}
+    for piece in _pieces(text, norm):
         key = normalise(piece)
-        if re.search(r"\b(and|plus)\b", key) and key not in {normalise(n) for n in rooms.values()}:
+        if re.search(r"\b(and|plus)\b", key) and _exact(key, norm) is None:
             # "studio and pantry" (or "studio & pantry"): split unless the whole
-            # phrase is a room's own name ("bed and bath").
+            # phrase is a room's own name, as said or with a trailing floor/room
+            # ("bed and bath", "bed and bath floor").
             parts = [(p, *match_one(p, rooms)) for p in re.split(r"\b(?:and|plus)\b", key) if p.strip()]
         else:
             parts = [(piece, *match_one(piece, rooms))]
