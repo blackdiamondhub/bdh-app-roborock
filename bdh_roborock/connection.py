@@ -1309,12 +1309,12 @@ class Connection:
                     raise masks.Unsupported("map reply is not bytes")
                 masks.read_header(bytes(raw))
             except Exception as err:  # noqa: BLE001
-                self._drop_map(type(err).__name__)
+                self._drop_map(type(err).__name__, first)
                 return False
             second = self.binding if first and await self.refresh_binding() else None
             after = second.flag if second else (current_map(self.status) if await self.refresh_status() else None)
             if after != before:
-                self._drop_map("MapChanged")
+                self._drop_map("MapChanged", second)
                 return False
             proof = first.rev if first and second and first.rev == second.rev else None
             made = first.add_time if first and second and first.add_time == second.add_time else None
@@ -1323,14 +1323,15 @@ class Connection:
             self._map_failed = None
             return True
 
-    def _drop_map(self, reason):
+    def _drop_map(self, reason, fresh=None):
         """A failed refresh keeps a good drawing only while it is provably of
         the map the robot has now: the same slot and the same creation time on
-        a fresh local binding (the cloud map channel times out now and then,
-        mostly while cleaning). A re-made map, another map, or no local
-        binding to confirm it drops the drawing. Taps still need the drawing's
+        ``fresh``, a local binding read during this very refresh (the cloud map
+        channel times out now and then, mostly while cleaning). A re-made map,
+        another map, or no binding read now (an older one proves nothing)
+        drops the drawing. Taps still need the drawing's
         own binding proof, so a kept drawing never widens them."""
-        old, b = self._map, self.binding
+        old, b = self._map, fresh
         keep = (old.raw is not None and old.made is not None and b is not None
                 and old.index == b.flag == current_map(self.status) and old.made == b.add_time)
         if not keep:

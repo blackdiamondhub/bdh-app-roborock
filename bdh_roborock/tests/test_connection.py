@@ -496,6 +496,19 @@ class BindingTests(LiveBase, SimpleTestCase):
                 finally:
                     self.robot.on_map, self.robot.map_bytes = None, good
 
+    def test_failed_map_fetch_without_a_fresh_local_binding_drops_the_drawing(self):
+        # The local link dropped: the old binding is still held, but it was not
+        # read during this refresh, so it can't confirm the drawing.
+        self.assertIsNotNone(self.conn.map_raw)
+        held = self.conn.binding
+        self.assertIsNotNone(held)
+        self.local.is_connected = False
+        self.robot.map_bytes = b"not a map"
+        self.assertFalse(self.conn.call(self.conn.refresh_map(), 5))
+        self.assertIsNone(self.conn.map_raw, "an old binding proves nothing")
+        self.assertEqual(ui.map_json(self.conn)["off"], "unavailable")
+        self.assertFalse(any(r.get("tap") for r in ui.map_json(self.conn).get("rooms", [])))
+
     def test_failed_map_fetch_drops_a_drawing_of_a_map_remade_in_the_same_slot(self):
         self.assertIsNotNone(self.conn.map_raw)
         self.robot.add_time += 1                  # the robot re-made its map; same slot
