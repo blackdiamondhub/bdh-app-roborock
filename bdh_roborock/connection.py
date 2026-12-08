@@ -821,6 +821,7 @@ class Connection:
         self.viewer_at = 0.0
         self.job = None
         self.watcher = None         # history.Watcher: runs, the last clean, the failure push
+        self.history_job = None     # runs.Job: the History tab's refresh (#15)
         self._map_force = False     # an error began: fetch a new drawing (never join one in flight)
 
     @property
@@ -901,10 +902,12 @@ class Connection:
                 self.room_names.update(cached["rooms"])
             if isinstance(cached.get("map_id"), str):
                 self.map_id = cached["map_id"]
-            from . import history
+            from . import history, runs
 
-            self.watcher = history.Watcher(store.duid_hash(robot["device"]["duid"]), _Reader(self),
-                                           self._clock, parse_lock=self._parse_lock)
+            robot_hash = store.duid_hash(robot["device"]["duid"])
+            self.watcher = history.Watcher(robot_hash, _Reader(self), self._clock, parse_lock=self._parse_lock,
+                                           rows=runs.Rows(robot_hash, (store.account() or {}).get("link")))
+            self.history_job = runs.Job(self._clock)
             self.started = self._clock()
             self._loop = asyncio.new_event_loop()
             self._thread = threading.Thread(target=self._run, name="roborock", daemon=True)
@@ -1129,6 +1132,31 @@ class Connection:
         watcher = self.watcher
         if watcher is not None:
             watcher.want_schedule(self._clock())
+
+    def history_refresh(self):
+        """The History tab opened or Refresh was tapped: start one job (#15). Returns the job's view.
+
+        At most one at a time, and none within ``runs.JOB_AGAIN`` of the last
+        one ending (someone flicking between tabs). Never waits for it.
+        """
+        from . import runs
+
+        job, watcher, loop = self.history_job, self.watcher, self._loop
+        if job is None or watcher is None or loop is None or self.closed:
+            return None
+        if not job.due(self._clock()):
+            return job.view()
+        link = watcher.rows.link or runs.ensure_link()
+        with self._lock:
+            if not job.due(self._clock()):
+                return job.view()
+            watcher.rows.link = watcher.rows.link or link
+            job.running, job.result = True, None
+        try:
+            job.future = asyncio.run_coroutine_threadsafe(runs.run_job(self, job), loop)
+        except RuntimeError:       # the loop closed meanwhile
+            job.running = False
+        return job.view()
 
     async def _poll_loop(self, user_data):
         last_map = 0.0
@@ -1543,7 +1571,8 @@ class Connection:
             time.sleep(0.1)
         return True
 
-    def command(self, action, segments=None, rev=None, passes=1, gen=None, *, deadline=None, shortcut=False):
+    def command(self, action, segments=None, rev=None, passes=1, gen=None, *, deadline=None, shortcut=False,
+                via="hub"):
         """Run a write from a request thread. Returns ``{"result", "reason"}``.
 
         ``gen`` is the link the page chose on; the view requires it, and when
@@ -1555,7 +1584,8 @@ class Connection:
         sent with less than :data:`SEND_RESERVE` left before it.
         ``shortcut`` re-checks the quick action's own eligibility
         (:func:`eligible`) on the fresh status, under the lock; a tap that no
-        longer applies sends nothing and is ``stale``.
+        longer applies sends nothing and is ``stale``. ``via`` ("hub" or
+        "voice") is who asked, for the History tab's "how it started".
         """
         if not lan_granted():
             return {"result": NOT_SENT, "reason": "notready"}
@@ -1572,6 +1602,7 @@ class Connection:
         except Refused as err:
             return {"result": NOT_SENT, "reason": err.code}
         request["shortcut"] = bool(shortcut)
+        request["via"] = "voice" if via == "voice" else "hub"
         # The deadline starts now, at admission (or earlier, the caller's): a
         # request that waits for the loop past it is refused before anything is sent.
         now = time.monotonic()
@@ -1665,6 +1696,10 @@ class Connection:
             # The robot answered "no" with an error object: nothing started.
             raise Refused("robot_refused") from None
         if is_ack(result):
+            watcher = self.watcher
+            if watcher is not None and request["action"] in ("rooms", "whole"):
+                # On the loop, before any later status sample can show the run start.
+                watcher.sent_pending = (request["via"], self._clock())
             return OK
         if result in ("unknown_method", ["unknown_method"]):
             # The robot doesn't know the command: it did nothing.
@@ -1727,7 +1762,12 @@ class _Reader:
         if conn.robot is None or not user_data:
             raise Refused("unverified")
         raw = await asyncio.wait_for(conn._scenes_factory(conn.robot, user_data), 15)
-        return schedule.parse(raw, conn.robot["device"]["duid"])
+        duid = conn.robot["device"]["duid"]
+        starts = schedule.parse(raw, duid)
+        watcher = conn.watcher
+        if watcher is not None and watcher.rows is not None:
+            watcher.rows.routines = schedule.named(raw, duid)     # memory only, for History (#15)
+        return starts
 
     async def record(self, record_id):
         return await self._read("get_clean_record", [record_id])

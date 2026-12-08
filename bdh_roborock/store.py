@@ -173,6 +173,7 @@ def clear_home_data():
             pass
         except OSError:
             write_cache({})
+    _forget_runs()
 
 
 def wipe_all():
@@ -190,6 +191,14 @@ def wipe_all():
         except OSError:
             # A cache we can't delete must at least be unusable.
             write_cache({})
+    _forget_runs()
+
+
+def _forget_runs():
+    """The History rows go last, once nothing can start a connection for the old link (#15)."""
+    from . import runs
+
+    runs.delete_all()
 
 
 # ---- scrubbed cache ----------------------------------------------------------

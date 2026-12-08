@@ -577,3 +577,170 @@ def map_json(conn, now=None):
     data["bind"] = binding.rev if drawn == "ok" else None
     data["gen"] = conn.gen
     return data
+
+
+# ---- the History tab (#15) -------------------------------------------------------
+
+NOTE_MAP_CHANGED = "The map has changed since this clean, so its rooms can't be named."
+MAX_ROW_NAMES = 4
+
+
+def _group_day(ts, now):
+    from django.utils import timezone
+
+    def local(t):
+        return timezone.localtime(datetime.datetime.fromtimestamp(t, datetime.UTC))
+
+    start, days = local(ts), (local(now).date() - local(ts).date()).days
+    if days == 0:
+        return "Today"
+    if days == 1:
+        return "Yesterday"
+    return start.strftime("%a, %b %d").replace(" 0", " ")
+
+
+def _result(run, names, named):
+    """``(verdict, text)``, worded exactly as on the Last clean card."""
+    from . import history
+
+    if run.verdict == history.COMPLETED:
+        return "Completed"
+    if run.verdict == history.FAILED:
+        why = history.reason(run.error or 0)
+        stop = names.get(run.stop) if named and run.stop is not None else None
+        if why == "stuck" and stop:
+            why = f"stuck in {stop}"
+        return f"Didn't finish: {why}" if why else "Didn't finish"
+    return "Stopped early"
+
+
+def _names_now(conn):
+    """``(snap, binding, {seg: name})`` from what the connection already holds (no robot call)."""
+    snap, binding = conn.map_snapshot(), conn.binding
+    names = {}
+    if binding is not None:
+        for seg, iot in binding.mapping.items():
+            name = (binding.names or {}).get(str(iot))
+            if name:
+                names[seg] = name
+    return snap, binding, names
+
+
+def _run_rooms(run, snap, binding, names):
+    """``(named, chips)``: chips ``[{seg, name, color, area}]`` for the rooms the run covered."""
+    segs = run.segs if isinstance(run.segs, list) else None
+    if run.map != "kept" or not segs:
+        return False, []
+    rec = {"hid": run.hid, "flag": run.map_flag, "begin": run.begin}
+    named = _same_map(rec, snap, binding)
+    chips = []
+    for seg in segs:
+        if named and seg in names:
+            chips.append({"seg": seg, "name": names[seg], "color": colour(seg), "area": False})
+        else:
+            # On the same map a segment with no name is the robot's own unnamed area;
+            # on another map nothing can be named (the row says so).
+            chips.append({"seg": seg, "name": "Unnamed area" if named else "", "color": colour(seg), "area": named})
+    chips.sort(key=lambda c: (c["area"], c["name"].lower()))
+    return named, chips
+
+
+def _rooms_text(run, named, chips, running):
+    """Row line 3's rooms part, and its state: names | pending | loading | failed | none."""
+    if run.map == "none":
+        return None, "loading" if running else "pending"
+    if run.map == "failed":
+        return "Rooms not recorded", "failed"
+    if not chips:
+        return None, "none"
+    if not named:
+        n = len(chips)
+        return f"{n} room (names unavailable)" if n == 1 else f"{n} rooms (names unavailable)", "names"
+    known = [c["name"] for c in chips if not c["area"]]
+    unnamed = len(chips) - len(known)
+    parts = known + ([_unnamed(unnamed)] if unnamed else [])
+    if len(parts) > MAX_ROW_NAMES:
+        parts = parts[:MAX_ROW_NAMES - 1] + [f"{len(parts) - MAX_ROW_NAMES + 1} more"]
+    return join_names(parts), "names"
+
+
+def history_data(conn, admin, now=None):
+    """The History tab, from the app's own store only: no robot or cloud call (#15)."""
+    from . import history, runs
+
+    now = time.time() if now is None else now
+    out = {"admin": admin, "groups": [], "count": 0}
+    if not connection.lan_granted():
+        return dict(out, state="notready")
+    account = store.account()
+    robot = store.home_data()
+    if not account or not robot or not account.get("duid"):
+        return dict(out, state="signedout")
+    out["state"] = "ok"
+    out["reauth"] = bool(account.get("revoked"))
+    job = conn.history_job.view() if conn.history_job is not None else {}
+    running = bool(job.get("running"))
+    out["job"] = {"running": running, "result": job.get("result"),
+                  "updated": runs.now_text(job.get("ok_at"), now) if job.get("ok_at") else None}
+    status = conn.status or {}
+    out["needs_help"] = bool(status) and history.is_error(status)
+    cleaning = bool(status.get("in_cleaning")) or status.get("state") in CLEANING
+    out["cleaning"] = {"since": fmt_time(conn.job["started"]) if conn.job else None} if cleaning else None
+    link = account.get("link")
+    try:
+        saved, sent = runs.read(store.duid_hash(robot["device"]["duid"]), link, now)
+    except Exception:  # noqa: BLE001 - the store is unreadable: show the error state, never a 500
+        saved, sent = [], []
+        out["job"]["result"] = out["job"]["result"] or "error"
+    labels = runs.start_labels(saved, sent)
+    snap, binding, names = _names_now(conn)
+    groups = []
+    for run in saved:
+        named, chips = _run_rooms(run, snap, binding, names)
+        rooms, rooms_state = _rooms_text(run, named, chips, running)
+        day, span = fmt_range(run.begin, run.end, now)
+        minutes = round((run.duration or 0) / 60)
+        meta = [f"{minutes} min" if minutes else None, card_area(run.area)]
+        row = {"id": run.begin, "span": span, "verdict": run.verdict, "result": _result(run, names, named),
+               "start": runs.start_of(run, labels.get(run.begin)), "rooms": rooms, "rooms_state": rooms_state,
+               "meta": " · ".join(m for m in meta if m), "map": run.map,
+               "head": f"{_group_day(run.begin, now)} · {span}", "chips": chips if named else [],
+               "note": NOTE_MAP_CHANGED if run.map == "kept" and chips and not named else None}
+        label = _group_day(run.begin, now)
+        if not groups or groups[-1]["day"] != label:
+            groups.append({"day": label, "rows": []})
+        groups[-1]["rows"].append(row)
+    out["groups"] = groups
+    out["count"] = len(saved)
+    return out
+
+
+def history_map(conn, begin, now=None):
+    """One saved run's drawing for its detail, or ``{"off": reason}``. Cache only."""
+    from . import history, runs
+
+    now = time.time() if now is None else now
+    account, robot = store.account(), store.home_data()
+    if not connection.lan_granted() or not account or not robot:
+        return {"off": "signedout"}
+    run = runs.read_one(store.duid_hash(robot["device"]["duid"]), account.get("link"), begin)
+    if run is None or run.begin < runs.cutoff(now):
+        return {"off": "gone"}
+    if run.map == "none":
+        return {"off": "pending"}
+    if run.map != "kept" or not isinstance(run.drawing, dict):
+        return {"off": "unavailable"}
+    snap, binding, names = _names_now(conn)
+    named, chips = _run_rooms(run, snap, binding, names)
+    label = {c["seg"]: c for c in chips}
+    data = dict(run.drawing)
+    data["rooms"] = []
+    for room in run.drawing.get("rooms") or []:
+        chip = label.get(room.get("seg"))
+        data["rooms"].append(dict(room, color=colour(room["seg"]), covered=chip is not None,
+                                  name=(chip["name"] if chip and named else ""),
+                                  kind="area" if chip and chip["area"] else "room", tap=False))
+    data["end"] = ("stopped" if run.verdict == history.FAILED else "ended" if run.verdict == history.STOPPED
+                   else None)
+    data["id"] = run.begin
+    return data

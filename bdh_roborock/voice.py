@@ -308,7 +308,7 @@ class _Call:
 
     def send(self, action, **kw):
         self.check()
-        return self.conn.command(action, gen=self.gen, deadline=self.deadline, **kw)
+        return self.conn.command(action, gen=self.gen, deadline=self.deadline, via="voice", **kw)
 
 
 def _refused(result):
@@ -338,7 +338,7 @@ def _start(result, what_said):
         answer = _say("maybe_start", result="not_confirmed")
     else:
         answer = {"result": "sent", "say": what_said}
-    return ToolResult(answer, show=reverse("roborock_index"))
+    return ToolResult(answer, show=reverse("roborock_index") + "?view=overlay")
 
 
 def _times(passes):

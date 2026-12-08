@@ -123,3 +123,33 @@ def parse(result, duid):
             found.setdefault(key, set()).update((d + 6) % 7 for d in days)    # cron Sunday 0 -> Monday 0
     starts = [{"tz": tz or None, "h": h, "m": m, "days": sorted(d)} for (tz, h, m), d in sorted(found.items())]
     return starts[:MAX_TIMES]
+
+
+def named(result, duid):
+    """Our robot's enabled Routines with their names: ``[{"name", "tz", "h", "m", "days"}]``.
+
+    For the History tab's "Routine: <name>" only (#15). Same rules as
+    :func:`parse`; kept in memory, never in the schedule file or a log line.
+    """
+    if isinstance(result, dict):
+        result = result.get("result")
+    if not isinstance(result, list):
+        return []
+    out = []
+    for scene in result:
+        if not isinstance(scene, dict) or scene.get("enabled") is not True or not _ours(scene, duid):
+            continue
+        name = scene.get("name")
+        if not isinstance(name, str) or not name.strip():
+            continue
+        for trigger in scene.get("triggers") or []:
+            if not isinstance(trigger, dict) or trigger.get("type") != "TIMER":
+                continue
+            tp = _json(trigger.get("param"))
+            cron = parse_cron(tp.get("cron"))
+            if cron is None:
+                continue
+            hour, minute, days = cron
+            out.append({"name": name.strip()[:64], "tz": _zone_name(tp.get("timeZoneId")), "h": hour, "m": minute,
+                        "days": sorted((d + 6) % 7 for d in days)})
+    return out[:32]

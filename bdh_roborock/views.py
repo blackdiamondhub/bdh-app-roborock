@@ -31,6 +31,7 @@ def _admin_or_404(request):
 def index(request):
     admin = is_admin(request)
     show = "last" if request.GET.get("show") == "last" else ""
+    overlay = request.GET.get("view") == "overlay"
     conn = connection.manager()
     try:
         # Only asks for a Routine-list read later; nothing here may fail the page.
@@ -38,7 +39,7 @@ def index(request):
     except Exception as err:  # noqa: BLE001 - the page renders without a schedule refresh
         _LOGGER.warning("Roborock: schedule refresh on page open failed: %s", type(err).__name__)
     return render(request, "roborock/index.html",
-                  {"admin": admin, "show": show, "initial": ui.build(conn, admin)})
+                  {"admin": admin, "show": show, "overlay": overlay, "initial": ui.build(conn, admin)})
 
 
 @require_GET
@@ -101,6 +102,49 @@ def seen(request):
     done = conn.watcher.acknowledge()
     _LOGGER.info("Roborock last clean marked seen by %s", "admin" if is_admin(request) else "guest")
     return JsonResponse({"ok": done})
+
+
+# ---- the History tab (#15) -----------------------------------------------------
+# data and map read the app's own store only; refresh starts at most one job
+# (never within a minute of the last). Nothing here can 500 the tab.
+
+def _history(conn, request):
+    try:
+        return ui.history_data(conn, is_admin(request))
+    except Exception as err:  # noqa: BLE001
+        _LOGGER.warning("Roborock: history data failed: %s", type(err).__name__)
+        return {"state": "ok", "admin": is_admin(request), "groups": [], "count": 0,
+                "job": {"running": False, "result": "error", "updated": None}}
+
+
+@require_GET
+def history_data(request):
+    return JsonResponse(_history(connection.manager(), request))
+
+
+@require_POST
+def history_refresh(request):
+    conn = connection.manager()
+    if connection.lan_granted() and store.home_data():
+        try:
+            if conn.ensure_started():
+                conn.history_refresh()
+        except Exception as err:  # noqa: BLE001 - the tab shows the error state instead
+            _LOGGER.warning("Roborock: history refresh didn't start: %s", type(err).__name__)
+    return JsonResponse(_history(conn, request))
+
+
+@require_GET
+def history_map(request):
+    try:
+        begin = int(request.GET.get("id", ""))
+    except ValueError:
+        return JsonResponse({"off": "bad_request"}, status=400)
+    try:
+        return JsonResponse(ui.history_map(connection.manager(), begin))
+    except Exception as err:  # noqa: BLE001
+        _LOGGER.warning("Roborock: history map failed: %s", type(err).__name__)
+        return JsonResponse({"off": "unavailable"})
 
 
 # ---- settings (admin only) ------------------------------------------------------

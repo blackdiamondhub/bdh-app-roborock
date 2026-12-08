@@ -77,6 +77,7 @@ WOKEN_WITHIN = 10 * 60      # a start this soon after a due wake is logged as th
 KEEP_IDS = 40
 MAX_WAKES = 24             # learned wakes plus any whose cancel is still failing
 MAX_CLAIMS = 16
+SENT_WITHIN = 90           # a start the hub sent counts only if the run began this soon after (#15)
 
 _lock = threading.RLock()
 
@@ -650,11 +651,15 @@ class Watcher:
     by default) on a worker thread.
     """
 
-    def __init__(self, robot, reader, clock, parse_lock=None, lifecycle=None, notify=None):
+    def __init__(self, robot, reader, clock, parse_lock=None, lifecycle=None, notify=None, rows=None):
         from bdh_sdk import lifecycle as _lifecycle
         from bdh_sdk import notify as _notify
 
         self.robot = robot
+        self.rows = rows              # runs.Rows: the History tab's saved runs (#15), or None
+        # One catch-up at a time: the watcher's own, or the History job's (which waits for it).
+        self.catch_lock = asyncio.Lock()
+        self.sent_pending = None      # (via, at): the robot just said yes to a start from the hub
         self.reader = reader
         self.clock = clock
         self.parse_lock = parse_lock
@@ -697,6 +702,9 @@ class Watcher:
             if is_start(status):
                 self.run = {"first": int(now), "eligible": self.baseline, "live_error": False}
                 self._pending.append(("run_start", None))
+                sent, self.sent_pending = self.sent_pending, None
+                if sent is not None and 0 <= now - sent[1] <= SENT_WITHIN:
+                    self._pending.append(("sent", (sent[0], int(now))))
             elif is_healthy(status):
                 self.baseline = True
             return
@@ -783,6 +791,8 @@ class Watcher:
                 await self._run_hold(now)
             elif what == "live_error":
                 await self._push(arg[0], "live", arg[1], arg[2])
+            elif what == "sent" and self.rows is not None:
+                await asyncio.to_thread(self.rows.add_sent, arg[0], arg[1])
         for ending in list(self.endings):
             await self._end_hold(ending, now)     # retried every poll until the broker takes it
         if not self.caught_up and now >= self.catch_next:
@@ -872,13 +882,30 @@ class Watcher:
             self.state["wakes"] = wakes
             self._save()
 
-    async def catch_up(self):
-        """Read every run not seen yet, in time order. False when it couldn't read them all."""
-        try:
-            ids = parse_summary(await self.reader.summary())
-        except Exception as err:  # noqa: BLE001
-            _LOGGER.info("Roborock: clean summary unavailable (%s)", type(err).__name__)
+    async def catch_up(self, ids=None):
+        """Read every run not seen yet, in time order. False when it couldn't read them all.
+
+        The watcher's own call reads the summary itself and gives way (False,
+        retried on its normal path) while the History job holds the lock. The
+        job passes the ``ids`` from its own summary read and waits for the
+        lock, so one run id is never read by both, and never out of order.
+        """
+        if ids is None and self.catch_lock.locked():
             return False
+        async with self.catch_lock:
+            return await self._catch_up(ids)
+
+    async def _save_row(self, rec, verdict, rmap=None, map_read=False):
+        if self.rows is not None:
+            await asyncio.to_thread(self.rows.save, rec, verdict, rmap, map_read, self.clock())
+
+    async def _catch_up(self, ids):
+        if ids is None:
+            try:
+                ids = parse_summary(await self.reader.summary())
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.info("Roborock: clean summary unavailable (%s)", type(err).__name__)
+                return False
         if not ids:
             if not self.state["seen"]:
                 self.state["seen"] = [0]     # no history at all: every run from now on is new
@@ -897,6 +924,7 @@ class Watcher:
                 if rec is None:
                     return False
                 remember_run(self.state, rec)
+                await self._save_row(rec, judge(rec))
             self.state["seen"] = older[-KEEP_IDS:] or [0]
             changed = True
         seen = set(self.state["seen"])
@@ -907,16 +935,19 @@ class Watcher:
             if rec is None:
                 complete = False          # the rest wait, in order, for the next try
                 break
-            rmap = None
+            rmap, map_read = None, False
             if rid == ids[-1] or judge(rec) == FAILED:
                 try:
-                    rmap = parse_record_map(await self.reader.record_map(rid), self.parse_lock)
+                    raw = await self.reader.record_map(rid)
+                    map_read = True
+                    rmap = parse_record_map(raw, self.parse_lock)
                 except Exception:  # noqa: BLE001 - the card falls back to time and area
-                    rmap = None
+                    rmap = None   # (History asks again on its next refresh)
             verdict = apply(self.state, rec, rmap)
             remember_run(self.state, rec)
             self.recent = (self.recent + [(rec, verdict)])[-10:]
             changed = True
+            await self._save_row(rec, verdict, rmap, map_read)
         if changed:
             self._apply_times(self.clock())
             self._save()
