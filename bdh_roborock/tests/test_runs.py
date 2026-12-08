@@ -169,6 +169,18 @@ class StoreTests(Base):
         self.assertFalse(self.rows.add_sent("hub", now))
         self.assertEqual((Run.objects.count(), Sent.objects.count()), (0, 0))
 
+    def test_rows_of_another_link_go_at_the_next_prune(self):
+        # Rolled back to 0.3.x, unlinked and signed in again there, then upgraded: a new link.
+        now = self.clock.now
+        old = runs.Rows(self.robot, "link-old")
+        old.save(self.rec(now - 3600), history.COMPLETED, history.parse_record_map(run_map([16])), True, now)
+        old.add_sent("hub", now - 3600)
+        runs.Rows("another-robot", LINK).save(self.rec(now - 1800), history.COMPLETED, now=now)
+        self.rows.prune(now)
+        self.assertEqual((Run.objects.count(), Sent.objects.count()), (0, 0), "old drawings and starts gone")
+        self.rows.save(self.rec(now - 60), history.COMPLETED, now=now)
+        self.assertEqual(list(Run.objects.values_list("link", flat=True)), [LINK])
+
     def test_no_link_writes_nothing(self):
         rows = runs.Rows(self.robot, None)
         self.assertFalse(rows.save(self.rec(self.clock.now - 60), history.COMPLETED, now=self.clock.now))
@@ -225,6 +237,7 @@ class JobTests(Base):
     def test_a_missed_run_is_loaded_and_its_map_read(self):
         old = self.clock.now - 3 * 86400
         self.reader.records[old] = record(old)
+        self.reader.maps[old] = run_map([16])       # nothing else pending: an unread map makes it partial
         self.sample(HEALTHY)                        # the watcher knows `old`
         missed = old + 86400                        # ran while the app was asleep
         self.reader.records[missed] = record(missed, error=5, complete=0, finish=34)
@@ -288,6 +301,136 @@ class JobTests(Base):
         with patch.object(runs, "JOB_BUDGET", runs.MAP_READ + 0.5):
             self.assertEqual(self.refresh(), "partial")
         self.assertFalse([c for c in self.reader.calls if c[0] == "map"])
+
+    # -- the budget is end to end (cold start, the lock, the replay) --
+
+    def timed(self, conn=None):
+        import time as _time
+
+        self.job.running = True
+        t0 = _time.monotonic()
+        asyncio.run(runs.run_job(conn or self.conn(), self.job))
+        return self.job.result, _time.monotonic() - t0
+
+    def slow(self, seconds):
+        """Every record read takes ``seconds``."""
+        fast = self.reader.record
+
+        async def record(rid):
+            await asyncio.sleep(seconds)
+            return await fast(rid)
+
+        self.reader.record = record
+
+    def short_budget(self):
+        for patcher in (patch.object(runs, "JOB_BUDGET", 3.0), patch.object(runs, "RECORD_READ", 0.2),
+                        patch.object(runs, "MAP_READ", 0.3)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_a_cold_open_that_never_connects_ends_inside_the_budget(self):
+        self.short_budget()
+        conn = self.conn()
+        conn._channel = None
+        result, took = self.timed(conn)
+        self.assertEqual(result, "error")
+        self.assertLess(took, runs.JOB_BUDGET)
+
+    def test_a_slow_cold_open_and_a_slow_replay_end_inside_the_budget_in_order(self):
+        self.short_budget()
+        old = self.clock.now - 3 * 86400
+        self.reader.records[old] = record(old)
+        self.sample(HEALTHY)
+        missed = [old + 3600 * (n + 1) for n in range(10)]
+        for rid in missed:
+            self.reader.records[rid] = record(rid)
+        self.slow(0.25)
+        conn = self.conn()
+        conn._channel = None
+
+        async def go():
+            async def connect():
+                await asyncio.sleep(0.4)
+                conn._channel = object()
+
+            asyncio.get_running_loop().create_task(connect())
+            await runs.run_job(conn, self.job)
+
+        import time as _time
+
+        self.job.running = True
+        t0 = _time.monotonic()
+        asyncio.run(go())
+        took = _time.monotonic() - t0
+        self.assertEqual(self.job.result, "partial")
+        self.assertLess(took, runs.JOB_BUDGET + 0.2)
+        seen = history.peek(self.robot)["seen"]
+        done = [rid for rid in missed if rid in seen]
+        self.assertTrue(done, "some were read")
+        self.assertEqual(done, missed[:len(done)], "in order: none skipped ahead")
+        self.assertEqual(self.begins(), [old] + done, "every run read has its row")
+        # The watcher reads the rest, in order, on its normal path.
+        self.reader.record = Reader.record.__get__(self.reader)
+        self.watcher.caught_up = False
+        self.sample(HEALTHY, step=history.RECORD_EVERY + 1)
+        self.assertEqual(self.begins(), [old] + missed)
+
+    def test_waiting_for_the_watcher_ends_inside_the_budget(self):
+        self.short_budget()
+
+        async def go():
+            await self.watcher.catch_lock.acquire()      # the watcher is mid-replay, for longer than the budget
+            loop = asyncio.get_running_loop()
+            loop.call_later(5, self.watcher.catch_lock.release)
+            await runs.run_job(self.conn(), self.job)
+
+        import time as _time
+
+        self.job.running = True
+        t0 = _time.monotonic()
+        asyncio.run(go())
+        self.assertEqual(self.job.result, "partial")
+        self.assertLess(_time.monotonic() - t0, runs.JOB_BUDGET)
+
+    # -- maps --
+
+    def test_a_disconnect_keeps_the_map_pending_and_the_next_refresh_gets_it(self):
+        rid = self.clock.now - 3600
+        self.reader.records[rid] = record(rid)
+        self.sample(HEALTHY)                         # first look: the map read fails (none yet)
+        self.assertEqual(Run.objects.get().map, "none")
+        good = self.reader.record_map
+
+        async def dropped(_rid):
+            raise ConnectionError("channel dropped")
+
+        self.reader.record_map = dropped
+        self.assertEqual(self.refresh(), "partial")
+        self.assertEqual((Run.objects.get().map, Run.objects.get().map_tries), ("none", 1), "still pending")
+        self.reader.record_map = good
+        self.reader.maps[rid] = run_map([16])
+        self.assertEqual(self.refresh(), "ok")
+        self.assertEqual(Run.objects.get().map, "kept")
+
+    def test_a_reply_with_no_map_gives_it_up_at_once(self):
+        rid = self.clock.now - 3600
+        self.reader.records[rid] = record(rid)
+        self.sample(HEALTHY)
+        self.reader.maps[rid] = b"not a map"
+        self.refresh()
+        self.assertEqual(Run.objects.get().map, "failed")
+
+    def test_no_map_is_asked_for_twice_in_one_refresh(self):
+        old = self.clock.now - 3 * 86400
+        self.reader.records[old] = record(old)
+        self.reader.maps[old] = run_map([16])
+        self.sample(HEALTHY)
+        missed = old + 86400                          # the job's replay reads its map first, and it fails
+        self.reader.records[missed] = record(missed, error=8, complete=0, finish=34)
+        self.reader.calls.clear()
+        self.assertEqual(self.refresh(), "partial")
+        self.assertEqual(self.reader.calls.count(("map", missed)), 1)
+        self.assertEqual(Run.objects.get(begin=missed).map, "none", "left for the next refresh")
 
     def test_single_flight_and_not_again_within_a_minute(self):
         self.assertTrue(self.job.due(self.clock.now))
@@ -382,7 +525,8 @@ class LabelTests(TestCase):
     def test_unknown_codes_are_started_by_hand(self):
         self.assertEqual(runs.start_of(row(1, 2))["text"], "Started by hand")
         self.assertEqual(runs.start_of(row(1, 99))["text"], "Started by hand")
-        self.assertEqual(runs.start_of(row(1, 1))["text"], "Started on the robot")
+        # 1 isn't proven to be the robot's button (the probe saw 101, 2 and 3 only): the fallback.
+        self.assertEqual(runs.start_of(row(1, 1))["text"], "Started by hand")
         self.assertEqual(runs.start_of(row(1, 2), "voice")["text"], "By voice")
 
     def test_routine_names_need_exactly_one_match(self):
@@ -392,17 +536,35 @@ class LabelTests(TestCase):
 
         tz = timezone.get_current_timezone()
         at = datetime.datetime(2026, 12, 7, 9, 0, tzinfo=tz)
-        item = {"name": "Placeholder", "tz": None, "h": 9, "m": 0, "days": list(range(7))}
+        item = {"scene": 0, "name": "Placeholder", "tz": None, "h": 9, "m": 0, "days": list(range(7))}
         self.assertEqual(runs.routine_name(at.timestamp() + 60, [item]), "Placeholder")
         self.assertEqual(runs.routine_name(at.timestamp() + 600, [item]), "")
-        self.assertEqual(runs.routine_name(at.timestamp(), [item, dict(item, name="Other")]), "")
+        self.assertEqual(runs.routine_name(at.timestamp(), [item, dict(item, scene=1, name="Other")]), "")
+
+    def test_routines_are_counted_by_routine_not_by_name(self):
+        import datetime
+
+        from django.utils import timezone
+
+        at = datetime.datetime(2026, 12, 7, 9, 0, tzinfo=timezone.get_current_timezone()).timestamp()
+        item = {"scene": 0, "name": "Placeholder", "tz": None, "h": 9, "m": 0, "days": list(range(7))}
+        self.assertEqual(runs.routine_name(at, [item, dict(item, scene=1)]), "",
+                         "two Routines with the same name both fit: the generic label")
+        self.assertEqual(runs.routine_name(at, [item, dict(item, m=1)]), "Placeholder",
+                         "one Routine with two fitting triggers is one")
+        self.assertEqual(runs.routine_name(at, [item, dict(item, scene=1, name="")]), "",
+                         "a nameless Routine still counts")
 
     def test_named_scenes(self):
-        raw = {"result": [{"id": 1, "name": "Placeholder", "enabled": True, "param": json.dumps(
-            {"action": {"items": [{"entityId": fakes.CANARY["duid"]}]}}),
-            "triggers": [{"type": "TIMER", "param": json.dumps({"cron": "0 9 * * 1", "timeZoneId": "UTC"})}]}]}
-        got = schedule.named(raw, fakes.CANARY["duid"])
-        self.assertEqual(got, [{"name": "Placeholder", "tz": "UTC", "h": 9, "m": 0, "days": [0]}])
+        def scene(name):
+            return {"id": 1, "name": name, "enabled": True, "param": json.dumps(
+                {"action": {"items": [{"entityId": fakes.CANARY["duid"]}]}}),
+                "triggers": [{"type": "TIMER", "param": json.dumps({"cron": "0 9 * * 1", "timeZoneId": "UTC"})}]}
+
+        got = schedule.named({"result": [scene("Placeholder"), scene("Placeholder"), scene(None)]},
+                             fakes.CANARY["duid"])
+        one = {"name": "Placeholder", "tz": "UTC", "h": 9, "m": 0, "days": [0]}
+        self.assertEqual(got, [dict(one, scene=0), dict(one, scene=1), dict(one, scene=2, name="")])
 
 
 # ---- the endpoints ------------------------------------------------------------------------
@@ -496,6 +658,48 @@ class LinkTests(Base):
         self.assertTrue(store.account()["link"])
         self.assertNotEqual(store.account()["link"], LINK)
         self.assertEqual(Run.objects.count(), 0)
+
+    def test_a_0_3_account_gets_its_link_at_start_and_a_watched_run_is_saved_before_any_tab_open(self):
+        fakes.seed_account()                                  # as 0.3.1 left it: no link
+        self.assertIsNone(store.account().get("link"))
+        conn = fakes.fake_connection()
+        self.addCleanup(conn.close)
+        self.assertTrue(conn.ensure_started())
+        link = store.account()["link"]
+        self.assertTrue(link)
+        self.assertEqual(conn.watcher.rows.link, link, "the watcher writes from the start")
+        robot = store.duid_hash(fakes.CANARY["duid"])
+        rec = history.parse_record([record(self.clock.now - 60)])
+        self.assertTrue(conn.watcher.rows.save(rec, history.COMPLETED, now=self.clock.now))
+        self.assertIn(rec.begin, [r.begin for r in runs.read(robot, link, self.clock.now)[0]])
+        self.assertEqual(conn.history_job.view()["running"], False, "no tab opened, no robot backfill")
+
+    def test_two_first_starts_mint_one_link(self):
+        fakes.seed_account()
+        real = store.save_account
+
+        def slow(value):
+            import time as _time
+
+            _time.sleep(0.05)                 # wide open: both read "no link" without the lock
+            real(value)
+
+        got = []
+        with patch.object(store, "save_account", slow):
+            threads = [threading.Thread(target=lambda: got.append(connection.Connection()._history_link()))
+                       for _ in range(2)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+        self.assertEqual(len(set(got)), 1, got)
+        self.assertEqual(store.account()["link"], got[0])
+
+    def test_a_closed_connection_never_mints(self):
+        fakes.seed_account()
+        conn = connection.Connection(closed=True)
+        self.assertIsNone(conn._history_link())
+        self.assertIsNone(store.account().get("link"))
 
     def test_an_account_from_before_0_4_gets_a_link_on_first_use(self):
         fakes.seed_account()

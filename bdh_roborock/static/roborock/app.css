@@ -355,7 +355,8 @@ body.theme-night .rr-map .stuck .pulse{animation-name:rr-pulse-night}
 .rr-tab.on{background:var(--s3);color:var(--t);box-shadow:inset 0 0 0 2px var(--acc)}
 .rr-tab .rr-dot{position:absolute;right:-4px;top:-3px;width:14px;height:14px;border-radius:50%;background:#dc2626;box-shadow:0 0 0 2px var(--s1)}
 .rr-lacts{display:flex;gap:12px;flex:none}
-.rr-tohist{min-height:56px;height:56px;padding:0 22px;font-size:20px}
+/* "History ›" is the same size as "Mark as seen" beside it (both plain .rr-btn). */
+.rr-tohist{flex:none}
 .rr-hpg{align-items:flex-start}
 .rr-hlist{flex:1;min-width:0;padding:20px 24px}
 .rr-hpg.split .rr-hlist{flex:1 1 60%}
@@ -364,6 +365,11 @@ body.theme-night .rr-map .stuck .pulse{animation-name:rr-pulse-night}
 .rr-hhead .grow{flex:1;min-width:0}
 .rr-hhead h2{font-size:28px;font-weight:600;margin:0}
 .rr-hsub{display:flex;gap:8px;flex-wrap:wrap;font-size:18px;color:var(--t2);margin-top:2px}
+/* "· Updated" wraps as one piece; on its own line the dot sits off the left edge and is clipped */
+.rr-hsub{gap:0;overflow:hidden}
+.rr-hsub>span:first-child{margin-right:16px}
+.rr-hsub .u2{margin-left:-16px;white-space:nowrap}
+.rr-hsub .u2 .dot{display:inline-block;width:16px;text-align:center}
 .rr-hsub .upd.warn{color:var(--warn-t)}
 .rr-hwait{font-size:19px;color:var(--t2);margin:8px 0}
 .rr-hday{font-size:20px;font-weight:600;color:var(--t2);margin:20px 0 8px;padding:0}
@@ -407,9 +413,14 @@ body.theme-night .rr-hrow.open{background:#3a2a1a}
 .rr-path{fill:none;stroke:rgba(255,255,255,.7);stroke-linejoin:round;stroke-linecap:round;vector-effect:none}
 body.theme-night .rr-path{stroke:var(--acc)}
 .rr-end text{font:800 17px system-ui,sans-serif;fill:#fff;stroke:none}
+.rr-end .ed{fill:#0B0D10}.rr-end .ew{fill:#fff}.rr-end .ec{fill:#dc2626}
 .rr-end .ring,.rr-hleg .ring{fill:rgba(11,13,16,.55);stroke:#94a3b8;stroke-width:3}
 .rr-hleg{padding-top:8px}
 .rr-hist .rr-empty .rr-btn svg{width:28px;height:28px;color:inherit}
+.rr-herr{display:flex;flex-direction:column;align-items:flex-start;gap:14px}
+.rr-herr .rr-note{align-self:stretch}
+.rr-retry{min-height:48px}
+.rr-retry svg{width:24px;height:24px}
 @media (max-width:700px){
   .rr.tabs{padding-bottom:calc(64px + env(safe-area-inset-bottom,0px))}
   .rr-tabs{position:fixed;left:0;right:0;bottom:0;width:auto;height:calc(64px + env(safe-area-inset-bottom,0px));flex-direction:row;justify-content:space-around;gap:0;padding:0 0 env(safe-area-inset-bottom,0px);box-shadow:0 -1px 0 var(--s3)}
@@ -419,7 +430,7 @@ body.theme-night .rr-path{stroke:var(--acc)}
   .rr.tabs .rr-actbar.dock{bottom:calc(64px + env(safe-area-inset-bottom,0px));padding-bottom:10px}
   .rr.tabs ~ .rr-toast{bottom:calc(64px + env(safe-area-inset-bottom,0px))}
   .rr-lacts{flex-direction:column;gap:8px}
-  .rr-tohist{min-height:48px;height:48px;font-size:17px}
+  .rr-tohist{width:100%}
   .rr-hlist{flex:none;width:100%;padding:14px}
   .rr-hhead h2{font-size:21px}
   .rr-hsub{font-size:15px}

@@ -1490,7 +1490,10 @@ class ScreenTests(StaticLiveServerTestCase):
         return history.parse_record_map(raw)
 
     def seed_runs(self, failed_begin=None):
-        """Runs on today's map over three days: failed, by Routine, by voice, by hand, an old map, no map."""
+        """Runs on today's map over three days: failed, by Routine, by voice, by hand, an old map, no map.
+
+        The failed run is the same run as :meth:`save_last`'s card (times, area, stuck in segment 17).
+        """
         from bdh_roborock import history, runs
         from bdh_roborock.models import Run, Sent
 
@@ -1499,15 +1502,16 @@ class ScreenTests(StaticLiveServerTestCase):
 
         def run(begin, verdict, start_type, segs, minutes=40, error=0, robot_at=None, **extra):
             rmap = self.history_map(segs, robot_at) if segs else None
-            fields = {"segs": rmap["segs"], "stop": rmap["stop"], "hid": rmap["hid"], "drawing": rmap["drawing"],
-                      "map": "kept"} if rmap else {}
+            fields = {"end": begin + minutes * 60, "duration": minutes * 60 - 120, "area": minutes * 700_000}
+            if rmap:
+                fields.update(segs=rmap["segs"], stop=rmap["stop"], hid=rmap["hid"], drawing=rmap["drawing"], map="kept")
             fields.update(extra)
-            Run.objects.create(robot=robot, link=link, begin=begin, end=begin + minutes * 60,
-                               duration=minutes * 60 - 120, area=minutes * 700_000, error=error,
+            Run.objects.create(robot=robot, link=link, begin=begin, error=error,
                                complete=int(verdict == history.COMPLETED), start_type=start_type,
                                map_flag=fakes.MAP_INDEX, verdict=verdict, **fields)
 
-        run(failed_begin, history.FAILED, 101, [16, 17, 18], error=8, robot_at=(30, 45), routine="Morning clean")
+        run(failed_begin, history.FAILED, 101, [16, 17, 18], minutes=59, duration=3300, area=28_000_000, error=8,
+            robot_at=(90, 15), routine="Morning clean")
         run(now - 26 * 3600, history.COMPLETED, 2, [16, 17, 18, 19, 20], minutes=62)
         Sent.objects.create(robot=robot, link=link, via=Sent.VOICE, ran_at=now - 26 * 3600 + 20)
         run(now - 30 * 3600, history.STOPPED, 2, [19], minutes=9, robot_at=(90, 45))
@@ -1518,8 +1522,12 @@ class ScreenTests(StaticLiveServerTestCase):
     def history_scene(self, **extra):
         import dataclasses
 
+        from types import SimpleNamespace
+
         conn = scene(**extra)
         conn._map = dataclasses.replace(conn._map, made=conn.binding.add_time)   # the runs' map is today's
+        ok_at = time.time() - 120                                                # the last refresh
+        conn.history_job = SimpleNamespace(view=lambda: {"running": False, "result": "ok", "ok_at": ok_at})
         return conn
 
     def open_history(self, width, height, query=""):
@@ -1540,19 +1548,34 @@ class ScreenTests(StaticLiveServerTestCase):
         self.screens("history", url, "#rr-hist", "last 2 weeks", ready=listed, sizes=widths)
         rows = self.driver.execute_script(self.ROWS)
         self.assertEqual(len(rows), 5, rows)
-        self.assertIn("Didn't finish: stuck in " + fakes.ROOM_NAMES["9003"], rows[0])
+        self.assertIn("Didn't finish: stuck in " + fakes.ROOM_NAMES["9002"], rows[0])
         self.assertIn("Morning clean", rows[0])
         self.assertIn("By voice", rows[1])
         self.assertIn("Started by hand", rows[2])
         self.assertIn("names unavailable", rows[3])
         self.assertIn("Rooms not recorded", rows[4])
         self.assertNotIn("Studio", " ".join(rows[3:]), "an old map names nothing")
+        upd = self.driver.execute_script("const u = document.querySelector('.rr-hsub .upd'); return u && [u.textContent, u.className]")
+        self.assertTrue(upd and upd[0].startswith("Updated "), upd)
+        self.assertNotIn("warn", upd[1], "muted when the last refresh worked")
         # The failed run open: side by side on the wall, inline on a phone; the map has the path and the end.
         drawn = "return !!document.querySelector('#rr-hist svg.rr-hmap .rr-path')"
 
         def open_first(width):
+            # Wide: the newest run is open already (side by side); a phone opens nothing by itself.
+            self.until(lambda d: d.execute_script("return document.querySelectorAll('#rr-hist .rr-hrow').length > 0"),
+                       f"rows @{width}")
+            opened = self.driver.execute_script("return !!document.querySelector('#rr-hist .rr-hrow.open.failed')")
+            self.assertEqual(opened, width >= 1280, f"newest run open by default only side by side @{width}")
             self.tap("#rr-hist .rr-hrow.failed")
             self.until(lambda d: d.execute_script(drawn), f"the run's map @{width}")
+            self.assertTrue(self.driver.execute_script("return !!document.querySelector('#rr-hist .rr-hrow.open.failed')"),
+                            f"tapping the open run keeps it open @{width}")
+            mark = self.driver.execute_script(
+                "const w = el => el ? Math.round(el.getBoundingClientRect().width * 10) / 10 : null;"
+                "return [w(document.querySelector('.rr-hmap .rr-end .ew')), w(document.querySelector('.rr-hmap .dock rect'))]")
+            self.assertAlmostEqual(mark[0], 26 if width < 600 else 32, delta=1, msg=f"run-map marker size @{width}")
+            self.assertAlmostEqual(mark[1], 27, delta=1, msg=f"dock as on Clean @{width}")
             side = self.driver.execute_script("return !!document.querySelector('.rr-hdet.side')")
             self.assertEqual(side, width >= 1280, f"detail beside the list only on a wide screen @{width}")
             swatch = self.driver.execute_script(
@@ -1592,11 +1615,20 @@ class ScreenTests(StaticLiveServerTestCase):
                      ready="return !!document.querySelector('.rr-hrefresh[disabled][aria-label=\"Checking for new runs\"]')")
         conn.history_job = SimpleNamespace(view=lambda: {"running": False, "result": "error", "ok_at": None})
         self.screens("history-error", url, "#rr-hist", "couldn't get the run history")
+        retry = self.driver.execute_script("const b = document.querySelector('#rr-hist .rr-retry'); return b && b.getBoundingClientRect().height")
+        self.assertGreaterEqual(retry or 0, 48, "Try again is a 48 px button")
         self.seed_runs()
         conn.history_job = SimpleNamespace(view=lambda: {"running": False, "result": "error",
                                                          "ok_at": time.time() - 5400})
         self.screens("history-error-runs", url, "#rr-hist", "newer runs may be missing", ready=listed)
         self.assertIn("By voice", self.driver.execute_script(self.ROWS)[1])
+        self.assertIn("warn", self.driver.execute_script("return document.querySelector('.rr-hsub .upd').className"))
+        # The robot needs help: the Clean tab carries the red dot.
+        connection.set_manager(self.history_scene(status=status(12, 55, error_code=8)))
+        self.screens("history-needs-help", url, "#rr-hist", "last 2 weeks", ready=listed,
+                     sizes=((1920, 1080), (390, 844)))
+        self.assertTrue(self.driver.execute_script(
+            "const d = document.querySelector('.rr-tab[data-tab=clean] .rr-dot'); return !!d && !d.hidden"))
         self.night()
         connection.set_manager(self.history_scene())
         self.screens("night-history-failed", url, "#rr-hist", "last 2 weeks", ready=listed, after=open_first)
@@ -1615,6 +1647,9 @@ class ScreenTests(StaticLiveServerTestCase):
             self.size(width, height)
             self.driver.get(self.live_server_url + reverse("roborock_index"))
             self.until(lambda d: d.find_elements("css selector", ".rr-tohist"), f"History › @{width}")
+            heights = self.driver.execute_script(
+                "return ['.rr-tohist', '[data-seen]'].map(q => document.querySelector(q).getBoundingClientRect().height)")
+            self.assertEqual(heights[0], heights[1], f"History › matches Mark as seen @{width}")
             self.driver.execute_script("document.querySelector('.rr-tohist').scrollIntoView({block:'center'})")
             self.tap(".rr-tohist")
             self.until(lambda d: d.execute_script("return location.hash") == "#history", "the History tab")

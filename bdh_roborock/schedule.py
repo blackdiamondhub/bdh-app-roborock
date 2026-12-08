@@ -126,22 +126,23 @@ def parse(result, duid):
 
 
 def named(result, duid):
-    """Our robot's enabled Routines with their names: ``[{"name", "tz", "h", "m", "days"}]``.
+    """Our robot's enabled Routine starts with their names: ``[{"scene", "name", "tz", "h", "m", "days"}]``.
 
     For the History tab's "Routine: <name>" only (#15). Same rules as
     :func:`parse`; kept in memory, never in the schedule file or a log line.
+    ``scene`` tells Routines apart (two may share a name); a Routine with no
+    name is listed too (``""``), so it still counts as a match.
     """
     if isinstance(result, dict):
         result = result.get("result")
     if not isinstance(result, list):
         return []
     out = []
-    for scene in result:
+    for index, scene in enumerate(result):
         if not isinstance(scene, dict) or scene.get("enabled") is not True or not _ours(scene, duid):
             continue
         name = scene.get("name")
-        if not isinstance(name, str) or not name.strip():
-            continue
+        name = name.strip()[:64] if isinstance(name, str) else ""
         for trigger in scene.get("triggers") or []:
             if not isinstance(trigger, dict) or trigger.get("type") != "TIMER":
                 continue
@@ -150,6 +151,6 @@ def named(result, duid):
             if cron is None:
                 continue
             hour, minute, days = cron
-            out.append({"name": name.strip()[:64], "tz": _zone_name(tp.get("timeZoneId")), "h": hour, "m": minute,
+            out.append({"scene": index, "name": name, "tz": _zone_name(tp.get("timeZoneId")), "h": hour, "m": minute,
                         "days": sorted((d + 6) % 7 for d in days)})
     return out[:32]

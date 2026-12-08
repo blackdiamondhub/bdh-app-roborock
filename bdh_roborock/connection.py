@@ -883,6 +883,9 @@ class Connection:
         """
         if self.closed:
             return False
+        # History's link (#15), before the watcher can write a row: an account from 0.3.x
+        # gets one here, once. Account lock first, then ours (as account_change takes them).
+        link = self._history_link() if self._thread is None else None
         with self._lock:
             if self.closed:
                 return False
@@ -906,7 +909,7 @@ class Connection:
 
             robot_hash = store.duid_hash(robot["device"]["duid"])
             self.watcher = history.Watcher(robot_hash, _Reader(self), self._clock, parse_lock=self._parse_lock,
-                                           rows=runs.Rows(robot_hash, (store.account() or {}).get("link")))
+                                           rows=runs.Rows(robot_hash, link))
             self.history_job = runs.Job(self._clock)
             self.started = self._clock()
             self._loop = asyncio.new_event_loop()
@@ -914,6 +917,20 @@ class Connection:
             self._thread.start()
             self._start_future = asyncio.run_coroutine_threadsafe(self._start(user_data), self._loop)
             return True
+
+    def _history_link(self):
+        """The account's History link, minted if it has none; under the account lock, so a
+        sign-out or relink can't run in between and two first starts can't mint two."""
+        from . import runs
+
+        with _account_lock:
+            if self.closed:
+                return None
+            try:
+                return runs.ensure_link()
+            except Exception as err:  # noqa: BLE001 - History stays empty; the robot still works
+                _LOGGER.warning("Roborock: couldn't set up the run history: %s", type(err).__name__)
+                return None
 
     def _run(self):
         asyncio.set_event_loop(self._loop)
@@ -1146,11 +1163,9 @@ class Connection:
             return None
         if not job.due(self._clock()):
             return job.view()
-        link = watcher.rows.link or runs.ensure_link()
         with self._lock:
             if not job.due(self._clock()):
                 return job.view()
-            watcher.rows.link = watcher.rows.link or link
             job.running, job.result = True, None
         try:
             job.future = asyncio.run_coroutine_threadsafe(runs.run_job(self, job), loop)

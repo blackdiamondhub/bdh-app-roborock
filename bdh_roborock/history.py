@@ -890,24 +890,43 @@ class Watcher:
             self.state["wakes"] = wakes
             self._save()
 
-    async def catch_up(self, ids=None):
+    async def catch_up(self, ids=None, left=None, need=0.0, tried=None):
         """Read every run not seen yet, in time order. False when it couldn't read them all.
 
         The watcher's own call reads the summary itself and gives way (False,
         retried on its normal path) while the History job holds the lock. The
         job passes the ``ids`` from its own summary read and waits for the
         lock, so one run id is never read by both, and never out of order.
+
+        The job also passes its deadline: ``left()`` seconds remain, and each
+        run needs ``need`` of them (its record and map reads). It waits for
+        the lock only while a run would still fit, and stops before a run that
+        wouldn't; the runs it didn't reach stay unseen, for the next try.
+        ``tried`` collects the runs whose map it asked for.
         """
         if ids is None and self.catch_lock.locked():
             return False
-        async with self.catch_lock:
-            return await self._catch_up(ids)
+        if left is None:
+            async with self.catch_lock:
+                return await self._catch_up(ids)
+        wait = left() - need
+        if wait <= 0:
+            return False
+        try:
+            await asyncio.wait_for(self.catch_lock.acquire(), wait)
+        except (asyncio.TimeoutError, TimeoutError):
+            return False
+        try:
+            return await self._catch_up(ids, lambda: left() <= need, tried)
+        finally:
+            self.catch_lock.release()
 
     async def _save_row(self, rec, verdict, rmap=None, map_read=False):
         if self.rows is not None:
             await db(self.rows.save, rec, verdict, rmap, map_read, self.clock())
 
-    async def _catch_up(self, ids):
+    async def _catch_up(self, ids, late=None, tried=None):
+        late = late or (lambda: False)
         if ids is None:
             try:
                 ids = parse_summary(await self.reader.summary())
@@ -928,6 +947,8 @@ class Watcher:
             for rid in older:
                 if rid < since:
                     continue
+                if late():
+                    return False         # read again from the start next time (rows are kept)
                 rec = await self._read(rid)
                 if rec is None:
                     return False
@@ -939,12 +960,17 @@ class Watcher:
         newest_seen = max(seen)
         complete = True
         for rid in [i for i in ids if i not in seen and i > newest_seen]:
+            if late():
+                complete = False          # out of time: the rest wait, in order
+                break
             rec = await self._read(rid)
             if rec is None:
                 complete = False          # the rest wait, in order, for the next try
                 break
             rmap, map_read = None, False
             if rid == ids[-1] or judge(rec) == FAILED:
+                if tried is not None:
+                    tried.add(rid)
                 try:
                     raw = await self.reader.record_map(rid)
                     map_read = True

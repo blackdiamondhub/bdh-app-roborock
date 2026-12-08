@@ -35,7 +35,7 @@ SENT_BEFORE = 120      # the record's begin may be this long before the watcher 
 SENT_AFTER = 30        # ...or this long after it (the robot's clock against the hub's)
 SENT_WITHIN = 90       # a start counts as ours only if the run began this soon after the robot said yes
 ROUTINE_SLACK = 120    # a 101 run is "that" Routine when it began this close to its start time
-MAP_TRIES = 3          # timeouts before a run's map is given up on
+MAP_TRIES = 3          # failed map reads (one per refresh at most) before a run's map is given up on
 MAX_MAPS = 20          # maps one job reads
 JOB_BUDGET = 120.0
 JOB_AGAIN = 60.0       # a tab flick within this long of the last job asks nothing
@@ -43,7 +43,7 @@ CHANNEL_WAIT = 20.0
 RECORD_READ = 6.0       # connection.READ_TIMEOUT
 MAP_READ = 20.0         # the map channel's own timeout
 
-ROUTINE, SCHEDULE, BUTTON = 101, 3, 1
+ROUTINE, SCHEDULE = 101, 3
 
 _epoch = 0
 
@@ -89,17 +89,22 @@ def cutoff(now):
 # ---- Routine names (memory only) --------------------------------------------------
 
 def routine_name(begin, routines):
-    """The one Routine whose start ``begin`` matches (weekday and time in its own zone), or ``""``."""
+    """The name of the one Routine whose start ``begin`` matches, or ``""``.
+
+    Counted by Routine (``scene``), not by name: two Routines with the same
+    name that both fit are two, and get the generic label. One Routine with
+    two fitting triggers is still one.
+    """
     if not routines:
         return ""
-    hits = set()
+    hits = {}
     for item in routines:
         for at in history.occurrences(item, begin):
             if abs(begin - at) <= ROUTINE_SLACK:
-                hits.add(item["name"])
+                hits[item.get("scene")] = item.get("name") or ""
     if len(hits) != 1:
         return ""
-    return hits.pop()[:64]
+    return next(iter(hits.values()))[:64]
 
 
 # ---- the store (sync; called on a worker thread or a request thread) -----------------
@@ -170,7 +175,8 @@ class Rows:
         return self._write(go)
 
     def map_result(self, begin, rmap=None, timeout=False):
-        """A map read for ``begin``: kept, given up on, or one more timeout (given up on at 3)."""
+        """A map read for ``begin``: kept, none in the reply (given up on), or one more failed
+        read (``timeout``; given up on at :data:`MAP_TRIES`)."""
         def go():
             rows = self._runs().filter(begin=begin, map="none")
             if rmap is not None:
@@ -209,6 +215,9 @@ class Rows:
     def _prune(self, now):
         Run, Sent = _models()
         old = cutoff(now)
+        # Rows of any other link (e.g. left by an unlink under 0.3.x, then a new link) go now.
+        Run.objects.exclude(robot=self.robot, link=self.link).delete()
+        Sent.objects.exclude(robot=self.robot, link=self.link).delete()
         Run.objects.filter(begin__lt=old).delete()
         Sent.objects.filter(ran_at__lt=old).delete()
         runs = self._runs()
@@ -275,9 +284,8 @@ def start_of(run, via=None):
         return {"icon": "voice", "text": "By voice"}
     if via == "hub":
         return {"icon": "hub", "text": "From the hub"}
-    if run.start_type == BUTTON:
-        return {"icon": "robot", "text": "Started on the robot"}
     # 2 ("app") is also what the robot logs for our own local starts: it can't be told apart.
+    # 1 and any other code: no proof of what it means, so the plain fallback.
     return {"icon": "hand", "text": "Started by hand"}
 
 
@@ -329,27 +337,32 @@ async def run_job(conn, job):
 
 
 async def _job_steps(conn, left):
+    """Every wait and read fits in what is ``left`` of :data:`JOB_BUDGET` (each step keeps room for
+    its own timeout), so the job always ends inside it; what it didn't reach waits, in order, for
+    the next refresh or the watcher."""
     watcher = conn.watcher
     rows = watcher.rows if watcher is not None else None
     if watcher is None or rows is None or not rows.link:
         return "error"
     waited = 0.0
     while conn._channel is None:
-        if waited >= CHANNEL_WAIT or conn.closed:
+        if waited >= min(CHANNEL_WAIT, left() - RECORD_READ - 1) or conn.closed:
             return "error"
         await asyncio.sleep(0.5)
         waited += 0.5
     reader = watcher.reader
     try:
-        ids = history.parse_summary(await asyncio.wait_for(reader.summary(), min(CHANNEL_WAIT, left())))
+        ids = history.parse_summary(await asyncio.wait_for(reader.summary(), min(CHANNEL_WAIT, max(left(), 0.1))))
     except asyncio.CancelledError:
         raise
     except Exception as err:  # noqa: BLE001
         _LOGGER.info("Roborock: clean summary unavailable for history (%s)", type(err).__name__)
         return "error"
     complete = True
+    tried = set()          # maps asked for in this job: none is asked for twice
     # 1. Runs the watcher hasn't judged: through its own code, under its lock, in order.
-    if not await watcher.catch_up(ids=ids):
+    #    It stops before a read that might not fit (the rest stay unseen, for the watcher).
+    if not await watcher.catch_up(ids=ids, left=left, need=RECORD_READ + MAP_READ + 1, tried=tried):
         complete = False
     now = conn._clock()
     await _thread(rows.prune, now)
@@ -365,21 +378,26 @@ async def _job_steps(conn, left):
             complete = False
             break
         await _thread(rows.save, rec, history.judge(rec), now=now)
-    # 3. Maps still missing, newest first, one at a time.
+    # 3. Maps still missing, newest first, one at a time. Only a reply that holds no map
+    #    gives one up at once; a failed read (timeout, robot or cloud unavailable) is one
+    #    of MAP_TRIES, and with no channel at all nothing is asked.
     for rid in await _thread(rows.pending_maps, now):
+        if rid in tried:
+            complete = False
+            continue
         if left() <= MAP_READ + 1:
             return "partial"
+        if conn._channel is None:
+            return "partial"
+        tried.add(rid)
         try:
             raw = await reader.record_map(rid)
         except asyncio.CancelledError:
             raise
-        except (asyncio.TimeoutError, TimeoutError):
+        except Exception as err:  # noqa: BLE001 - kept pending, up to MAP_TRIES
+            _LOGGER.info("Roborock: a past run's map unavailable (%s)", type(err).__name__)
             await _thread(rows.map_result, rid, timeout=True)
             complete = False
-            continue
-        except Exception as err:  # noqa: BLE001 - the robot has no map for it
-            _LOGGER.info("Roborock: no map for a past run (%s)", type(err).__name__)
-            await _thread(rows.map_result, rid)
             continue
         rmap = await asyncio.to_thread(history.parse_record_map, raw, conn._parse_lock)
         await _thread(rows.map_result, rid, rmap)
