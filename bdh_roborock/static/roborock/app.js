@@ -550,7 +550,7 @@
     else head = '<span class="v slate">' + IC.info + 'Stopped early</span>';
     var line2 = L.rooms ? esc(L.rooms) + (L.stop ? ' · ' + esc(L.stop) : '') : esc(L.summary || '');
     return '<section class="rr-card rr-last' + (L.verdict === 'failed' ? ' failed' : '') + '" id="last"><div class="rr-lbody"><h2>Last clean</h2>' +
-      '<div class="rr-l1">' + head + '<span class="when">· ' + esc(L.day) + ' ' + esc(L.span) + '</span></div>' +
+      '<div class="rr-l1">' + head + '<span class="when"><span class="dot">· </span>' + esc(L.day) + ' ' + esc(L.span) + '</span></div>' +
       (line2 ? '<div class="rr-l2">' + line2 + '</div>' : '') + '</div>' +
       (L.seen ? '<button type="button" class="rr-btn rr-seen" data-seen>Mark as seen</button>' : '') + '</section>';
   }

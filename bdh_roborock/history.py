@@ -35,6 +35,7 @@ import os
 import struct
 import tempfile
 import threading
+import zlib
 from dataclasses import dataclass
 
 from . import masks, store
@@ -155,7 +156,7 @@ def parse_record_map(raw, parse_lock=None):
         if raw[:2] == b"\x1f\x8b":
             raw = masks.bounded_gunzip(raw)
         header_len, _version, hid = masks.read_header(raw)
-    except (masks.Unsupported, OSError, gzip.BadGzipFile, EOFError):
+    except (masks.Unsupported, OSError, gzip.BadGzipFile, EOFError, zlib.error):
         return None
     segs, pos, count = None, header_len, 0
     while pos + 8 <= len(raw) and count < masks.LIMITS["blocks"]:

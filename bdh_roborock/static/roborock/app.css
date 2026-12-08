@@ -330,6 +330,11 @@ body.theme-night .rr-map .stuck .pulse{animation-name:rr-pulse-night}
   .rr-map .stuck.current .core{animation:none;fill:#dc2626}
   .rr-map .stuck.current .bang{animation:none;fill:#fff}
 }
+@media (max-width:1100px){
+  /* Narrow: the time goes on its own line rather than wrapping after a stray dot. */
+  .rr-l1{flex-direction:column;align-items:flex-start}
+  .rr-l1 .dot{display:none}
+}
 @media (max-width:700px){
   .rr-col{gap:14px}
   .rr-last{flex-direction:column;align-items:stretch;gap:12px;padding:14px 16px}

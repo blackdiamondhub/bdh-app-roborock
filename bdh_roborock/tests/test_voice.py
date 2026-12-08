@@ -368,10 +368,10 @@ class VoiceTests(LiveBase, SimpleTestCase):
         self.assertEqual(self.run_tool("status"), {"result": "unknown", "say": "I can't reach the robot right now."})
 
     def test_the_error_line_keeps_its_own_capitals(self):
-        self.robot.status.update(error_code=3)
+        self.robot.status.update(error_code=5)
         self.poll()
-        with patch.dict("bdh_roborock.ui.ERRORS", {3: "Wheel stuck near the TV"}):
-            self.assertEqual(self.run_tool("status")["say"], "The robot needs help: wheel stuck near the TV.")
+        with patch.dict("bdh_roborock.ui.ERRORS", {5: "Wheel jammed near the TV"}):
+            self.assertEqual(self.run_tool("status")["say"], "The robot needs help: wheel jammed near the TV.")
 
     def test_tools_are_for_everyone_and_need_no_tap(self):
         status, body = endpoints.hook(spec, {"hook": "tools"})
