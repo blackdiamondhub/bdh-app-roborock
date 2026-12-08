@@ -302,7 +302,7 @@ class Job:
 
 
 async def _thread(fn, *args, **kwargs):
-    return await asyncio.to_thread(fn, *args, **kwargs)
+    return await history.db(lambda: fn(*args, **kwargs))
 
 
 async def run_job(conn, job):

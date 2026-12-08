@@ -743,4 +743,5 @@ def history_map(conn, begin, now=None):
     data["end"] = ("stopped" if run.verdict == history.FAILED else "ended" if run.verdict == history.STOPPED
                    else None)
     data["id"] = run.begin
+    data["named"] = named   # same map as now: the saved turn applies
     return data

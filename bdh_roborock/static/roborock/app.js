@@ -9,6 +9,10 @@
               settings: root.dataset.settingsUrl, seen: root.dataset.seenUrl};
   var ADMIN = root.dataset.admin === '1';
   var SHOW = root.dataset.show || '';
+  var OVERLAY = root.dataset.overlay === '1';
+  // The tab is in the URL (#history); the hub's overlay only ever shows Clean.
+  function tabNow() { return !OVERLAY && location.hash === '#history' ? 'history' : 'clean'; }
+  var TAB = tabNow();
   var CSRF = (document.querySelector('[name=csrfmiddlewaretoken]') || {}).value || '';
   var phoneMQ = matchMedia('(max-width:700px)');
   // The overlay and the phone: while the robot needs help, the map moves up under the header.
@@ -40,7 +44,13 @@
     house: I('<path d="M3.5 11.5L12 4l8.5 7.5"/><path d="M6 10v10h12V10"/>'),
     mapoff: I('<path d="M3 3l18 18"/><path d="M9 4.5l6 2 5.5-2v12.5M15 19.5l-6-2-5.5 2V7"/>'),
     spin: I('<path d="M12 3a9 9 0 1 0 9 9"/>'),
-    rotate: I('<path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 4.5V11h-6.5"/><rect x="9" y="9" width="6" height="6" rx="1"/>')
+    rotate: I('<path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 4.5V11h-6.5"/><rect x="9" y="9" width="6" height="6" rx="1"/>'),
+    history: I('<path d="M3.5 12a8.5 8.5 0 1 0 2.5-6"/><path d="M3 4v4.5h4.5"/><path d="M12 7.5V12l3 2"/>'),
+    voice: I('<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21"/>'),
+    hub: I('<rect x="3" y="4.5" width="18" height="12" rx="2"/><path d="M8.5 20h7M12 16.5V20"/>'),
+    routine: I('<rect x="3.5" y="5" width="17" height="15" rx="2"/><path d="M3.5 10h17M8 3v4M16 3v4"/>'),
+    hand: I('<path d="M8 13V5.5a1.5 1.5 0 0 1 3 0V12M11 11V4.5a1.5 1.5 0 0 1 3 0V12M14 11.5V6a1.5 1.5 0 0 1 3 0v7.5a6.5 6.5 0 0 1-6.5 6.5h-.6a6 6 0 0 1-4.8-2.4L3.6 15a1.5 1.5 0 0 1 2.3-1.9L8 15"/>'),
+    refresh: I('<path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 4.5V11h-6.5"/>')
   };
   function batt(p) {
     var w = Math.max(1, Math.round(16 * p / 100));
@@ -558,7 +568,10 @@
     return '<section class="rr-card rr-last' + (L.verdict === 'failed' ? ' failed' : '') + '" id="last"><div class="rr-lbody"><h2>Last clean</h2>' +
       '<div class="rr-l1">' + head + '<span class="when"><span class="dot">· </span>' + esc(L.day) + ' ' + esc(L.span) + '</span></div>' +
       (line2 ? '<div class="rr-l2">' + line2 + '</div>' : '') + '</div>' +
-      (L.seen ? '<button type="button" class="rr-btn rr-seen" data-seen>Mark as seen</button>' : '') + '</section>';
+      ((L.seen || !OVERLAY) ? '<div class="rr-lacts">' +
+        (L.seen ? '<button type="button" class="rr-btn rr-seen" data-seen>Mark as seen</button>' : '') +
+        (OVERLAY ? '' : '<a class="rr-btn rr-tohist" href="#history" data-run="' + esc(L.begin) + '">History ›</a>') + '</div>' : '') +
+      '</section>';
   }
   function view() {
     if (S.state === 'signedout' || S.state === 'notready') return fullNote();
@@ -662,7 +675,9 @@
     }
     return {state: 'maybe', label: 'Not confirmed', sub: 'Check the robot', toast: 'Not confirmed - check the robot.'};
   }
-  window.bdhRoborock = {decode: decode, outcome: outcome,
+  window.bdhRoborock = {decode: decode, outcome: outcome, IC: IC, esc: esc, toast: toast, CSRF: CSRF, phoneMQ: phoneMQ,
+    rot: function () { return readRot(); },   // the turn saved for the map shown now
+    setDot: function (help) { var d = document.querySelector('.rr-tab[data-tab="clean"] .rr-dot'); if (d) { d.hidden = !help; d.parentNode.setAttribute('aria-label', help ? 'Clean, robot needs help' : 'Clean'); } },
     // For the page tests: which room a screen point resolves to, and whether taps are live.
     hitAt: function (x, y) { var room = hitAt(x, y); return room ? room.seg : null; },
     tapOK: function () { return tapOK(); }, rotation: function () { return rot; },
@@ -757,12 +772,36 @@
         toast('The rooms changed. Choose again.', 'info');
         render(true);
       } else render(false);
+      dot();
       loadMap();
     }).catch(function () {}).then(function () {
-      if (seq === stateSeq) timer = setTimeout(poll, document.hidden ? POLL * 10 : POLL);
+      if (seq === stateSeq && TAB === 'clean') timer = setTimeout(poll, document.hidden ? POLL * 10 : POLL);
     });
   }
-  document.addEventListener('visibilitychange', function () { if (!document.hidden) poll(true); });
+  document.addEventListener('visibilitychange', function () { if (!document.hidden && TAB === 'clean') poll(true); });
+  /* ── tabs ── */
+  function dot() {
+    var d = document.querySelector('.rr-tab[data-tab="clean"] .rr-dot');
+    var help = !!(S && S.state === 'error');
+    if (d) { d.hidden = !help; d.parentNode.setAttribute('aria-label', help ? 'Clean, robot needs help' : 'Clean'); }
+  }
+  function showTab(initial) {
+    TAB = tabNow();
+    document.getElementById('rr-main').hidden = TAB !== 'clean';
+    var hist = document.getElementById('rr-hist'); if (hist) hist.hidden = TAB !== 'history';
+    document.querySelectorAll('.rr-tab').forEach(function (a) {
+      var on = a.dataset.tab === TAB; a.classList.toggle('on', on);
+      if (on) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current');
+    });
+    if (TAB !== 'clean') clearTimeout(timer);
+    else if (initial !== true) { clearTimeout(timer); poll(true); render(true); }
+    if (window.bdhRoborockHistory) window.bdhRoborockHistory.shown(TAB === 'history');
+  }
+  window.addEventListener('hashchange', showTab);
+  document.addEventListener('click', function (ev) {
+    var a = ev.target.closest && ev.target.closest('.rr-tohist');
+    if (a && window.bdhRoborockHistory) window.bdhRoborockHistory.select(+a.dataset.run);
+  });
   var lastPhone = phoneMQ.matches, lastNarrow = narrowMQ.matches;
   window.addEventListener('resize', function () {
     if (phoneMQ.matches !== lastPhone || narrowMQ.matches !== lastNarrow) {
@@ -774,5 +813,8 @@
   if (S) seenGen = S.gen;
   render(true);
   if (S) loadMap();
-  poll();
+  dot();
+  if (TAB === 'clean') poll();
+  // history.js loads after this file and picks the tab up from the hash itself.
+  showTab(true);
 })();

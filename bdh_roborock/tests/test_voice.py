@@ -141,13 +141,13 @@ class VoiceTests(LiveBase, SimpleTestCase):
                                       "say": "Sent to the robot to clean Studio and Gallery 2 twice."})
         self.assertEqual(self.robot.writes, [("app_segment_clean", [{"segments": [16, 19], "repeat": 2}])])
         self.assertEqual(self.channel.mqtt_writes(), [])
-        self.assertEqual(out.show, reverse("roborock_index"))
+        self.assertEqual(out.show, reverse("roborock_index") + "?view=overlay")
         self.assertIsNone(out.open)
 
     def test_whole_home_says_sent_never_started(self):
         out = self.run_tool("clean_home")
         self.assertEqual(out.answer, {"result": "sent", "say": voice.SAY["sent_whole"]})
-        self.assertEqual(out.show, reverse("roborock_index"))
+        self.assertEqual(out.show, reverse("roborock_index") + "?view=overlay")
         self.assertEqual(self.sends("app_start"), 1)
         self.assertNotIn("Started", " ".join(voice.SAY.values()))
 
@@ -291,7 +291,7 @@ class VoiceTests(LiveBase, SimpleTestCase):
         with patch.object(voice, "TOOL_BUDGET", 4.5):
             out = self.run_tool("clean_home")
         self.assertEqual(out.answer, {"result": "not_confirmed", "say": voice.SAY["maybe_start"]})
-        self.assertEqual(out.show, reverse("roborock_index"))
+        self.assertEqual(out.show, reverse("roborock_index") + "?view=overlay")
         self.assertEqual(self.sends("app_start"), 1)
         self.assertEqual(self.channel.mqtt_writes(), [])
 
@@ -388,7 +388,7 @@ class VoiceTests(LiveBase, SimpleTestCase):
         self.assertEqual(status, 200)
         envelope = body["result"]["_bdh"]
         self.assertEqual(envelope["answer"]["say"], "Sent to the robot to clean Pantry.")
-        self.assertEqual(envelope["show"], reverse("roborock_index"))
+        self.assertEqual(envelope["show"], reverse("roborock_index") + "?view=overlay")
 
 
 class ShortcutTests(LiveBase, SimpleTestCase):

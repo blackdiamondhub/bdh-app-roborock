@@ -82,6 +82,11 @@ SENT_WITHIN = 90           # a start the hub sent counts only if the run began t
 _lock = threading.RLock()
 
 
+async def db(fn, *args):
+    """Run a database call off the loop (Django refuses sync DB access inside one)."""
+    return await asyncio.to_thread(fn, *args)
+
+
 # ---- records -------------------------------------------------------------------
 
 @dataclass(frozen=True)
@@ -792,7 +797,7 @@ class Watcher:
             elif what == "live_error":
                 await self._push(arg[0], "live", arg[1], arg[2])
             elif what == "sent" and self.rows is not None:
-                await asyncio.to_thread(self.rows.add_sent, arg[0], arg[1])
+                await db(self.rows.add_sent, arg[0], arg[1])
         for ending in list(self.endings):
             await self._end_hold(ending, now)     # retried every poll until the broker takes it
         if not self.caught_up and now >= self.catch_next:
@@ -897,7 +902,7 @@ class Watcher:
 
     async def _save_row(self, rec, verdict, rmap=None, map_read=False):
         if self.rows is not None:
-            await asyncio.to_thread(self.rows.save, rec, verdict, rmap, map_read, self.clock())
+            await db(self.rows.save, rec, verdict, rmap, map_read, self.clock())
 
     async def _catch_up(self, ids):
         if ids is None:
