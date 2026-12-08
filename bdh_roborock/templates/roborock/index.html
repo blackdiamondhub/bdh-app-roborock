@@ -8,18 +8,34 @@
 {% endblock %}
 {% block content %}
 <h1 class="visually-hidden">Roborock</h1>
-<div class="rr" id="rr"
+<div class="rr{% if not overlay %} tabs{% endif %}" id="rr"
      data-state-url="{% url 'roborock_state' %}"
      data-map-url="{% url 'roborock_map' %}"
      data-command-url="{% url 'roborock_command' %}"
      data-seen-url="{% url 'roborock_seen' %}"
      data-show="{{ show }}"
      data-settings-url="{% url 'roborock_settings' %}"
+     data-history-url="{% url 'roborock_history_data' %}"
+     data-history-refresh-url="{% url 'roborock_history_refresh' %}"
+     data-history-map-url="{% url 'roborock_history_map' %}"
+     data-overlay="{{ overlay|yesno:'1,0' }}"
      data-admin="{{ admin|yesno:'1,0' }}">
   {% csrf_token %}
+  {% if not overlay %}
+  <nav class="rr-tabs" aria-label="Roborock">
+    <a class="rr-tab on" href="#clean" data-tab="clean" aria-label="Clean" aria-current="page">
+      <span class="ti"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><circle cx="12" cy="12" r="3"/></svg><i class="rr-dot" hidden></i></span>
+      <span class="tl">Clean</span></a>
+    <a class="rr-tab" href="#history" data-tab="history">
+      <span class="ti"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 12a8.5 8.5 0 1 0 2.5-6"/><path d="M3 4v4.5h4.5"/><path d="M12 7.5V12l3 2"/></svg></span>
+      <span class="tl">History</span></a>
+  </nav>
+  {% endif %}
   <main class="rr-main" id="rr-main"></main>
+  {% if not overlay %}<section class="rr-main rr-hist" id="rr-hist" aria-label="History" hidden></section>{% endif %}
 </div>
 <div class="rr-toast" id="rr-toast" role="status" hidden></div>
 {{ initial|json_script:"rr-initial" }}
 <script src="{% static 'roborock/app.js' %}" defer></script>
+{% if not overlay %}<script src="{% static 'roborock/history.js' %}" defer></script>{% endif %}
 {% endblock %}

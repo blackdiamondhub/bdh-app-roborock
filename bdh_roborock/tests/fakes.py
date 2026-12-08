@@ -124,7 +124,7 @@ def room_byte(seg):
     return (seg << 3) | 7
 
 
-def ten_r_like(width=120, height=60, removed=None, index=HEADER_ID, version=(1, 0), robot=(12, 48)):
+def ten_r_like(width=120, height=60, removed=None, index=HEADER_ID, version=(1, 0), robot=(12, 48), extra=()):
     """A landscape 10R-shaped plan: a wall frame and five rooms (16..20).
 
     Layout in view pixels (x right, y down), inside a one-pixel wall frame:
@@ -157,6 +157,7 @@ def ten_r_like(width=120, height=60, removed=None, index=HEADER_ID, version=(1, 
                 r = height - 1 - y
                 sub[r * width + x0:r * width + x1] = b"\x10" * (x1 - x0)
         blocks.append(block(17, bytes(sub)))
+    blocks.extend(extra)              # e.g. a run's path and room list (a record map, #15)
     return map_file(blocks, version=version, index=index)
 
 

@@ -126,6 +126,8 @@ body.theme-night .rr-map .room{fill-opacity:.68}
   grid-template-columns:repeat(auto-fill,minmax(min(100%,max(var(--min),calc((100% - (var(--cols) - 1) * 12px) / var(--cols) - .1px))),1fr))}
 @media (max-width:1500px){.rr-rooms{--cols:3}}
 .rr-rooms.job{--cols:3;--min:280px}
+/* The tab rail takes 120 px: a job chip (name plus its tag) drops a column rather than clip. */
+.rr.tabs .rr-rooms.job{--min:340px}
 .rr-room{height:72px;border-radius:18px;background:var(--s2);display:flex;align-items:center;gap:14px;padding:0 16px 0 14px;font-size:21px;font-weight:600;text-align:left;min-width:0;position:relative}
 .rr-room .sw{width:16px;height:40px;border-radius:6px;flex:none}
 /* Two lines at most and never an ellipsis: a name is clipped, not elided. */
@@ -344,4 +346,105 @@ body.theme-night .rr-map .stuck .pulse{animation-name:rr-pulse-night}
   .rr-l2{font-size:15px}
   .rr-seen{width:100%;min-height:48px}
   .rr-mapcard.top .rr-map{max-height:calc(100vh - 260px)}
+}
+/* ── Tabs and History (0.4, #15) ── */
+.rr-tabs{flex:none;width:120px;background:var(--s1);display:flex;flex-direction:column;align-items:center;gap:12px;padding:24px 0;z-index:30}
+.rr-tab{width:96px;height:96px;border-radius:20px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;color:var(--t2);font-size:18px;font-weight:600}
+.rr-tab .ti{position:relative;display:block;width:36px;height:36px}
+.rr-tab .ti svg{width:36px;height:36px}
+.rr-tab.on{background:var(--s3);color:var(--t);box-shadow:inset 0 0 0 2px var(--acc)}
+.rr-tab .rr-dot{position:absolute;right:-4px;top:-3px;width:14px;height:14px;border-radius:50%;background:#dc2626;box-shadow:0 0 0 2px var(--s1)}
+.rr-lacts{display:flex;gap:12px;flex:none}
+/* "History ›" is the same size as "Mark as seen" beside it (both plain .rr-btn). */
+.rr-tohist{flex:none}
+.rr-hpg{align-items:flex-start}
+.rr-hlist{flex:1;min-width:0;padding:20px 24px}
+.rr-hpg.split .rr-hlist{flex:1 1 60%}
+.rr-hdet.side{flex:0 0 40%;min-width:560px;max-width:760px;position:sticky;top:0}
+.rr-hhead{display:flex;align-items:center;gap:16px;margin-bottom:8px}
+.rr-hhead .grow{flex:1;min-width:0}
+.rr-hhead h2{font-size:28px;font-weight:600;margin:0}
+.rr-hsub{display:flex;gap:8px;flex-wrap:wrap;font-size:18px;color:var(--t2);margin-top:2px}
+/* "· Updated" wraps as one piece; on its own line the dot sits off the left edge and is clipped */
+.rr-hsub{gap:0;overflow:hidden}
+.rr-hsub>span:first-child{margin-right:16px}
+.rr-hsub .u2{margin-left:-16px;white-space:nowrap}
+.rr-hsub .u2 .dot{display:inline-block;width:16px;text-align:center}
+.rr-hsub .upd.warn{color:var(--warn-t)}
+.rr-hwait{font-size:19px;color:var(--t2);margin:8px 0}
+.rr-hday{font-size:20px;font-weight:600;color:var(--t2);margin:20px 0 8px;padding:0}
+.rr-hrow{display:flex;flex-direction:column;justify-content:center;gap:4px;width:100%;min-height:88px;padding:12px 18px;margin-top:8px;border-radius:18px;background:var(--s2);text-align:left;color:var(--t)}
+.rr-hrow.failed{box-shadow:inset 5px 0 0 #dc2626}
+.rr-hrow.open{background:#22344c;box-shadow:inset 0 0 0 3px var(--acc)}
+.rr-hrow.failed.open{box-shadow:inset 0 0 0 3px var(--acc),inset 8px 0 0 #dc2626}
+body.theme-night .rr-hrow.open{background:#3a2a1a}
+.rr-hrow.sk{gap:10px}
+.rr-hrow .l1{display:flex;flex-wrap:wrap;align-items:center;gap:4px 14px}
+.rr-hrow .t{font-size:22px;font-weight:600}
+.rr-hrow .t2{font-size:19px;color:var(--t2)}
+.rr-hrow .v,.rr-dhead .v{display:inline-flex;align-items:center;gap:8px;font-size:20px;font-weight:600}
+.rr-hrow .v svg,.rr-dhead .v svg{width:22px;height:22px;flex:none}
+.rr-hrow .v.ok,.rr-dhead .v.ok{color:#7fd8a4}
+.rr-hrow .v.bad,.rr-dhead .v.bad{color:#fca5a5}
+.rr-hrow .v.slate,.rr-dhead .v.slate{color:var(--t2)}
+.rr-hrow .v.busy{color:var(--acc2)}
+.rr-hrow .l2,.rr-dhead .st{display:flex;align-items:center;gap:8px;font-size:18px;color:var(--t2)}
+.rr-hrow .l2 svg,.rr-dhead .st svg{width:20px;height:20px;flex:none}
+.rr-hrow .l3{font-size:18px;color:var(--t2);overflow-wrap:break-word}
+.rr-hrow .dim{font-style:italic}
+.rr-hsk{display:inline-block;width:180px;height:16px;vertical-align:middle}
+.rr-hrow.now{box-shadow:inset 0 0 0 2px var(--acc)}
+.rr-hdet{padding:20px 24px}
+.rr-hdet.inline{padding:16px 4px 8px}
+.rr-dhead h3{font-size:24px;font-weight:600;margin:0 0 8px}
+.rr-dhead{display:flex;flex-direction:column;gap:6px}
+.rr-dhead .mt{font-size:18px;color:var(--t2)}
+.rr-chips{list-style:none;margin:14px 0 0;padding:0;display:flex;flex-wrap:wrap;gap:8px}
+/* flex-direction, flex, margin and min-width: the hub page styles every li as a column card. */
+.rr-chips li{display:inline-flex;flex-direction:row;flex:none;min-width:0;margin:0;align-items:center;gap:8px;height:40px;padding:0 14px 0 10px;border-radius:999px;background:var(--s2);font-size:18px;font-weight:600}
+.rr-chips li i{flex:none;width:12px;height:24px;border-radius:4px}
+.rr-chips li.area{font-style:italic;font-weight:400}
+.rr-hdet .rr-note{margin-top:14px}
+.rr-dmap{margin-top:16px}
+.rr-hmap{max-height:calc(100vh - 420px);min-height:240px}
+.rr-dmap .rr-mapoff{aspect-ratio:auto;min-height:240px}
+.rr-dmap .rr-mapoff.busy{border-style:solid;color:var(--t2)}
+.rr-hmap .room.unc{fill-opacity:.9}
+.rr-path{fill:none;stroke:rgba(255,255,255,.7);stroke-linejoin:round;stroke-linecap:round;vector-effect:none}
+body.theme-night .rr-path{stroke:var(--acc)}
+.rr-end text{font:800 17px system-ui,sans-serif;fill:#fff;stroke:none}
+.rr-end .ed{fill:#0B0D10}.rr-end .ew{fill:#fff}.rr-end .ec{fill:#dc2626}
+.rr-end .ring,.rr-hleg .ring{fill:rgba(11,13,16,.55);stroke:#94a3b8;stroke-width:3}
+.rr-hleg{padding-top:8px}
+.rr-hist .rr-empty .rr-btn svg{width:28px;height:28px;color:inherit}
+.rr-herr{display:flex;flex-direction:column;align-items:flex-start;gap:14px}
+.rr-herr .rr-note{align-self:stretch}
+.rr-retry{min-height:48px}
+.rr-retry svg{width:24px;height:24px}
+@media (max-width:700px){
+  .rr.tabs{padding-bottom:calc(64px + env(safe-area-inset-bottom,0px))}
+  .rr-tabs{position:fixed;left:0;right:0;bottom:0;width:auto;height:calc(64px + env(safe-area-inset-bottom,0px));flex-direction:row;justify-content:space-around;gap:0;padding:0 0 env(safe-area-inset-bottom,0px);box-shadow:0 -1px 0 var(--s3)}
+  .rr-tab{flex:1;width:auto;height:64px;border-radius:0;flex-direction:row;gap:8px;font-size:16px}
+  .rr-tab.on{background:none;box-shadow:inset 0 3px 0 var(--acc)}
+  .rr-tab .ti,.rr-tab .ti svg{width:26px;height:26px}
+  .rr.tabs .rr-actbar.dock{bottom:calc(64px + env(safe-area-inset-bottom,0px));padding-bottom:10px}
+  .rr.tabs ~ .rr-toast{bottom:calc(64px + env(safe-area-inset-bottom,0px))}
+  .rr-lacts{flex-direction:column;gap:8px}
+  .rr-tohist{width:100%}
+  .rr-hlist{flex:none;width:100%;padding:14px}
+  .rr-hhead h2{font-size:21px}
+  .rr-hsub{font-size:15px}
+  .rr-hhead .rr-hrefresh{flex:none;width:48px;height:48px;min-width:48px;padding:0}
+  .rr-hhead .rr-hrefresh .w{display:none}
+  .rr-hday{font-size:17px;margin:16px 0 6px}
+  .rr-hrow{min-height:72px;padding:10px 14px;border-radius:14px}
+  .rr-hrow .t{font-size:18px}
+  .rr-hrow .t2,.rr-hrow .v,.rr-dhead .v{font-size:16px}
+  .rr-hrow .v svg,.rr-dhead .v svg{width:18px;height:18px}
+  .rr-hrow .l2,.rr-hrow .l3,.rr-dhead .st,.rr-dhead .mt{font-size:15px}
+  .rr-hrow .l2 svg,.rr-dhead .st svg{width:16px;height:16px}
+  .rr-hwait{font-size:16px}
+  .rr-dhead h3{font-size:18px}
+  .rr-chips li{height:36px;font-size:15px}
+  .rr-hmap{max-height:60vh;min-height:0}
 }

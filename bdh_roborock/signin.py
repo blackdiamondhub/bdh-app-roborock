@@ -172,7 +172,8 @@ def verify(code, now=None):
 
     throttle.finish_code(challenge["code_id"])
     store.clear_challenge()
-    previous = (store.account() or {}).get("duid")
+    old = store.account() or {}
+    previous = old.get("duid")
     robots, unsupported = candidates(home)
     if previous:
         # Signing in again (after Roborock signed the hub out) keeps the same robot.
@@ -192,6 +193,9 @@ def verify(code, now=None):
         store.save_account(account)
         store.save_pending_robots(robots)
         return {"robots": [_public(r) for r in robots]}
+    if previous and robots[0]["device"]["duid"] == previous and old.get("link"):
+        # Signing in again to the same robot keeps its History (#15).
+        account["link"] = old["link"]
     _select(account, robots[0])
     return {"robot": _public(robots[0])}
 
@@ -227,8 +231,15 @@ def _public(robot):
 
 
 def _select(account, robot):
+    from . import runs
+
+    link = account.get("link")
+    if not link:
+        # A new link (another robot, or a fresh sign-in): no earlier run may show under it.
+        runs.delete_all()
+        link = pysecrets.token_hex(8)
     store.save_home_data(robot)
-    account = dict(account, duid=robot["device"]["duid"])
+    account = dict(account, duid=robot["device"]["duid"], link=link)
     store.save_account(account)
     store.clear_pending_robots()
     store.update_cache(store.duid_hash(robot["device"]["duid"]),
