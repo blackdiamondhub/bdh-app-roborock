@@ -64,13 +64,15 @@
     return '<p class="rr-hwait" role="status">' + esc(label) + '</p>' + g;
   }
   function goClean(label) { return '<a class="rr-btn pri" href="#clean">' + IC.clean + esc(label) + '</a>'; }
+  // "38 min · 28 m²": a number never wraps away from its unit.
+  function meta(text) { return esc(text).replace(/(\d) /g, '$1&nbsp;'); }
   function roomsLine(r) {
     var parts = [];
     if (r.rooms_state === 'loading') parts.push('<i class="rr-skel rr-hsk" aria-label="Getting rooms"></i>');
     else if (r.rooms_state === 'pending') parts.push('<span class="dim">Rooms load on next refresh</span>');
     else if (r.rooms_state === 'failed') parts.push('<span class="dim">Rooms not recorded</span>');
     else if (r.rooms) parts.push(esc(r.rooms));
-    if (r.meta) parts.push(esc(r.meta));
+    if (r.meta) parts.push(meta(r.meta));
     return parts.join('<span class="dot"> · </span>');
   }
   function row(r) {
@@ -121,7 +123,7 @@
     var h = '<div class="rr-dhead"><h3>' + esc(r.head) + '</h3>' +
       '<div class="v ' + v[0] + '">' + IC[v[1]] + esc(r.result) + '</div>' +
       '<div class="st">' + (IC[r.start.icon] || IC.hand) + esc(r.start.text) + '</div>' +
-      (r.meta ? '<div class="mt">' + esc(r.meta) + '</div>' : '') + '</div>';
+      (r.meta ? '<div class="mt">' + meta(r.meta) + '</div>' : '') + '</div>';
     if (r.chips && r.chips.length) {
       h += '<ul class="rr-chips" aria-label="Rooms cleaned">' + r.chips.map(function (c) {
         return '<li class="' + (c.area ? 'area' : '') + '"><i style="background:' + esc(c.color) + '"></i>' + esc(c.name) + '</li>';

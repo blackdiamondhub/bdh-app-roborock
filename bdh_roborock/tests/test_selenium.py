@@ -169,6 +169,8 @@ class ScreenTests(StaticLiveServerTestCase):
         """
         for width, height in sizes:
             self.size(width, height)
+            if "#" in url:
+                self.driver.get("about:blank")   # the same URL with a hash would only scroll, not load
             self.driver.get(self.live_server_url + url)
             self.until(lambda d: expect.lower() in self.css(root).text.lower(), f"{expect!r} on {name}")
             if ready:
@@ -1522,6 +1524,7 @@ class ScreenTests(StaticLiveServerTestCase):
 
     def open_history(self, width, height, query=""):
         self.size(width, height)
+        self.driver.get("about:blank")
         self.driver.get(self.live_server_url + reverse("roborock_index") + query + "#history")
 
     ROWS = "return [...document.querySelectorAll('#rr-hist .rr-hrow:not(.sk)')].map(r => r.innerText.replace(/\\s+/g, ' '))"
@@ -1533,12 +1536,13 @@ class ScreenTests(StaticLiveServerTestCase):
         url = reverse("roborock_index") + "#history"
         connection.set_manager(self.history_scene())
         self.seed_runs()
-        self.screens("history", url, "#rr-hist", "last 2 weeks", ready=listed)
+        widths = ((1920, 1080), (1440, 900), (1280, 800), (390, 844))   # desktop widths in between too
+        self.screens("history", url, "#rr-hist", "last 2 weeks", ready=listed, sizes=widths)
         rows = self.driver.execute_script(self.ROWS)
         self.assertEqual(len(rows), 5, rows)
         self.assertIn("Didn't finish: stuck in " + fakes.ROOM_NAMES["9003"], rows[0])
         self.assertIn("Morning clean", rows[0])
-        self.assertIn("Started by voice", rows[1])
+        self.assertIn("By voice", rows[1])
         self.assertIn("Started by hand", rows[2])
         self.assertIn("names unavailable", rows[3])
         self.assertIn("Rooms not recorded", rows[4])
@@ -1551,9 +1555,13 @@ class ScreenTests(StaticLiveServerTestCase):
             self.until(lambda d: d.execute_script(drawn), f"the run's map @{width}")
             side = self.driver.execute_script("return !!document.querySelector('.rr-hdet.side')")
             self.assertEqual(side, width >= 1280, f"detail beside the list only on a wide screen @{width}")
+            swatch = self.driver.execute_script(
+                "const l = document.querySelector('.rr-chips li'), b = l.getBoundingClientRect(),"
+                " s = l.querySelector('i').getBoundingClientRect(); return [s.height, s.top >= b.top, s.right < b.left + 40];")
+            self.assertEqual(swatch, [24, True, True], f"a chip is a pill with its swatch beside the name @{width}")
             self.driver.execute_script("document.querySelector('.rr-hdet').scrollIntoView({block:'start'})")
 
-        self.screens("history-failed", url, "#rr-hist", "last 2 weeks", ready=listed, after=open_first)
+        self.screens("history-failed", url, "#rr-hist", "last 2 weeks", ready=listed, after=open_first, sizes=widths)
         self.assertIn("Stopped here", self.css(".rr-hdet").text)
         # Tabs: on the wall and the phone, never in the voice pop-up.
         for width, height in SIZES:
@@ -1572,20 +1580,23 @@ class ScreenTests(StaticLiveServerTestCase):
         # States.
         from types import SimpleNamespace
 
-        from bdh_roborock.models import Run
+        from bdh_roborock.models import Run, Sent
 
         Run.objects.all().delete()
+        Sent.objects.all().delete()   # else the next seed's voice start fits twice and is left unlabelled
         self.screens("history-empty", url, "#rr-hist", "no cleans in the last 2 weeks")
         conn = self.history_scene()
         conn.history_job = SimpleNamespace(view=lambda: {"running": True, "result": None, "ok_at": None})
         connection.set_manager(conn)
-        self.screens("history-loading", url, "#rr-hist", "checking")
+        self.screens("history-loading", url, "#rr-hist", "getting runs from the robot",
+                     ready="return !!document.querySelector('.rr-hrefresh[disabled][aria-label=\"Checking for new runs\"]')")
         conn.history_job = SimpleNamespace(view=lambda: {"running": False, "result": "error", "ok_at": None})
         self.screens("history-error", url, "#rr-hist", "couldn't get the run history")
         self.seed_runs()
         conn.history_job = SimpleNamespace(view=lambda: {"running": False, "result": "error",
                                                          "ok_at": time.time() - 5400})
         self.screens("history-error-runs", url, "#rr-hist", "newer runs may be missing", ready=listed)
+        self.assertIn("By voice", self.driver.execute_script(self.ROWS)[1])
         self.night()
         connection.set_manager(self.history_scene())
         self.screens("night-history-failed", url, "#rr-hist", "last 2 weeks", ready=listed, after=open_first)

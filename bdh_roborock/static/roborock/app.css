@@ -126,6 +126,8 @@ body.theme-night .rr-map .room{fill-opacity:.68}
   grid-template-columns:repeat(auto-fill,minmax(min(100%,max(var(--min),calc((100% - (var(--cols) - 1) * 12px) / var(--cols) - .1px))),1fr))}
 @media (max-width:1500px){.rr-rooms{--cols:3}}
 .rr-rooms.job{--cols:3;--min:280px}
+/* The tab rail takes 120 px: a job chip (name plus its tag) drops a column rather than clip. */
+.rr.tabs .rr-rooms.job{--min:340px}
 .rr-room{height:72px;border-radius:18px;background:var(--s2);display:flex;align-items:center;gap:14px;padding:0 16px 0 14px;font-size:21px;font-weight:600;text-align:left;min-width:0;position:relative}
 .rr-room .sw{width:16px;height:40px;border-radius:6px;flex:none}
 /* Two lines at most and never an ellipsis: a name is clipped, not elided. */
@@ -382,7 +384,7 @@ body.theme-night .rr-hrow.open{background:#3a2a1a}
 .rr-hrow .v.busy{color:var(--acc2)}
 .rr-hrow .l2,.rr-dhead .st{display:flex;align-items:center;gap:8px;font-size:18px;color:var(--t2)}
 .rr-hrow .l2 svg,.rr-dhead .st svg{width:20px;height:20px;flex:none}
-.rr-hrow .l3{font-size:18px;color:var(--t2);overflow-wrap:anywhere}
+.rr-hrow .l3{font-size:18px;color:var(--t2);overflow-wrap:break-word}
 .rr-hrow .dim{font-style:italic}
 .rr-hsk{display:inline-block;width:180px;height:16px;vertical-align:middle}
 .rr-hrow.now{box-shadow:inset 0 0 0 2px var(--acc)}
@@ -392,8 +394,9 @@ body.theme-night .rr-hrow.open{background:#3a2a1a}
 .rr-dhead{display:flex;flex-direction:column;gap:6px}
 .rr-dhead .mt{font-size:18px;color:var(--t2)}
 .rr-chips{list-style:none;margin:14px 0 0;padding:0;display:flex;flex-wrap:wrap;gap:8px}
-.rr-chips li{display:inline-flex;align-items:center;gap:8px;height:40px;padding:0 14px 0 10px;border-radius:999px;background:var(--s2);font-size:18px;font-weight:600}
-.rr-chips li i{width:12px;height:24px;border-radius:4px}
+/* flex-direction, flex, margin and min-width: the hub page styles every li as a column card. */
+.rr-chips li{display:inline-flex;flex-direction:row;flex:none;min-width:0;margin:0;align-items:center;gap:8px;height:40px;padding:0 14px 0 10px;border-radius:999px;background:var(--s2);font-size:18px;font-weight:600}
+.rr-chips li i{flex:none;width:12px;height:24px;border-radius:4px}
 .rr-chips li.area{font-style:italic;font-weight:400}
 .rr-hdet .rr-note{margin-top:14px}
 .rr-dmap{margin-top:16px}
@@ -406,6 +409,7 @@ body.theme-night .rr-path{stroke:var(--acc)}
 .rr-end text{font:800 17px system-ui,sans-serif;fill:#fff;stroke:none}
 .rr-end .ring,.rr-hleg .ring{fill:rgba(11,13,16,.55);stroke:#94a3b8;stroke-width:3}
 .rr-hleg{padding-top:8px}
+.rr-hist .rr-empty .rr-btn svg{width:28px;height:28px;color:inherit}
 @media (max-width:700px){
   .rr.tabs{padding-bottom:calc(64px + env(safe-area-inset-bottom,0px))}
   .rr-tabs{position:fixed;left:0;right:0;bottom:0;width:auto;height:calc(64px + env(safe-area-inset-bottom,0px));flex-direction:row;justify-content:space-around;gap:0;padding:0 0 env(safe-area-inset-bottom,0px);box-shadow:0 -1px 0 var(--s3)}
@@ -416,7 +420,7 @@ body.theme-night .rr-path{stroke:var(--acc)}
   .rr.tabs ~ .rr-toast{bottom:calc(64px + env(safe-area-inset-bottom,0px))}
   .rr-lacts{flex-direction:column;gap:8px}
   .rr-tohist{min-height:48px;height:48px;font-size:17px}
-  .rr-hlist{padding:14px}
+  .rr-hlist{flex:none;width:100%;padding:14px}
   .rr-hhead h2{font-size:21px}
   .rr-hsub{font-size:15px}
   .rr-hhead .rr-hrefresh{flex:none;width:48px;height:48px;min-width:48px;padding:0}
