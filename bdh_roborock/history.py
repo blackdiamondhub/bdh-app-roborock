@@ -514,6 +514,7 @@ class Watcher:
         self.caught_up = False
         self.catch_next = 0
         self.catch_until = None       # an incomplete catch-up is retried until then
+        self.check_held = False       # ...under a fixed lease, so an idle stop can't cut it short
         self.reconciled_at = None
         self._pending = []            # hub calls on_status queued for the next tick
 
@@ -592,6 +593,13 @@ class Watcher:
             done = await self.catch_up()
             self.caught_up = (done and not self._unrecorded(now)) or now >= self.catch_until
             self.catch_next = now + RECORD_EVERY
+            if not self.caught_up and not self.check_held:
+                lease = min(self.catch_until + RECORD_EVERY, now + RUN_HORIZON)
+                self.check_held, _ = await self._hub_ok(
+                    self.lifecycle.hold, "check", self._at(lease), "reading a scheduled clean")
+            elif self.caught_up and self.check_held:
+                self.check_held = False
+                await self._hub(self.lifecycle.release, "check")
         if self.endings and (self.recent or now >= min(e["next"] for e in self.endings)):
             await self._record_wait(now)
         if self.run is None and not self.endings:
@@ -728,14 +736,19 @@ class Watcher:
             return None
 
     def _match(self, ending):
-        """The record read for ``ending``'s run: the one it falls inside, else the nearest within slack."""
+        """The record ``ending``'s run falls inside (slack only before its start, for clock skew).
+
+        A neighbour that merely ended near the run's start is never taken: the
+        run's own record may still be on its way. With no such record by the
+        end of the wait, the run gets no push (the tile still shows the record).
+        """
         first, best = ending["first"], None
         for item in self.recent:
             rec = item[0]
             end = max(rec.end, rec.begin)
-            if not rec.begin - RECORD_SLACK <= first <= end + RECORD_SLACK:
+            if not rec.begin - RECORD_SLACK <= first <= end:
                 continue
-            gap = 0 if rec.begin <= first <= end else min(abs(first - rec.begin), abs(first - end))
+            gap = max(0, rec.begin - first)
             if best is None or gap < best[0]:
                 best = (gap, item)
         return best[1] if best else None

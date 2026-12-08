@@ -367,6 +367,24 @@ class RunBindingTests(WatcherBase, SimpleTestCase):
         self.watcher.recent = [(before, history.COMPLETED), (inside, history.FAILED)]
         self.assertIs(self.watcher._match({"first": x})[0], inside)
 
+    def test_an_earlier_failure_read_first_never_pushes_for_a_later_manual_stop(self):
+        """Staggered: catch-up reads a just-ended failure; a new run starts and is stopped before its record exists."""
+        now = int(self.clock.now)
+        old = now - 3 * 86400
+        self.reader.records[old] = record(old)
+        self.reader.records[now - 480] = record(now - 480, minutes=8, error=8, complete=0, finish=34)  # ends at now
+        self.sample(HEALTHY)                          # first look: the failure is history, silent
+        first = self.sample(CLEANING)                 # 60 s after the failure's end, inside the old slack
+        self.sample(HEALTHY)                          # stopped by hand; its record isn't written yet
+        self.sample(HEALTHY, step=history.RECORD_EVERY)
+        self.assertEqual(self.pushes(), [], "the earlier failure isn't this run's")
+        self.assertEqual(len(self.watcher.endings), 1, "still waiting for its own record")
+        self.reader.records[first - 5] = dict(record(first - 5, complete=0, finish=60), end=first + 40)
+        self.sample(HEALTHY, step=history.RECORD_EVERY)
+        self.assertEqual(self.pushes(), [])
+        self.assertEqual(self.watcher.endings, [])
+        self.assertIsNone(self.watcher.state["claim"])
+
     def test_a_live_error_is_pushed_for_its_own_run(self):
         self.sample(HEALTHY)
         first1 = self.sample(CLEANING)
@@ -398,11 +416,44 @@ class CatchUpTests(WatcherBase, SimpleTestCase):
         self.assertEqual(state["failure"]["begin"], night, "the manual stop after it can't hide it")
         self.assertEqual(state["last"]["begin"], morning)
 
+    def test_an_incomplete_check_holds_the_app_up_past_the_idle_stop(self):
+        from bdh_sdk import lifecycle
+
+        held = []
+
+        def hold(key, until, reason):
+            held.append((key, until))
+            return lifecycle.hold(key, until, reason)
+
+        self.watcher.lifecycle = SimpleNamespace(cancel_wake=lifecycle.cancel_wake, wake_at=lifecycle.wake_at,
+                                                 hold=hold, release=lifecycle.release)
+        old = int(self.clock.now) - 3 * 86400
+        self.reader.records[old] = record(old)
+        self.reader.down = True                       # the check wake finds the robot's history unreadable
+        start = self.sample(HEALTHY)
+        checks = [until for key, until in held if key == "check"]
+        self.assertEqual(len(checks), 1)
+        lease = checks[0].timestamp() - start
+        self.assertGreaterEqual(lease, history.RECORD_WAIT, "covers the whole retry window")
+        self.assertLessEqual(lease, history.RECORD_WAIT + history.RECORD_EVERY, "a fixed, short lease")
+        self.assertIn("check", self.broker.holds)
+        # 12 min on (past the 10 min idle stop), the failure's record can be read.
+        self.reader.down = False
+        late = start + 60
+        self.reader.records[late] = record(late, minutes=8, error=8, complete=0, finish=34)
+        self.clock.step(12 * 60 - history.RECORD_EVERY)
+        self.sample(HEALTHY, step=history.RECORD_EVERY)
+        self.assertTrue(self.watcher.caught_up)
+        self.assertEqual(history.peek(self.robot)["failure"]["begin"], late)
+        self.assertNotIn("check", self.broker.holds, "released once caught up")
+        self.assertEqual(len([k for k, _ in held if k == "check"]), 1, "taken once")
+
     def test_retrying_is_bounded(self):
         self.reader.down = True
         self.sample(HEALTHY)
         self.sample(HEALTHY, step=history.RECORD_WAIT + history.RECORD_EVERY)
         self.assertTrue(self.watcher.caught_up)
+        self.assertNotIn("check", self.broker.holds, "the lease ends with the window")
 
     def test_first_look_only_takes_the_latest_run(self):
         base = int(self.clock.now) - 5 * 86400
