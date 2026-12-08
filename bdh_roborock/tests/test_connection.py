@@ -349,7 +349,7 @@ class BindingTests(LiveBase, SimpleTestCase):
         real_bind, real_view = self.conn.binding_ok, self.conn.map_view
 
         def dropping_binding_ok(*a, **k):
-            self.conn._drop_map("Dropped")
+            self.conn._map = connection.NO_DRAWING
             return real_bind(*a, **k)
         with patch.object(self.conn, "binding_ok", dropping_binding_ok):
             self.conn.call(self.conn.refresh_map(), 5)
@@ -466,8 +466,40 @@ class BindingTests(LiveBase, SimpleTestCase):
         self.assertEqual(self.conn.command("rooms", [16], rev), {"result": "not_sent", "reason": "map_changed"})
         self.assertEqual(self.robot.writes, [])
 
-    def test_failed_map_fetch_drops_the_old_drawing(self):
+    def test_a_drawn_map_never_drops_to_the_placeholder_while_the_robot_is_on_it(self):
+        # A voice start: the map is drawn, cleaning starts, and the cloud map
+        # fetch then fails (timeout, bad reply, a flag read that disagrees).
+        # The binding and LAN are fine, so the page keeps the drawing.
+        self.robot.status["in_cleaning"] = 1
+        self.robot.status["state"] = 5
+        before = ui.build(self.conn, False)["map"]
+        drawn = ui.map_json(self.conn)
+        self.assertTrue(before["available"])
+        self.assertNotIn("off", drawn)
+
+        def timeout():
+            raise asyncio.TimeoutError
+        for reason, broken in (("TimeoutError", lambda: setattr(self.robot, "on_map", timeout)),
+                               ("Unsupported", lambda: setattr(self.robot, "map_bytes", b"not a map"))):
+            with self.subTest(reason):
+                good = self.robot.map_bytes
+                broken()
+                try:
+                    self.assertFalse(self.conn.call(self.conn.refresh_map(), 5))
+                    self.assertEqual(self.conn.map_error, reason)
+                    state = self.build()
+                    self.assertTrue(state["map"]["available"], "the drawing stays")
+                    self.assertTrue(state["rooms_ok"])
+                    again = ui.map_json(self.conn)
+                    self.assertNotIn("off", again)
+                    self.assertEqual(again["key"], drawn["key"], "same drawing, nothing to refetch")
+                finally:
+                    self.robot.on_map, self.robot.map_bytes = None, good
+
+    def test_failed_map_fetch_drops_a_drawing_of_another_map(self):
         self.robot.map_bytes = b"not a map"
+        self.robot.status["map_status"] = (1 << 2) | 3     # now on another floor
+        self.conn.call(self.conn.refresh_status(), 5)
         self.assertFalse(self.conn.call(self.conn.refresh_map(), 5))
         self.assertIsNone(self.conn.map_raw)
         self.assertEqual(ui.map_json(self.conn)["off"], "unavailable")

@@ -119,9 +119,13 @@ body.theme-night .rr-map .room{fill-opacity:.68}
 
 /* ── Room picker ── */
 .rr-sets{display:flex;flex-wrap:wrap;gap:12px;margin-top:12px}
-.rr-rooms{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin-top:16px}
-@media (max-width:1500px){.rr-rooms{grid-template-columns:repeat(3,minmax(0,1fr))}}
-.rr-rooms.job{grid-template-columns:repeat(3,minmax(0,1fr))}
+/* Up to --cols columns, fewer when a chip would get narrower than --min (the
+   name needs room beside its swatch and tick or tag: the voice "show" page
+   opens in the hub's ~1100 px alert frame, not the full screen). */
+.rr-rooms{--cols:4;--min:270px;display:grid;gap:12px;margin-top:16px;
+  grid-template-columns:repeat(auto-fill,minmax(min(100%,max(var(--min),calc((100% - (var(--cols) - 1) * 12px) / var(--cols) - .1px))),1fr))}
+@media (max-width:1500px){.rr-rooms{--cols:3}}
+.rr-rooms.job{--cols:3;--min:280px}
 .rr-room{height:72px;border-radius:18px;background:var(--s2);display:flex;align-items:center;gap:14px;padding:0 16px 0 14px;font-size:21px;font-weight:600;text-align:left;min-width:0;position:relative}
 .rr-room .sw{width:16px;height:40px;border-radius:6px;flex:none}
 /* Two lines at most and never an ellipsis: a name is clipped, not elided. */
@@ -271,7 +275,7 @@ body.theme-night .rr-toast{filter:brightness(.85)}
 .rr-sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
 /* A turned (landscape) map takes more width on the wall; the room grid drops to 3 columns so names still fit. */
 .rr-mapcard.land{flex-basis:820px;width:820px}
-@media (min-width:701px){.rr-row.land .rr-rooms:not(.job){grid-template-columns:repeat(3,minmax(0,1fr))}}
+@media (min-width:701px){.rr-row.land .rr-rooms:not(.job){--cols:3}}
 @media (max-width:1500px){.rr-mapcard.land{flex-basis:600px;width:600px}}
 @media (max-width:700px){
   .rr-home{min-height:48px;font-size:15px;padding:6px 14px 6px 12px;gap:8px}

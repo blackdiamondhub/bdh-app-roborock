@@ -1056,6 +1056,60 @@ class ScreenTests(StaticLiveServerTestCase):
         self.click_at(x, y)
         self.assertEqual(self.pressed(), {17})
 
+    # The voice "show" page opens inside the hub's alert overlay: an iframe
+    # min(78vw, 1100px) wide at 16:9, so about 1098x618 on the 1920x1080
+    # screen. Room chips must fit there as well as on the full screen.
+    REAL_SIZES = ((1098, 618), (1280, 800), (1920, 1080), (390, 844))
+    LONG_NAMES = {"9001": "Studio North Annex", "9002": "Pantry Corner area",
+                  "9003": "Gallery Reading Nook", "9004": "Atrium"}
+
+    CHIP_FIT = r"""
+    const hit = (a, b) => a.left < b.right - 1 && a.right > b.left + 1 && a.top < b.bottom - 1 && a.bottom > b.top + 1;
+    const out = [];
+    for (const chip of document.querySelectorAll('.rr-room')) {
+      const nm = chip.querySelector('.nm'); if (!nm) continue;
+      const name = nm.textContent.trim(), c = chip.getBoundingClientRect(), n = nm.getBoundingClientRect();
+      const lines = Math.round(n.height / parseFloat(getComputedStyle(nm).lineHeight));
+      if (nm.scrollWidth > nm.clientWidth + 1 || nm.scrollHeight > nm.clientHeight + 1) out.push(name + ': name clipped');
+      if (n.width < 40) out.push(name + ': name squeezed to ' + Math.round(n.width) + 'px');
+      if (lines > 2) out.push(name + ': ' + lines + ' lines');
+      if (n.left < c.left - 1 || n.right > c.right + 1) out.push(name + ': name outside its chip');
+      for (const o of chip.querySelectorAll('.tag, .ck, .sw'))
+        if (hit(n, o.getBoundingClientRect())) out.push(name + ': name under ' + (o.textContent.trim() || o.className));
+      const card = chip.closest('.rr-card');
+      if (card) { const k = card.getBoundingClientRect(); if (c.right > k.right + 1 || c.left < k.left - 1) out.push(name + ': chip outside its card'); }
+    }
+    const h = document.querySelector('.rr-core .rr-h h2');
+    if (h && (h.scrollWidth > h.clientWidth + 1 || h.scrollHeight > h.clientHeight + 1)) out.push('heading clipped: ' + h.textContent);
+    return out;
+    """
+
+    def test_room_chips_fit_at_real_widths_including_the_voice_popup(self):
+        fakes.seed_account()
+        names = dict(self.LONG_NAMES)
+        cases = (
+            ("cleaning", scene(status=status(5, 70, in_cleaning=1), room_names=names,
+                               job=job([16, 17, 18, 19], seen=[16], now=17)), ".rr-room.job .tag.next"),
+            ("paused", scene(status=status(10, 77, in_cleaning=2), room_names=names,
+                             job=job([17, 18], now=17)), ".rr-room.job"),
+            ("docked", scene(room_names=names), ".rr-room"),
+        )
+        for label, conn, ready in cases:
+            connection.set_manager(conn)
+            for width, height in self.REAL_SIZES:
+                if label == "docked" and width < 600:
+                    continue   # the approved 2-column phone picker: see the existing wrap test
+                self.size(width, height)
+                self.driver.get(self.live_server_url + reverse("roborock_index"))
+                self.until(lambda d: d.execute_script("return !!document.querySelector(arguments[0])", ready),
+                           f"{ready} for {label} @{width}")
+                time.sleep(0.3)
+                bad = self.driver.execute_script(self.CHIP_FIT)
+                self.assertEqual(bad, [], f"{label} @{width}x{height}")
+                if SHOTS and label == "cleaning" and width in (1098, 1920):
+                    pathlib.Path(SHOTS).mkdir(parents=True, exist_ok=True)
+                    self.driver.save_screenshot(str(pathlib.Path(SHOTS) / f"voice-start-{width}.png"))
+
     def test_room_names_wrap_without_an_ellipsis_or_a_lone_number(self):
         fakes.seed_account()
         names = {k: v for k, v in fakes.ROOM_NAMES.items() if k != "9002"}

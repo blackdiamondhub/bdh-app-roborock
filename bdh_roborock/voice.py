@@ -121,6 +121,8 @@ def normalise(text):
 
 # Words that may surround a room's name without naming another room ("the pantry room").
 _FILLER = frozenset({"room", "area", "please", "just", "only", "too", "also", "now"})
+# A trailing word that may be dropped when the rest is a room's exact full name.
+_GENERIC = frozenset({"floor", "floors", "room"})
 
 
 def _contains(words, part):
@@ -156,7 +158,14 @@ def match_one(piece, rooms):
         return exact[0], None
     if exact:
         return None, exact
+    # "kitchen floor": a trailing generic word that isn't part of any name.
+    # Only an exact full name is taken this way; otherwise the tiers below
+    # see what was said, unchanged.
     words = key.split()
+    if len(words) > 1 and words[-1] in _GENERIC:
+        trimmed = [seg for seg, n in norm.items() if n == " ".join(words[:-1])]
+        if len(trimmed) == 1:
+            return trimmed[0], None
     part = [seg for seg, n in norm.items() if _contains(n.split(), words) or _within(words, n.split())]
     if len(part) == 1:
         return part[0], None

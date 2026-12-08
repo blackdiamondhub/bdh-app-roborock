@@ -1287,8 +1287,9 @@ class Connection:
         Without the local session the drawing is display-only.
 
         The drawing is labelled with the status flag read just before and
-        after the fetch; on a mismatch or any failure the old drawing is
-        dropped too. The drawing never authorises a write: see
+        after the fetch; on a mismatch or any failure the old drawing is kept
+        only while it is of the still-active map (:meth:`_drop_map`). The
+        drawing never authorises a write: see
         :meth:`_read_binding`.
         """
         async with self._map_lock:
@@ -1317,7 +1318,16 @@ class Connection:
             return True
 
     def _drop_map(self, reason):
-        self._map = NO_DRAWING
+        """A failed refresh keeps a good drawing of the map that is still the
+        active one (the cloud map channel times out now and then, mostly while
+        cleaning); a drawing of another map is dropped. Taps still need the
+        drawing's own binding proof, so a kept drawing never widens them."""
+        old = self._map
+        if old.raw is None or old.index is None or old.index != current_map(self.status):
+            self._map = NO_DRAWING
+        if reason != self.map_error:
+            _LOGGER.info("map refresh failed (%s); %s", reason,
+                         "kept the last drawing" if self._map is old else "no drawing")
         self.map_error = reason
 
     async def _check_account(self, user_data):
