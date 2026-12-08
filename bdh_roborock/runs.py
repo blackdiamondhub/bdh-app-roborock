@@ -344,15 +344,20 @@ async def _job_steps(conn, left):
     rows = watcher.rows if watcher is not None else None
     if watcher is None or rows is None or not rows.link:
         return "error"
-    waited = 0.0
+    # Connecting and the summary share one CHANNEL_WAIT deadline from the job's start: past it
+    # the tab shows its error, and nothing retries until the next open or Refresh.
+    def first_left():
+        return min(left(), CHANNEL_WAIT - (JOB_BUDGET - left()))   # CHANNEL_WAIT less the time spent
+
     while conn._channel is None:
-        if waited >= min(CHANNEL_WAIT, left() - RECORD_READ - 1) or conn.closed:
+        if first_left() <= 0 or conn.closed:
             return "error"
-        await asyncio.sleep(0.5)
-        waited += 0.5
+        await asyncio.sleep(min(0.5, max(first_left(), 0.01)))
     reader = watcher.reader
+    if first_left() <= 0:
+        return "error"
     try:
-        ids = history.parse_summary(await asyncio.wait_for(reader.summary(), min(CHANNEL_WAIT, max(left(), 0.1))))
+        ids = history.parse_summary(await asyncio.wait_for(reader.summary(), first_left()))
     except asyncio.CancelledError:
         raise
     except Exception as err:  # noqa: BLE001

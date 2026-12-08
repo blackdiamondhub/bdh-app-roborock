@@ -324,7 +324,7 @@ class JobTests(Base):
 
     def short_budget(self):
         for patcher in (patch.object(runs, "JOB_BUDGET", 3.0), patch.object(runs, "RECORD_READ", 0.2),
-                        patch.object(runs, "MAP_READ", 0.3)):
+                        patch.object(runs, "MAP_READ", 0.3), patch.object(runs, "CHANNEL_WAIT", 1.0)):
             patcher.start()
             self.addCleanup(patcher.stop)
 
@@ -335,6 +335,42 @@ class JobTests(Base):
         result, took = self.timed(conn)
         self.assertEqual(result, "error")
         self.assertLess(took, runs.JOB_BUDGET)
+
+    def test_connecting_and_the_summary_share_one_first_deadline(self):
+        """A slow connect then a slow summary: an error at CHANNEL_WAIT, not CHANNEL_WAIT + a read."""
+        self.short_budget()
+        old = self.clock.now - 3 * 86400
+        self.reader.records[old] = record(old)
+        self.sample(HEALTHY)
+        self.reader.calls.clear()
+        fast = self.reader.summary
+
+        async def summary():
+            await asyncio.sleep(0.8)          # alone it fits CHANNEL_WAIT; after the connect it doesn't
+            return await fast()
+
+        self.reader.summary = summary
+        conn = self.conn()
+        conn._channel = None
+
+        async def go():
+            async def connect():
+                await asyncio.sleep(0.6)
+                conn._channel = object()
+
+            asyncio.get_running_loop().create_task(connect())
+            await runs.run_job(conn, self.job)
+
+        import time as _time
+
+        self.job.running = True
+        t0 = _time.monotonic()
+        asyncio.run(go())
+        took = _time.monotonic() - t0
+        self.assertEqual(self.job.result, "error")
+        self.assertLess(took, runs.CHANNEL_WAIT + 0.2)
+        self.assertIsNone(self.job.ok_at)
+        self.assertFalse([c for c in self.reader.calls if c != "summary"], "nothing read past the deadline")
 
     def test_a_slow_cold_open_and_a_slow_replay_end_inside_the_budget_in_order(self):
         self.short_budget()
