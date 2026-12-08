@@ -31,8 +31,14 @@ def _admin_or_404(request):
 def index(request):
     admin = is_admin(request)
     show = "last" if request.GET.get("show") == "last" else ""
+    conn = connection.manager()
+    try:
+        # Only asks for a Routine-list read later; nothing here may fail the page.
+        conn.page_opened()
+    except Exception as err:  # noqa: BLE001 - the page renders without a schedule refresh
+        _LOGGER.warning("Roborock: schedule refresh on page open failed: %s", type(err).__name__)
     return render(request, "roborock/index.html",
-                  {"admin": admin, "show": show, "initial": ui.build(connection.manager(), admin)})
+                  {"admin": admin, "show": show, "initial": ui.build(conn, admin)})
 
 
 @require_GET

@@ -20,6 +20,7 @@ The web API's ``execute_routine`` (a cloud write) is replaced as well.
 import contextvars
 import json
 import logging
+import re
 from contextlib import contextmanager
 
 _LOGGER = logging.getLogger(__name__)
@@ -163,6 +164,39 @@ def install():
         if hasattr(RoborockApiClient, name):
             setattr(RoborockApiClient, name, _no_execute)
     _installed = True
+
+
+# The one raw cloud read the app makes itself: the Routine list (schedule.py).
+CLOUD_READS = (re.compile(r"/v2/user/scene/device/[A-Za-z0-9_-]{1,64}"),)
+
+
+async def cloud_get(client, user_data, path):
+    """A GET of an allowed path, signed by the library; anything else is blocked.
+
+    Sent here rather than through the library's ``PreparedRequest``, which lets
+    aiohttp follow redirects: a redirect would be a second request to a path
+    this allowlist never saw (#14 A3). Any 3xx is refused, not followed.
+    """
+    if not isinstance(path, str) or not any(p.fullmatch(path) for p in CLOUD_READS):
+        raise Blocked("blocked a cloud path")
+    import aiohttp
+
+    prepared = client._rriot_request(user_data, path)
+    url = "/".join(s.strip("/") for s in [prepared.base_url, path])
+    session = prepared.session
+    own = session is None
+    if own:
+        session = aiohttp.ClientSession()
+    try:
+        async with session.request("GET", url, headers=dict(prepared.base_headers), allow_redirects=False) as resp:
+            if 300 <= resp.status < 400:
+                raise Blocked("refused a cloud redirect")
+            if resp.status != 200:
+                raise ValueError(f"cloud read failed ({resp.status})")
+            return await resp.json(content_type=None)
+    finally:
+        if own:
+            await session.close()
 
 
 # Web API calls that change something in the account or on the robot.

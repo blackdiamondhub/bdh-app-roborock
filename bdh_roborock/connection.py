@@ -60,7 +60,7 @@ import threading
 import time
 from dataclasses import dataclass
 
-from . import guard, masks, redact, signin, store
+from . import guard, masks, redact, schedule, signin, store
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -760,12 +760,25 @@ async def _real_rooms(robot, user_data):
     return {str(r.id): r.name for r in rooms if r.name}
 
 
+async def _real_scenes(robot, user_data):
+    """The raw Routine list for our robot (one guarded GET; see schedule.py)."""
+    from roborock.data import UserData
+    from roborock.web_api import RoborockApiClient
+
+    account = store.account() or {}
+    client = RoborockApiClient(username=account.get("email", ""), base_url=account.get("base_url"))
+    duid = robot["device"]["duid"]
+    return await guard.cloud_get(client, UserData.from_dict(user_data), schedule.PATH.format(duid=duid))
+
+
 class Connection:
     """Owns the loop thread, the channel and everything learned from the robot."""
 
-    def __init__(self, channel_factory=None, rooms_factory=None, clock=time.time, closed=False):
+    def __init__(self, channel_factory=None, rooms_factory=None, clock=time.time, closed=False,
+                 scenes_factory=None):
         self._factory = channel_factory or _real_channel
         self._rooms_factory = rooms_factory or _real_rooms
+        self._scenes_factory = scenes_factory or _real_scenes
         self._clock = clock
         self._lock = threading.Lock()
         self._parse_lock = threading.Lock()
@@ -1100,12 +1113,22 @@ class Connection:
     # ---- reads -----------------------------------------------------------------
 
     def touch(self):
-        """A page is looking: poll fast for a while."""
+        """A page is looking (its open or any status poll): poll fast for a while."""
         self.viewer_at = self._clock()
         loop, wake = self._loop, self._wake
         if loop and wake:
             with contextlib.suppress(RuntimeError):  # closed meanwhile
                 loop.call_soon_threadsafe(wake.set)
+
+    def page_opened(self):
+        """Someone navigated to the page (not a status poll): the Routine list may be re-read.
+
+        Only here, so a page left open never turns into a timer (#14 A2). A
+        watcher not started yet reads it at its own start anyway.
+        """
+        watcher = self.watcher
+        if watcher is not None:
+            watcher.want_schedule(self._clock())
 
     async def _poll_loop(self, user_data):
         last_map = 0.0
@@ -1696,6 +1719,15 @@ class _Reader:
 
     async def summary(self):
         return await self._read("get_clean_summary")
+
+    async def schedule(self):
+        """Our robot's Routine starts from the cloud list (a GET; raises when unavailable)."""
+        conn = self.conn
+        user_data = store.user_data()
+        if conn.robot is None or not user_data:
+            raise Refused("unverified")
+        raw = await asyncio.wait_for(conn._scenes_factory(conn.robot, user_data), 15)
+        return schedule.parse(raw, conn.robot["device"]["duid"])
 
     async def record(self, record_id):
         return await self._read("get_clean_record", [record_id])

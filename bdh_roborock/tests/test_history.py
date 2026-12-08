@@ -605,10 +605,10 @@ class ScheduleTests(WatcherBase, SimpleTestCase):
         self.assertEqual(after.astimezone(tz).strftime("%m-%d %H:%M"), "11-03 02:00")
 
     def test_reconcile_arms_and_cancels(self):
-        self.watcher.state["times"] = [120]
+        self.watcher.starts = [120]
         asyncio.run(self.watcher.reconcile(self.clock.now))
         self.assertEqual(set(self.broker.wakes), {"pre:0200", "check:0200"})
-        self.watcher.state["times"] = [180]
+        self.watcher.starts = [180]
         asyncio.run(self.watcher.reconcile(self.clock.now))
         self.assertEqual(set(self.broker.wakes), {"pre:0300", "check:0300"})
         self.assertEqual(history.peek(self.robot)["wakes"], ["check:0300", "pre:0300"])
@@ -626,7 +626,7 @@ class ScheduleTests(WatcherBase, SimpleTestCase):
 
         from django.utils import timezone
 
-        self.watcher.state["times"] = [120]
+        self.watcher.starts = [120]
         tomorrow = timezone.localtime(datetime.datetime.fromtimestamp(self.clock.now, datetime.UTC)).date() \
             + datetime.timedelta(days=1)
         start = int(datetime.datetime(tomorrow.year, tomorrow.month, tomorrow.day, 2, 0,
@@ -655,9 +655,9 @@ class ScheduleTests(WatcherBase, SimpleTestCase):
 
         self.watcher.lifecycle = SimpleNamespace(cancel_wake=cancel, wake_at=lifecycle.wake_at,
                                                  hold=lifecycle.hold, release=lifecycle.release)
-        self.watcher.state["times"] = [120]
+        self.watcher.starts = [120]
         asyncio.run(self.watcher.reconcile(self.clock.now))
-        self.watcher.state["times"] = [180]
+        self.watcher.starts = [180]
         asyncio.run(self.watcher.reconcile(self.clock.now))
         self.assertIn("check:0200", self.broker.wakes)
         self.assertIn("check:0200", history.peek(self.robot)["wakes"], "kept for the next try")
@@ -736,7 +736,7 @@ class ScheduleTests(WatcherBase, SimpleTestCase):
 
         from django.utils import timezone
 
-        self.watcher.state["times"] = [120]
+        self.watcher.starts = [120]
         today = timezone.localtime(datetime.datetime.fromtimestamp(self.clock.now, datetime.UTC)).date()
         start = datetime.datetime(today.year, today.month, today.day, 2, 0,
                                   tzinfo=timezone.get_current_timezone()).timestamp()

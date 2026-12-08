@@ -20,6 +20,15 @@ from django.test import override_settings
 
 from bdh_roborock import connection, redact, store, throttle
 
+
+async def _no_cloud(_robot, _user_data):
+    raise OSError("no cloud in tests")
+
+
+# Tests never reach the cloud: a Connection built without a scenes factory gets this one.
+REAL_SCENES = connection._real_scenes
+connection._real_scenes = _no_cloud
+
 # ---- canaries: every one of these must never reach a log, page or cache -----
 
 CANARY = {
