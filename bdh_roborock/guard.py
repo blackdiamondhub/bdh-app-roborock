@@ -20,6 +20,7 @@ The web API's ``execute_routine`` (a cloud write) is replaced as well.
 import contextvars
 import json
 import logging
+import re
 from contextlib import contextmanager
 
 _LOGGER = logging.getLogger(__name__)
@@ -163,6 +164,17 @@ def install():
         if hasattr(RoborockApiClient, name):
             setattr(RoborockApiClient, name, _no_execute)
     _installed = True
+
+
+# The one raw cloud read the app makes itself: the Routine list (schedule.py).
+CLOUD_READS = (re.compile(r"/v2/user/scene/device/[A-Za-z0-9_-]{1,64}"),)
+
+
+async def cloud_get(client, user_data, path):
+    """A GET of an allowed path through the library's signed request; anything else is blocked."""
+    if not isinstance(path, str) or not any(p.fullmatch(path) for p in CLOUD_READS):
+        raise Blocked("blocked a cloud path")
+    return await client._rriot_request(user_data, path).request("get", path)
 
 
 # Web API calls that change something in the account or on the robot.

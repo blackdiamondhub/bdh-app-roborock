@@ -38,7 +38,7 @@ import threading
 import zlib
 from dataclasses import dataclass
 
-from . import masks, store
+from . import masks, schedule, store
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -48,6 +48,7 @@ MAX_STATE_BYTES = 64 * 1024
 
 # start_type: 3 a timer schedule, 101 a routine in the Roborock app.
 SCHEDULED = frozenset({3, 101})
+TIMER_TYPES = frozenset({3})      # still learned when the Routine list is known (#14)
 # finish_reason codes for "someone stopped it" (the library's manual_interrupt family).
 MANUAL = frozenset({21, 29, 35, 36, 37, 43, 48, 49, 50, 60, 103})
 # error codes where the robot can't move on by itself: "Stuck".
@@ -69,6 +70,7 @@ RECORD_EVERY = 60            # after a run, look for its record this often...
 RECORD_WAIT = 20 * 60        # ...for this long
 RECORD_SLACK = 120           # robot clock vs hub clock when matching a run to its record
 RECONCILE_EVERY = 3600
+WOKEN_WITHIN = 10 * 60      # a start this soon after a due wake is logged as that wake
 KEEP_IDS = 40
 MAX_WAKES = 24             # learned wakes plus any whose cancel is still failing
 MAX_CLAIMS = 16
@@ -194,16 +196,33 @@ def _path():
 
 def _empty(robot):
     return {"v": STATE_VERSION, "robot": robot, "seen": [], "runs": {}, "last": None, "failure": None,
-            "claim": None, "wakes": [], "times": []}
+            "claim": None, "wakes": [], "times": [], "days": {}, "sched": None}
+
+
+# Added in 0.3.1 (#14); a 0.3.0 file gains them empty instead of being dropped.
+_ADDED = {"days": dict, "sched": lambda: None}
+
+
+def _days_ok(days):
+    return isinstance(days, dict) and all(
+        isinstance(k, str) and k.isdigit() and isinstance(v, list) and v
+        and all(isinstance(d, int) and 0 <= d < 7 for d in v) for k, v in days.items())
 
 
 def _valid(value):
+    if isinstance(value, dict) and set(_empty(None)) - set(value) == set(_ADDED) - set(value):
+        for key, make in _ADDED.items():
+            value.setdefault(key, make())
     if not isinstance(value, dict) or value.get("v") != STATE_VERSION or set(value) != set(_empty(None)):
         return False
+    sched = value["sched"]
     return (isinstance(value["seen"], list) and all(isinstance(i, int) for i in value["seen"])
             and isinstance(value["runs"], dict) and isinstance(value["wakes"], list)
             and all(isinstance(k, str) for k in value["wakes"]) and isinstance(value["times"], list)
             and all(isinstance(m, int) and 0 <= m < 1440 for m in value["times"])
+            and _days_ok(value["days"])
+            and (sched is None or (isinstance(sched, dict) and isinstance(sched.get("at"), int)
+                                   and _days_ok(sched.get("times"))))
             and (value["last"] is None or isinstance(value["last"], dict))
             and (value["failure"] is None or isinstance(value["failure"], dict))
             and (value["claim"] is None or isinstance(value["claim"], dict)))
@@ -352,6 +371,8 @@ def apply(state, rec, rmap=None):
             state["failure"] = None
     seen = set(state["seen"]) | {rec.begin}
     state["seen"] = sorted(seen)[-KEEP_IDS:]
+    _LOGGER.info("Roborock: judged the run of %s: %s (error %s, finish %s)",
+                 _local(rec.begin).strftime("%Y-%m-%d %H:%M"), verdict, rec.error, rec.finish)
     return verdict
 
 
@@ -370,7 +391,7 @@ def _local(ts):
     return timezone.localtime(datetime.datetime.fromtimestamp(ts, datetime.UTC))
 
 
-def learn_times(runs, now):
+def learn_times(runs, now, types=SCHEDULED):
     """Minutes of the day (local) the robot starts by itself on ≥3 of the last 7 days (≤3)."""
     points = []
     for rid, start_type in runs.items():
@@ -378,7 +399,7 @@ def learn_times(runs, now):
             begin = int(rid)
         except ValueError:
             continue
-        if start_type not in SCHEDULED or begin < now - LEARN_DAYS * 86400 or begin > now:
+        if start_type not in types or begin < now - LEARN_DAYS * 86400 or begin > now:
             continue
         moment = _local(begin)
         points.append((moment.hour * 60 + moment.minute, moment.date()))
@@ -400,46 +421,84 @@ def learn_times(runs, now):
     return sorted(m for _, m in found[:LEARN_MAX])
 
 
-def occurrences(minute, now):
-    """Aware datetimes of ``minute`` (local) yesterday, today and tomorrow (DST-aware)."""
+def occurrences(minute, now, days=None, span=(-1, 0, 1)):
+    """Aware datetimes of ``minute`` (local) yesterday, today and tomorrow (DST-aware).
+
+    ``days`` (``state["days"]``) limits a start to its weekdays; a minute
+    not listed there runs every day.
+    """
     from django.utils import timezone
 
     tz = timezone.get_current_timezone()
     today = _local(now).date()
+    only = (days or {}).get(str(minute))
     out = []
-    for delta in (-1, 0, 1):
+    for delta in span:
         day = today + datetime.timedelta(days=delta)
+        if only and day.weekday() not in only:
+            continue
         out.append(datetime.datetime(day.year, day.month, day.day, minute // 60, minute % 60, tzinfo=tz))
     return out
 
 
-def next_at(minute, offset, now):
-    """The next ``minute`` + ``offset`` seconds after ``now``."""
-    for moment in occurrences(minute, now):
+def next_at(minute, offset, now, days=None):
+    """The next ``minute`` + ``offset`` seconds after ``now`` (on one of its weekdays)."""
+    for moment in occurrences(minute, now, days, span=range(-1, 9)):
         at = moment + datetime.timedelta(seconds=offset)
         if at.timestamp() > now:
             return at
-    return occurrences(minute, now + 86400)[-1] + datetime.timedelta(seconds=offset)
+    return None
 
 
-def wake_plan(times, now):
-    """``{key: aware datetime}`` for every learned start: a wake before it and one after."""
+def wake_plan(times, now, days=None):
+    """``{key: aware datetime}`` for every scheduled start: a wake before it and one after."""
     plan = {}
     for minute in times:
         tag = f"{minute // 60:02d}{minute % 60:02d}"
-        plan[f"pre:{tag}"] = next_at(minute, -PRE_WAKE, now)
-        plan[f"check:{tag}"] = next_at(minute, CHECK_WAKE, now)
+        for kind, offset in (("pre", -PRE_WAKE), ("check", CHECK_WAKE)):
+            at = next_at(minute, offset, now, days)
+            if at is not None:
+                plan[f"{kind}:{tag}"] = at
     return plan
 
 
-def watch_window(times, now):
-    """``(start, end)`` epoch seconds of the learned start window ``now`` is in, or ``None``."""
+def woken_by(keys, now, days=None, within=WOKEN_WITHIN):
+    """The wake key in ``keys`` that was due in the last ``within`` seconds, else ``None``."""
+    for key in sorted(keys):
+        kind, _, tag = key.partition(":")
+        offset = {"pre": -PRE_WAKE, "check": CHECK_WAKE}.get(kind)
+        if offset is None or len(tag) != 4 or not tag.isdigit():
+            continue
+        at = next_at(int(tag[:2]) * 60 + int(tag[2:]), offset, now - within, days)
+        if at is not None and at.timestamp() <= now:
+            return key
+    return None
+
+
+def watch_window(times, now, days=None):
+    """``(start, end)`` epoch seconds of the scheduled start window ``now`` is in, or ``None``."""
     for minute in times:
-        for moment in occurrences(minute, now):
+        for moment in occurrences(minute, now, days):
             t = moment.timestamp()
             if t - PRE_WAKE <= now < t + WATCH_AFTER:
                 return t - PRE_WAKE, t + WATCH_AFTER
     return None
+
+
+def effective_times(state, now):
+    """``(times, days)``: the cloud Routines when read once, plus learned robot timers; else learned.
+
+    Robot timers (``start_type`` 3) aren't Routines, so they are still learned
+    next to the cloud list. Without any cloud read everything is learned.
+    """
+    sched = state.get("sched")
+    if sched is None:
+        return learn_times(state["runs"], now), {}
+    cloud = {int(m): d for m, d in sched["times"].items()}
+    timers = learn_times(state["runs"], now, types=TIMER_TYPES)
+    times = sorted(set(cloud) | set(timers))
+    days = {str(m): sorted(d) for m, d in cloud.items() if m not in timers and len(d) < 7}
+    return times, days
 
 
 # ---- push copy -------------------------------------------------------------------
@@ -526,6 +585,11 @@ class Watcher:
         self.check_held = False       # ...under a fixed lease, so an idle stop can't cut it short
         self.reconciled_at = None
         self._pending = []            # hub calls on_status queued for the next tick
+        self.sched_tried = None       # last Routine-list read in this process (start, then page opens)
+        self.sched_due = True         # read once at start: a scheduled wake starts the process
+        woken = woken_by(self.state["wakes"], clock(), self.state["days"])
+        if woken:
+            _LOGGER.info("Roborock: started by the scheduled wake %s", woken)
 
     # -- samples (loop thread) --
 
@@ -579,10 +643,38 @@ class Watcher:
             _LOGGER.warning("Roborock: couldn't save the run history: %s", type(err).__name__)
             return False
 
+    def want_schedule(self, now):
+        """A page opened: read the Routine list once if the last read is old (any thread)."""
+        if self.sched_tried is None or now - self.sched_tried >= schedule.STALE_AFTER:
+            self.sched_due = True
+
+    async def _read_schedule(self, now):
+        self.sched_due = False
+        self.sched_tried = now
+        try:
+            times = await self.reader.schedule()
+        except Exception as err:  # noqa: BLE001 - keep what we have (cloud or learned)
+            _LOGGER.info("Roborock: routine list unavailable (%s); keeping the %s schedule",
+                         type(err).__name__, "routine" if self.state["sched"] else "learned")
+            return
+        self.state["sched"] = {"at": int(now), "times": {str(m): list(d) for m, d in times.items()}}
+        self._apply_times(now)
+        self._save()
+
+    def _apply_times(self, now):
+        times, days = effective_times(self.state, now)
+        if (times, days) != (self.state["times"], self.state["days"]):
+            self.state["times"], self.state["days"] = times, days
+            self.reconciled_at = None             # re-arm now; stale keys are cancelled
+            _LOGGER.info("Roborock: schedule is now %d start(s) a day from the %s",
+                         len(times), "routines" if self.state["sched"] else "learned runs")
+
     # -- one poll (loop thread) --
 
     async def tick(self):
         now = self.clock()
+        if self.sched_due:
+            await self._read_schedule(now)
         pending, self._pending = self._pending, []
         for what, arg in pending:
             if what == "run_start":
@@ -620,7 +712,7 @@ class Watcher:
         """A learned start has passed with no record from it yet: keep looking (bounded by the caller)."""
         newest = max(self.state["seen"], default=0)
         for minute in self.state["times"]:
-            for moment in occurrences(minute, now):
+            for moment in occurrences(minute, now, self.state["days"]):
                 t = moment.timestamp()
                 if t + WATCH_AFTER <= now <= t + CHECK_WAKE + RECORD_WAIT and newest < t - PRE_WAKE:
                     return True
@@ -656,7 +748,7 @@ class Watcher:
             await self._hub(self.lifecycle.release, "run")
 
     async def _watch(self, now):
-        window = watch_window(self.state["times"], now)
+        window = watch_window(self.state["times"], now, self.state["days"])
         if window is None or self.watch_until == window[1]:
             return
         self.watch_until = window[1]
@@ -669,7 +761,7 @@ class Watcher:
         key is ever forgotten while it can still fire.
         """
         self.reconciled_at = now
-        plan = wake_plan(self.state["times"], now)
+        plan = wake_plan(self.state["times"], now, self.state["days"])
         failed = []
         for key in sorted(set(self.state["wakes"]) - set(plan)):
             ok, _ = await self._hub_ok(self.lifecycle.cancel_wake, key)
@@ -730,10 +822,7 @@ class Watcher:
             self.recent = (self.recent + [(rec, verdict)])[-10:]
             changed = True
         if changed:
-            times = learn_times(self.state["runs"], self.clock())
-            if times != self.state["times"]:
-                self.state["times"] = times
-                self.reconciled_at = None
+            self._apply_times(self.clock())
             self._save()
         return complete
 
