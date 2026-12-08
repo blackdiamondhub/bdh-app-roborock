@@ -1085,6 +1085,8 @@ class ScreenTests(StaticLiveServerTestCase):
     """
 
     def test_room_chips_fit_at_real_widths_including_the_voice_popup(self):
+        if not self.lan:
+            self.skipTest("needs a configured app with the LAN grant")
         fakes.seed_account()
         names = dict(self.LONG_NAMES)
         cases = (
@@ -1334,6 +1336,7 @@ class NotReadyScreenTests(ScreenTests):
     test_a_map_that_arrives_during_a_hold_is_not_hit_tested_until_drawn = None
     test_the_chosen_room_has_a_white_ring_at_every_rotation = test_unnamed_room_chips_are_full_contrast = None
     test_reply_decoding = test_a_contradictory_reply_after_a_real_send_is_not_confirmed = None
+    test_room_chips_fit_at_real_widths_including_the_voice_popup = None
 
 
 @tag("selenium")
@@ -1404,3 +1407,4 @@ class SettingsScreenTests(ScreenTests):
     test_a_map_that_arrives_during_a_hold_is_not_hit_tested_until_drawn = None
     test_the_chosen_room_has_a_white_ring_at_every_rotation = test_unnamed_room_chips_are_full_contrast = None
     test_reply_decoding = test_a_contradictory_reply_after_a_real_send_is_not_confirmed = None
+    test_room_chips_fit_at_real_widths_including_the_voice_popup = None
