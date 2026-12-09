@@ -24,7 +24,7 @@ from bdh_sdk import ALL_MODES
 from bdh_sdk.tools import Tool, ToolError, ToolResult
 from django.urls import reverse
 
-from . import connection, store, ui
+from . import connection, dock, store, ui
 
 TOOL_BUDGET = 16.0     # the hub stops waiting for a tool after 20 s
 READY_WAIT = 8.0       # how long a cold start may take to come up before "still connecting"
@@ -331,14 +331,25 @@ def run_tool(tool_id, args, mode=None):
 
 
 def _start(result, what_said):
-    """A start's answer; one the robot may have taken shows the main page (rule 49)."""
+    """A start's answer; one the robot may have taken shows the main page (rule 49).
+
+    The start is always sent, never refused for the dock (#23); a blocked dock
+    adds one heads-up sentence. Attention-only conditions add nothing.
+    """
+    status = connection.manager().status or {}
     if result["result"] == connection.NOT_SENT:
-        return _say(_refused(result), result="not_sent")
+        return _with(_say(_refused(result), result="not_sent"), dock.refused_note(status))
     if result["result"] == connection.MAYBE:
-        answer = _say("maybe_start", result="not_confirmed")
+        answer = _with(_say("maybe_start", result="not_confirmed"), dock.refused_note(status))
     else:
-        answer = {"result": "sent", "say": what_said}
+        answer = _with({"result": "sent", "say": what_said}, dock.heads_up(status))
     return ToolResult(answer, show=reverse("roborock_index") + "?view=overlay")
+
+
+def _with(answer, extra):
+    if extra:
+        answer["say"] = f"{answer['say']} {extra}"
+    return answer
 
 
 def _times(passes):

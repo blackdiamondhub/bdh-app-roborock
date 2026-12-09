@@ -10,7 +10,7 @@ import time
 from bdh_sdk import ALL_MODES, INFO, ON, WARN, Shortcut, Status
 from bdh_sdk.tools import ToolError
 
-from . import connection, store, ui
+from . import connection, dock, store, ui
 
 SHORTCUT_BUDGET = 4.0      # the hub stops waiting for a quick action after 5.5 s
 LIVE_FOR = connection.UNREACHABLE_AFTER   # a live sample younger than this lists actions
@@ -51,6 +51,9 @@ def status(mode=None):
         return Status("Paused" + pct, level=ON, refresh=30)
     if state in ui.RETURNING:
         return Status("Going back to the dock", level=ON, refresh=30)
+    rows = dock.conditions(current)        # the cache keeps both dock fields: works while the app sleeps
+    if rows:
+        return Status(dock.tile_text(rows), level=WARN)
     from . import history
 
     failure = history.peek(store.duid_hash(robot["device"]["duid"])).get("failure")

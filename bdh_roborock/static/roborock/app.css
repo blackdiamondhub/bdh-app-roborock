@@ -306,6 +306,28 @@ body.theme-night .rr-toast{filter:brightness(.85)}
 .rr-l2{font-size:18px;color:var(--t2);margin-top:4px;overflow-wrap:anywhere}
 .rr-seen{flex:none;min-height:56px}
 .rr-last.failed{box-shadow:inset 4px 0 0 #dc2626}
+/* ── Dock needs attention (#23): amber edge and triangle, one line per condition, no buttons, no motion ── */
+.rr-dock{flex:none;padding:18px 24px 18px 30px;box-shadow:inset 6px 0 0 #b45309}
+.rr-dhd{display:flex;align-items:center;gap:12px}
+.rr-dhd svg{width:28px;height:28px;flex:none;color:var(--warn-t)}
+.rr-dhd h2{font-size:22px;font-weight:600;margin:0}
+.rr-dlist{list-style:none;margin:8px 0 0;padding:0;display:flex;flex-direction:column;gap:6px;font-size:20px;line-height:1.35}
+.rr-dlist li{color:var(--t);overflow-wrap:anywhere}
+.rr-dlist b{font-weight:700;color:var(--t)}
+.rr-dlist .sep{color:var(--t2)}
+.rr-dfoot{margin-top:8px;font-size:18px;color:var(--t2)}
+body.theme-night .rr-dock{box-shadow:inset 6px 0 0 #f0a742}
+body.theme-night .rr-dhd svg{color:#f0a742}
+.rr-tab .rr-dot.amber{background:#d97706}
+body.theme-night .rr-tab .rr-dot.amber{background:#f0a742}
+@media (max-width:600px){
+  .rr-dock{padding:14px 16px 14px 22px}
+  .rr-dhd h2{font-size:18px}
+  .rr-dlist{font-size:16px;gap:10px}
+  .rr-dlist b{display:block}
+  .rr-dlist .sep{display:none}
+  .rr-dfoot{font-size:15px}
+}
 /* While it needs help on the overlay or phone, the map sits right under the header. */
 .rr-mapcard.top{flex:none;width:auto;align-self:stretch}
 .rr-mapcard.top .rr-map{max-height:calc(100vh - 300px)}

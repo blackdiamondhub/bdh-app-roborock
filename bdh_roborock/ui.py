@@ -8,7 +8,7 @@ it server-side keeps the rules in one tested place.
 import datetime
 import time
 
-from . import connection, masks, store
+from . import connection, dock, masks, store
 
 # Room colours: consecutive entries come from different hue families (blue,
 # orange, green, purple, yellow, red, teal, ...), so rooms with neighbouring
@@ -34,6 +34,14 @@ ERRORS = {
     14: "Battery problem", 15: "Wall sensor dirty", 16: "Robot tilted", 18: "Fan problem",
     20: "Floor sensor dirty", 21: "Bumper pressed", 22: "Can't find the dock", 23: "Couldn't get back to the dock",
     24: "No-go zone", 27: "Clean the vibrarise", 29: "Filter blocked",
+    # 34–56: dock and mop-wash errors (python-roborock RoborockErrorCode, #23).
+    34: "Dock can't empty the bin", 35: "Dock power problem", 36: "Wash roller jammed",
+    37: "Wash roller not lowered", 38: "Clean-water tank empty", 39: "Dirty-water tank full",
+    40: "Dock water filter missing", 41: "Clean-water tank empty", 42: "Dock water filter not fitted",
+    43: "Positioning button problem", 44: "Dock water filter dirty", 45: "Wash roller jammed",
+    48: "Can't fill the water", 49: "Can't drain the water", 51: "Robot too hot or cold",
+    52: "Wash tray problem", 53: "Wash tray full", 54: "Mop holder fell off",
+    55: "Check the wash tray", 56: "Speaker problem",
 }
 
 # What to do about it: the sub-line under "Needs help" (the pill names the error).
@@ -48,6 +56,16 @@ HINTS = {
     20: "Wipe the sensors under the robot", 21: "Tap the bumper to free it",
     22: "Clear the space in front of the dock", 23: "Clear the space in front of the dock",
     24: "Move it out of the no-go zone", 29: "Clean or replace the filter",
+    34: "Check the dust bag and dock filter", 35: "Check the dock is plugged in",
+    36: "Clear anything caught in the dock's wash tray", 37: "Check the mop is fitted",
+    38: "Fill the clean-water tank", 39: "Empty the dirty-water tank",
+    40: "Refit the water filter in the dock", 41: "Fill the clean-water tank",
+    42: "Refit the water filter in the dock", 43: "Check the robot in the Roborock app",
+    44: "Rinse the dock's water filter", 45: "Clear anything caught in the dock's wash tray",
+    48: "Check the clean-water tank is full and pushed in", 49: "Empty the dirty-water tank and push it back in",
+    51: "Let the robot warm up or cool down", 52: "Rinse the wash tray under the dock",
+    53: "Rinse the wash tray under the dock", 54: "Clip the mop holder back on",
+    55: "Rinse the wash tray under the dock", 56: "Check the robot in the Roborock app",
 }
 HINT_DEFAULT = "Check the robot, then press its power button"
 NOTE_STUCK = "Once the robot is free, press its power button to carry on, or tap Send home."
@@ -57,6 +75,61 @@ def stuck(error):
     from . import history
 
     return error in history.STUCK
+
+
+def on_dock(status):
+    """On the dock: charging or charged, or the robot says it's on its charger (also while in error)."""
+    return status.get("state") in CHARGING | CHARGED or status.get("charge_status") == 1
+
+
+DOCK_FOOTER_CLEARS = "This clears by itself once the dock sees it's fixed."
+DOCK_EVENING_FROM = 17      # a run from 5 PM to the next morning is "tonight's"
+
+
+def dock_card(status, starts, now):
+    """The "Dock needs attention" card: ``{"items", "blocking", "footer"}``, or ``None`` (#23).
+
+    The footer names the next cloud Routine time within a day, only when
+    something blocks it; never a Routine's name.
+    """
+    from . import history
+
+    rows = dock.conditions(status)
+    if not rows:
+        return None
+    blocking = any(r["blocking"] for r in rows)
+    footer = DOCK_FOOTER_CLEARS
+    at = history.cloud_run(starts, now, now + 86400) if blocking else None
+    if at is not None:
+        from django.utils import timezone
+
+        def local(t):
+            return timezone.localtime(datetime.datetime.fromtimestamp(t, datetime.UTC))
+
+        here = local(now)
+        morning = here.replace(hour=history.MORNING_HOUR, minute=0, second=0, microsecond=0)
+        if morning.timestamp() <= now:
+            morning = (here + datetime.timedelta(days=1)).replace(
+                hour=history.MORNING_HOUR, minute=0, second=0, microsecond=0)
+        hour = local(at).hour
+        night = hour >= DOCK_EVENING_FROM or hour < history.MORNING_HOUR
+        when = ("Tonight's" if night and at <= morning.timestamp()
+                else "Today's" if local(at).date() == here.date() else "Tomorrow's")
+        footer = f"{when} clean at {fmt_time(at)} won't start until this is fixed."
+    return {"items": [{"name": r["name"], "action": r["action"], "blocking": r["blocking"]} for r in rows],
+            "blocking": blocking, "footer": footer, "timed": at is not None}
+
+
+def cloud_schedule(conn):
+    """The last saved cloud Routine starts (any age), or ``[]``."""
+    from . import history
+
+    watcher = getattr(conn, "watcher", None)
+    if watcher is not None and hasattr(watcher, "sched"):
+        return history.cloud_starts(watcher.sched)
+    if not conn.robot:
+        return []
+    return history.cloud_starts(history.load_sched(store.duid_hash(conn.robot["device"]["duid"])))
 
 
 def colour(seg):
@@ -278,6 +351,7 @@ def build(conn, admin, now=None):
     out["robot"] = strip(status, link, conn, names, now,
                          marker=marker(conn, snap, view, binding if bound else None, status, names, link))
     out["state"] = out["robot"].pop("ui")
+    out["dock"] = dock_card(status, cloud_schedule(conn), now)
     out["job"] = job_view(status, link, conn, names)
     out["last"] = last_card(conn, status, link, snap, binding if bound else None, now)
     return out
@@ -421,6 +495,7 @@ def strip(status, link, conn, names, now, marker=None):
     battery = status.get("battery") if isinstance(status.get("battery"), int) else None
     error = status.get("error_code") or 0
     in_cleaning = status.get("in_cleaning") or 0
+    blocked = bool(dock.blocking(status))
     job = conn.job
     r = {"batt": battery, "stale": link != "live", "unreach": link == "unreachable", "ctl": [],
          "tone": "ok", "ico": "robot"}
@@ -487,6 +562,9 @@ def strip(status, link, conn, names, now, marker=None):
             marker["stuck"] = stuck(error)
             r["marker"] = marker
         r["note"] = (NOTE_STUCK if stuck(error)
+                     # On the dock, Send home means nothing: just the fix and the power button.
+                     else f"{HINTS[error]}, then press the robot's power button."
+                     if error in HINTS and on_dock(status)
                      else f"{HINTS[error]}, then press the robot's power button to carry on, or tap Send home."
                      if error in HINTS else "Check the robot, then press its power button to carry on, or tap Send home.")
     elif state in RETURNING:
@@ -509,9 +587,11 @@ def strip(status, link, conn, names, now, marker=None):
         # Recharging part-way through a job: the robot carries on by itself.
         r.update(ui="charging", t="Charging", sub="Charging to finish the clean", tone="busy")
     elif state in CHARGING and battery is not None and battery < 100:
-        r.update(ui="charging", t="Charging", sub="Ready to clean", tone="busy")
+        r.update(ui="charging", t="Charging", tone="busy",
+                 sub="Charging, but the dock needs attention" if blocked else "Ready to clean")
     elif state in CHARGING | CHARGED:
-        r.update(ui="docked", t="Docked", sub="Charged and ready")
+        r.update(ui="docked", t="Docked",
+                 sub="Charged, but the dock needs attention" if blocked else "Charged and ready")
     elif in_cleaning:
         # A job is open but the robot isn't paused: it stopped. The server
         # only resumes a paused job (resuming a stopped one could start a
@@ -720,6 +800,7 @@ def history_data(conn, admin, now=None):
                   "updated": runs.now_text(job.get("ok_at"), now) if job.get("ok_at") else None}
     status = conn.status or {}
     out["needs_help"] = bool(status) and history.is_error(status)
+    out["dock_attention"] = bool(dock.conditions(status))
     cleaning = bool(status.get("in_cleaning")) or status.get("state") in CLEANING
     out["cleaning"] = {"since": fmt_time(conn.job["started"]) if conn.job else None} if cleaning else None
     link = account.get("link")
