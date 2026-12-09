@@ -79,6 +79,15 @@ MAX_WAKES = 24             # learned wakes plus any whose cancel is still failin
 MAX_CLAIMS = 16
 SENT_WITHIN = 90           # a start the hub sent counts only if the run began this soon after (#15)
 
+# The evening dock check (#23): one wake at 20:00 hub time, one push per night at most.
+DOCK_FILE = "roborock-dock.json"   # the night a dock push was claimed for; older versions never open it
+EVENING_HOUR = 20
+MORNING_HOUR = 8                   # a cloud run up to this hour counts as "tonight's"
+EVENING_WINDOW = 30 * 60           # the push goes out in [20:00, 20:30] or not at all
+EVENING_WAKE = "eve"
+SAMPLE_FRESH = 90                  # connection.UNREACHABLE_AFTER: an older sample isn't "now"
+EVENING_DAYS = 8                   # how far ahead to look for an evening with a cloud run
+
 _lock = threading.RLock()
 
 
@@ -296,6 +305,51 @@ def save_sched(robot, sched):
     _write(_sched_path(), {"v": 1, "robot": robot, "at": sched["at"], "starts": sched["starts"]})
 
 
+# ---- the evening dock claim (#23) ----------------------------------------------------
+
+CLAIM_STATES = ("open", "sent", "uncertain")
+
+
+def _dock_path():
+    return store.data_dir() / DOCK_FILE
+
+
+def _unlink_dock():
+    try:
+        _dock_path().unlink()
+    except OSError:
+        pass
+
+
+def load_dock_claim(robot):
+    """The night (``YYYY-MM-DD``) a dock push was last claimed for ``robot``, or ``None``.
+
+    Open, sent and uncertain all count: a push that may have gone out is never repeated.
+    """
+    with _lock:
+        try:
+            path = _dock_path()
+            if path.stat().st_size > 4096:
+                raise ValueError("too large")
+            value = json.loads(path.read_text("utf-8"))
+        except FileNotFoundError:
+            return None
+        except (OSError, ValueError, UnicodeDecodeError):
+            _unlink_dock()
+            return None
+        if not (isinstance(value, dict) and value.get("v") == 1 and isinstance(value.get("night"), str)
+                and value.get("state") in CLAIM_STATES):
+            _unlink_dock()
+            return None
+        if value.get("robot") != robot:
+            return None
+        return value["night"]
+
+
+def save_dock_claim(robot, night, state):
+    _write(_dock_path(), {"v": 1, "robot": robot, "night": night, "state": state})
+
+
 def load(robot):
     """The state for ``robot`` (a duid hash); a fresh one when missing, corrupt or another robot's.
 
@@ -389,6 +443,7 @@ def forget():
             _release_holds()          # a first catch-up may hold the app before any state is written
         _unlink()
         _unlink_sched()
+        _unlink_dock()
         if left:
             tomb = _empty(None)
             tomb["wakes"] = left[:MAX_WAKES]
@@ -596,6 +651,62 @@ def hub_minutes(starts, now):
     return sorted(out)
 
 
+# ---- the evening dock check (#23) -------------------------------------------------
+
+def _evening_bounds(day):
+    """``(20:00 on day, 08:00 the next day)`` as epoch seconds, hub time (DST-aware)."""
+    tz = _hub_zone()
+    nxt = day + datetime.timedelta(days=1)
+    start = datetime.datetime(day.year, day.month, day.day, EVENING_HOUR, tzinfo=tz).timestamp()
+    end = datetime.datetime(nxt.year, nxt.month, nxt.day, MORNING_HOUR, tzinfo=tz).timestamp()
+    return start, end
+
+
+def current_evening(now):
+    """The evening ``now`` belongs to: ``{"night", "start", "end"}``, or ``None`` in the daytime.
+
+    20:00–24:00 is tonight's; 00:00–08:00 is still the evening before's.
+    """
+    local = datetime.datetime.fromtimestamp(now, _hub_zone())
+    if local.hour >= EVENING_HOUR:
+        day = local.date()
+    elif local.hour < MORNING_HOUR:
+        day = local.date() - datetime.timedelta(days=1)
+    else:
+        return None
+    start, end = _evening_bounds(day)
+    return {"night": day.isoformat(), "start": start, "end": end}
+
+
+def cloud_run(starts, after, until):
+    """The first cloud occurrence ``t`` with ``after < t <= until`` (each start in its own zone), or ``None``."""
+    best = None
+    for item in starts or []:
+        for t in occurrences(item, after, span=range(-1, 3)):
+            if after < t <= until and (best is None or t < best):
+                best = t
+    return best
+
+
+def next_evening(starts, now):
+    """20:00 (epoch) of the next evening after ``now`` whose night holds a cloud run, or ``None``."""
+    if not starts:
+        return None
+    today = datetime.datetime.fromtimestamp(now, _hub_zone()).date()
+    for delta in range(EVENING_DAYS + 1):
+        start, end = _evening_bounds(today + datetime.timedelta(days=delta))
+        if start <= now:
+            continue
+        if cloud_run(starts, start, end) is not None:
+            return start
+    return None
+
+
+def cloud_starts(sched):
+    """The Routine starts the evening check may use: the last saved list, of any age. Never learned."""
+    return list((sched or {}).get("starts") or [])
+
+
 # ---- push copy -------------------------------------------------------------------
 
 def push_text(kind, at, error):
@@ -688,6 +799,9 @@ class Watcher:
         self.sched_due = True         # read once at start: a scheduled wake starts the process
         self.sched = load_sched(robot)
         self.starts = effective_starts(self.sched, self.state["runs"], clock())
+        self.dock_sample = None       # (status subset, at) from the last successful get_status (#23)
+        self.dock_night = load_dock_claim(robot)    # the night a dock push was claimed for
+        self.dock_missed = None       # the night a late evening check was logged for
         # The minutes the last process armed name its wakes even before anything is relearned.
         woken = woken_by(self.state["wakes"], self.starts or self.state["times"], clock())
         if woken:
@@ -696,6 +810,11 @@ class Watcher:
     # -- samples (loop thread) --
 
     def on_status(self, status, now):
+        from . import dock
+
+        # Only a status the robot just sent: the evening check never acts on the cache.
+        self.dock_sample = ({k: status.get(k) for k in ("state", "error_code", "charge_status") + dock.FIELDS},
+                            now)
         error = is_error(status)
         if error:
             if self.episode is None:
@@ -762,12 +881,17 @@ class Watcher:
             _LOGGER.info("Roborock: routine list unavailable (%s); keeping the %s schedule",
                          type(err).__name__, "routine" if self.sched else "learned")
             return
+        before = cloud_starts(self.sched)
         self.sched = {"at": int(now), "starts": starts}
         try:
             save_sched(self.robot, self.sched)
         except (OSError, ValueError) as err:
             _LOGGER.warning("Roborock: couldn't save the routine schedule: %s", type(err).__name__)
         self._apply_times(now)
+        if cloud_starts(self.sched) != before:
+            # The 8 PM wake follows the Routine list alone (#23): re-arm or cancel it now,
+            # even when the merged starts didn't change (a Routine at a learned time).
+            self.reconciled_at = None
         self._save()
         # Every good read says so, changed or not: counts and wake keys only, never Routine names.
         _LOGGER.info("Roborock: routine list read: %d start(s); wakes %s", len(starts),
@@ -788,6 +912,7 @@ class Watcher:
         now = self.clock()
         if self.sched_due:
             await self._read_schedule(now)
+        await self._evening(self.clock())
         pending, self._pending = self._pending, []
         for what, arg in pending:
             if what == "run_start":
@@ -876,19 +1001,80 @@ class Watcher:
         """
         self.reconciled_at = now
         plan = wake_plan(self.starts, now)
+        evening = next_evening(cloud_starts(self.sched), now)
         failed = []
-        for key in sorted(set(self.state["wakes"]) - set(plan)):
+        for key in sorted(set(self.state["wakes"]) - set(plan) - ({EVENING_WAKE} if evening else set())):
             ok, _ = await self._hub_ok(self.lifecycle.cancel_wake, key)
             if not ok:
                 failed.append(key)
         for key, at in sorted(plan.items()):
             await self._hub(self.lifecycle.wake_at, key, at, "check on a scheduled clean")
+        armed = []
+        if evening is not None:
+            ok, _ = await self._hub_ok(self.lifecycle.wake_at, EVENING_WAKE, self._at(evening),
+                                       "check the dock before a scheduled clean")
+            # Listed even when the arm failed: a wake the broker may hold is never forgotten.
+            armed = [EVENING_WAKE]
+            if not ok:
+                failed.append(EVENING_WAKE)
         if failed:
             self.reconciled_at = now - RECONCILE_EVERY + RECORD_EVERY    # try again soon
-        wakes = sorted(set(plan) | set(failed))[:MAX_WAKES]
+        # The evening wake first, so the cap never drops it.
+        wakes = sorted(set(armed) | (set(failed) & {EVENING_WAKE}))
+        wakes += sorted((set(plan) | set(failed)) - {EVENING_WAKE})
+        wakes = wakes[:MAX_WAKES]
         if wakes != self.state["wakes"]:
             self.state["wakes"] = wakes
             self._save()
+
+    async def _evening(self, now):
+        """At 20:00–20:30: push once per night if a cloud run is due tonight and the dock blocks it (#23).
+
+        Acts only on a sample the robot sent in this window, at most
+        :data:`SAMPLE_FRESH` old, and only for a run on the cloud Routine list
+        (learned times never count). The claim is on disk before the hub is asked.
+        """
+        from . import dock, ui
+
+        eve = current_evening(now)
+        if eve is None or self.dock_night == eve["night"]:
+            return
+        run_at = cloud_run(cloud_starts(self.sched), now, eve["end"])
+        if run_at is None:
+            return
+        sample = self.dock_sample
+        status = sample[0] if sample is not None else {}
+        rows = dock.blocking(status)
+        robot_error = is_error(status) and ui.on_dock(status)
+        if not rows and not robot_error:
+            return
+        if not eve["start"] <= now <= eve["start"] + EVENING_WINDOW:
+            if now > eve["start"] + EVENING_WINDOW and self.dock_missed != eve["night"]:
+                self.dock_missed = eve["night"]
+                _LOGGER.info("Roborock: the dock still needs attention; the evening push window has passed")
+            return
+        if sample[1] < eve["start"] or now - sample[1] > SAMPLE_FRESH:
+            return
+        with _lock:
+            try:
+                save_dock_claim(self.robot, eve["night"], "open")
+            except (OSError, ValueError) as err:
+                _LOGGER.warning("Roborock: couldn't save the dock push claim: %s", type(err).__name__)
+                return                                 # fail closed: no durable claim, no push
+            self.dock_night = eve["night"]
+        name = None
+        if not rows:
+            name = ui.ERRORS.get(status.get("error_code"))
+        title, body = dock.push_text(rows, ui.fmt_time(run_at), robot_error=name)
+        # notify.phone answers True only when the hub took it; it never raises.
+        ok = bool(await self._hub(self.notify.phone, title, body, key=f"dock:{eve['night']}",
+                                  priority="default", click=dock.PUSH_CLICK))
+        _LOGGER.info("Roborock: evening dock push %s (%d condition(s))", "sent" if ok else "not confirmed",
+                     len(rows) or 1)
+        try:
+            save_dock_claim(self.robot, eve["night"], "sent" if ok else "uncertain")
+        except (OSError, ValueError):
+            pass
 
     async def catch_up(self, ids=None, left=None, need=0.0, tried=None):
         """Read every run not seen yet, in time order. False when it couldn't read them all.

@@ -37,7 +37,7 @@
       return r.json();
     }).then(function (d) {
       D = d; failed = false;
-      R.setDot(!!d.needs_help);
+      R.setDot(!!d.needs_help, !!d.dock_attention);
       var busy = !!(d.job && d.job.running);
       if (!busy) { pollFrom = 0; overdue = false; } else if (!pollFrom) pollFrom = Date.now();
       // The job never runs past 120 s: still "running" at 130 s means something went wrong.

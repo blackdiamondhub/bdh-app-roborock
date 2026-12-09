@@ -1717,6 +1717,155 @@ class ScreenTests(StaticLiveServerTestCase):
         self.assertFalse(self.driver.execute_script(
             "const a = document.querySelector('.rr-tohist'); return !!a && a.offsetParent !== null"))
 
+    # ---- 0.4.2: the dock needs attention (#23) -----------------------------------
+
+    DOCK = """
+        const c = document.getElementById('dock'), d = document.querySelector('.rr-tab[data-tab="clean"] .rr-dot');
+        if (!c) return null;
+        const r = c.getBoundingClientRect();
+        return {rows: [...c.querySelectorAll('.rr-dlist li b')].map(b => b.textContent.trim()),
+                foot: (c.querySelector('.rr-dfoot') || {}).textContent || '',
+                buttons: c.querySelectorAll('button, a, [data-act]').length,
+                dot: !!d && !d.hidden, amber: !!d && d.classList.contains('amber'),
+                sub: (document.querySelector('.rr-strip') || {}).textContent || '',
+                indent: Math.max(0, ...[...c.querySelectorAll('.rr-dlist li')].map(li =>
+                    li.querySelector('b').getBoundingClientRect().left - li.parentNode.getBoundingClientRect().left)),
+                scrolled: Math.max(scrollY, ...[...document.querySelectorAll('.rr-pg')].map(p => p.scrollTop)),
+                head: (document.querySelector('.rr-strip') || c).getBoundingClientRect().bottom,
+                top: r.top, bottom: r.bottom, right: r.right, width: innerWidth, height: innerHeight};"""
+
+    def dock_scene(self, state=100, battery=100, **extra):
+        """Docked, with dock fields; tonight's 1 AM Routine saved (any age counts)."""
+        from bdh_roborock import history
+
+        history.save_sched(store.duid_hash(fakes.CANARY["duid"]), {
+            "at": int(time.time()), "starts": [{"tz": None, "h": 1, "m": 0, "days": list(range(7))}]})
+        return scene(status=status(state, battery, **extra))
+
+    def test_dock_screens(self):
+        fakes.seed_account()
+        card = "return !!document.getElementById('dock')"
+        sizes = self.WALL_OVERLAY_PHONE
+        self.app("dock-1", self.dock_scene(dss=2216, dock_error_status=39), "dock needs attention",
+                 ready=card, sizes=sizes)
+        d = self.driver.execute_script(self.DOCK)
+        self.assertEqual(d["rows"], ["Dirty-water tank full"])
+        self.assertIn("clean at 1:00 AM won't start until this is fixed.", d["foot"])
+        self.assertIn("Charged, but the dock needs attention", d["sub"])
+        self.assertEqual(d["buttons"], 0, "nothing to press on the card")
+        self.assertTrue(d["dot"] and d["amber"], "the Clean tab's dot is amber")
+        self.app("dock-2", self.dock_scene(dss=2196), "dock needs attention", ready=card, sizes=sizes)
+        d = self.driver.execute_script(self.DOCK)
+        self.assertEqual(d["rows"], ["Check the dirty-water tank", "Check the clean-water tank"])
+        self.assertLessEqual(d["indent"], 1, "rows start at the card's left edge on the phone")
+        # A normal open isn't scrolled (only ?show=dock scrolls): the header, then the card right under it.
+        self.assertEqual(d["scrolled"], 0, "the page opens at the top")
+        self.assertGreaterEqual(d["top"], d["head"])
+        self.assertLess(d["top"] - d["head"], 40, "the card sits directly under the header")
+        # Three rows, one attention-only (a long card on the phone).
+        bag = (2196 & ~(0b11 << 6)) | (1 << 6)
+        self.app("dock-3", self.dock_scene(8, 64, dss=bag, dock_error_status=39), "dock needs attention",
+                 ready=card, sizes=sizes)
+        self.assertEqual(self.driver.execute_script(self.DOCK)["rows"],
+                         ["Dirty-water tank full", "Check the clean-water tank", "Check the dust bag"])
+        self.assertIn("Charging, but the dock needs attention", self.driver.execute_script(self.DOCK)["sub"])
+        # Attention-only: the footer says it clears by itself, the header stays "ready".
+        self.app("dock-attention", self.dock_scene(dss=(2216 & ~(0b11 << 6)) | (1 << 6)), "dock needs attention",
+                 ready=card, sizes=sizes)
+        d = self.driver.execute_script(self.DOCK)
+        self.assertEqual(d["foot"], ui.DOCK_FOOTER_CLEARS)
+        self.assertIn("Charged and ready", d["sub"])
+        # In error on the dock: red wins the dot, the dock card waits under the red note.
+        self.app("dock-error", self.dock_scene(12, 90, error_code=5, charge_status=1, dss=2196), "needs help",
+                 ready=card, sizes=sizes)
+        d = self.driver.execute_script(self.DOCK)
+        self.assertTrue(d["dot"])
+        self.assertFalse(d["amber"], "red wins")
+        self.assertNotIn("Send home", self.css(".rr-note.bad").text, "on the dock, Send home means nothing")
+        # The voice pop-up: the footer only when it names a time.
+        url = reverse("roborock_index") + "?view=overlay"
+        connection.set_manager(self.dock_scene(dss=2196))
+        self.screens("dock-2-overlay", url, "#rr", "dock needs attention", ready=card, sizes=((1098, 618),))
+        d = self.driver.execute_script(self.DOCK)
+        self.assertLessEqual(d["bottom"], d["height"], "the card fits the pop-up without scrolling")
+        connection.set_manager(self.dock_scene(dss=(2216 & ~(0b11 << 6)) | (1 << 6)))
+        self.screens("dock-attention-overlay", url, "#rr", "dock needs attention", ready=card, sizes=((1098, 618),))
+        self.assertEqual(self.driver.execute_script(self.DOCK)["foot"], "", "no untimed footer in the pop-up")
+        # Night.
+        self.night()
+        dark = "return document.body.classList.contains('theme-night') && !!document.getElementById('dock')"
+        self.app("night-dock-2", self.dock_scene(dss=2196), "dock needs attention", ready=dark,
+                 sizes=sizes)
+        self.app("night-dock-error", self.dock_scene(12, 90, error_code=5, charge_status=1, dss=2196), "needs help",
+                 ready=dark, sizes=sizes)
+        self.assertNoProblems()
+
+    def test_dock_card_fits_every_width_and_clears_by_itself(self):
+        fakes.seed_account()
+        connection.set_manager(self.dock_scene(8, 64, dss=(2196 & ~(0b11 << 6)) | (1 << 6), dock_error_status=39))
+        self.driver.get(self.live_server_url + reverse("roborock_index"))
+        self.until(lambda d: d.execute_script("return !!document.getElementById('dock')"), "the dock card")
+        for width in range(601, 1921, 53):
+            self.size(width, 900)
+            time.sleep(0.15)
+            spill = self.driver.execute_script(OVERFLOW)
+            d = self.driver.execute_script(self.DOCK)
+            self.assertLessEqual(spill, 1, f"{width}px: {spill}px too wide")
+            self.assertLessEqual(d["right"], width + 1, f"the card fits @{width}")
+            self.assertLessEqual(d["indent"], 1, f"rows start at the card's left edge @{width}")
+        # The dock sees the fix: the next poll drops the card and the dot, the header is "ready" again.
+        self.size(1920, 1080)
+        connection.set_manager(self.dock_scene(dss=2216, dock_error_status=0))
+        self.until(lambda d: not d.execute_script("return !!document.getElementById('dock')"), "the card gone")
+        self.until(lambda d: "charged and ready" in self.css(".rr-strip").text.lower(), "the header ready again")
+        self.assertTrue(self.driver.execute_script(
+            "return document.querySelector('.rr-tab[data-tab=\"clean\"] .rr-dot').hidden"))
+
+    def test_show_dock_brings_the_card_into_view(self):
+        fakes.seed_account()
+        self.save_last()                    # a Last clean card above, so the dock card starts lower down
+        connection.set_manager(self.dock_scene(dss=2196))
+        self.size(390, 844)
+        self.driver.get(self.live_server_url + reverse("roborock_index") + "?show=dock")
+        self.until(lambda d: d.execute_script("return !!document.getElementById('dock')"), "the dock card")
+        time.sleep(0.4)
+        d = self.driver.execute_script(self.DOCK)
+        self.assertGreaterEqual(d["top"], -1)
+        self.assertLess(d["top"], d["height"] / 2, "?show=dock scrolls the card into view")
+
+    def test_hub_tile(self):
+        """The hub's own home page tile for one condition and for two (the hub draws it, from homepage.status)."""
+        from django.core.cache import cache
+
+        from bdh_roborock import homepage
+
+        fakes.seed_account()
+        self.login_admin()
+        # The hub's quick bar reads its own setting, which the app's fake broker can't answer.
+        try:
+            from hub import quick
+        except ImportError:
+            self.skipTest("no hub home page here")
+        bar = patch.object(quick, "prefs", return_value=quick.clean({}))
+        bar.start()
+        self.addCleanup(bar.stop)
+        tile = "[data-plugin='roborock']"
+        for name, extra, want in (("tile-dock-1", {"dss": 2216, "dock_error_status": 39}, "Dirty-water tank full"),
+                                  ("tile-dock-2", {"dss": 2196},
+                                   "2 dock problems · Check the dirty-water tank")):
+            connection.set_manager(self.dock_scene(**extra))
+            self.assertEqual(homepage.status().text, want)
+            cache.clear()                           # the hub keeps each tile's line for a minute
+            self.size(1920, 1080)
+            self.driver.get(self.live_server_url + "/")
+            self.until(lambda d, w=want: w in " ".join(e.text for e in d.find_elements("css selector", tile)),
+                       f"{want!r} on the hub tile")
+            time.sleep(0.4)
+            if SHOTS:
+                pathlib.Path(SHOTS).mkdir(parents=True, exist_ok=True)
+                self.driver.save_screenshot(str(pathlib.Path(SHOTS) / f"{name}-home-1920.png"))
+                self.driver.find_element("css selector", tile).screenshot(str(pathlib.Path(SHOTS) / f"{name}.png"))
+
 
 @tag("selenium")
 class NotReadyScreenTests(ScreenTests):
@@ -1760,6 +1909,8 @@ class NotReadyScreenTests(ScreenTests):
     test_stuck_marker_screens = test_last_clean_card_and_mark_as_seen = None
     test_a_new_error_drawing_on_its_way_never_marks_the_old_one_stuck_here = None
     test_history_screens = test_history_link_on_the_last_clean_card_opens_that_run = None
+    test_dock_screens = test_dock_card_fits_every_width_and_clears_by_itself = None
+    test_show_dock_brings_the_card_into_view = test_hub_tile = None
 
 
 @tag("selenium")
@@ -1836,3 +1987,5 @@ class SettingsScreenTests(ScreenTests):
     test_stuck_marker_screens = test_last_clean_card_and_mark_as_seen = None
     test_a_new_error_drawing_on_its_way_never_marks_the_old_one_stuck_here = None
     test_history_screens = test_history_link_on_the_last_clean_card_opens_that_run = None
+    test_dock_screens = test_dock_card_fits_every_width_and_clears_by_itself = None
+    test_show_dock_brings_the_card_into_view = test_hub_tile = None

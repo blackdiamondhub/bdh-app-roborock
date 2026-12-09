@@ -60,7 +60,7 @@ import threading
 import time
 from dataclasses import dataclass
 
-from . import guard, masks, redact, schedule, signin, store
+from . import dock, guard, masks, redact, schedule, signin, store
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -1284,9 +1284,11 @@ class Connection:
         try:
             # status_at is when this sample was read: the cache's own "updated"
             # also moves on IP, protocol or map writes.
+            # The dock fields (#23) sit inside "status", never at the top level: 0.4.1's
+            # reader throws the whole cache away on an unknown top-level key.
             store.update_cache(store.duid_hash(self.robot["device"]["duid"]), status={
                 k: status.get(k) for k in ("state", "battery", "error_code", "in_cleaning", "in_returning",
-                                           "dry_status")
+                                           "dry_status", "charge_status") + dock.FIELDS
             }, status_at=int(time.time()))
         except (OSError, ValueError):
             pass

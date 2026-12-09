@@ -578,15 +578,35 @@
         (OVERLAY ? '' : '<a class="rr-btn rr-tohist" href="#history" data-run="' + esc(L.begin) + '">History ›</a>') + '</div>' : '') +
       '</section>';
   }
+  /* ── the dock (#23) ── */
+  function dockCard() {
+    var D = S.dock;
+    if (!D || !D.items || !D.items.length) return '';
+    // From an old sample: the same "not updated recently" clock as the header.
+    var stale = S.robot && S.robot.stale ? STALE : '';
+    var h = '<section class="rr-card rr-dock" id="dock" role="status"><div class="rr-dhd">' + IC.warn + '<h2>' + stale + 'Dock needs attention</h2></div><ul class="rr-dlist">';
+    h += D.items.map(function (it) {
+      return '<li><b>' + esc(it.name) + '</b><span class="sep" aria-hidden="true"> · </span><span class="act">' + esc(it.action) + '</span></li>';
+    }).join('');
+    h += '</ul>';
+    // Overlay: the footer only when it names tonight's clean (keeps the card short).
+    if (D.footer && (!OVERLAY || D.timed)) h += '<div class="rr-dfoot">' + esc(D.footer) + '</div>';
+    return h + '</section>';
+  }
   function view() {
     if (S.state === 'signedout' || S.state === 'notready') return fullNote();
     if (S.state === 'connecting') return connecting();
     var pg = '<div class="rr-pg rr-cleanpg' + (!S.job ? ' has-dockbar' : '') + '">';
     // Phone and overlay: while it needs help, the red note and then the map (and its marker) sit right under the header.
     if (S.state === 'error' && narrowMQ.matches) {
-      return pg + statusStrip() + notes() + mapCard(true) + '<div class="rr-row"><div class="rr-col">' + lastCard() + coreCard() + '</div></div></div>';
+      return pg + statusStrip() + notes() + mapCard(true) + dockCard() + '<div class="rr-row"><div class="rr-col">' + lastCard() + coreCard() + '</div></div></div>';
     }
-    return pg + statusStrip() + notes() +
+    // Wide and in error: the dock waits at the top of the left column, under the red note.
+    if (S.state === 'error') {
+      return pg + statusStrip() + notes() +
+        '<div class="rr-row' + (mapDrawn() && land() ? ' land' : '') + '"><div class="rr-col">' + dockCard() + lastCard() + coreCard() + '</div>' + mapCard() + '</div></div>';
+    }
+    return pg + statusStrip() + notes() + dockCard() +
       '<div class="rr-row' + (mapDrawn() && land() ? ' land' : '') + '"><div class="rr-col">' + lastCard() + coreCard() + '</div>' + mapCard() + '</div></div>';
   }
 
@@ -612,11 +632,12 @@
     showOnce();
   }
   // Opened from the phone push (?show=last): bring the stuck map, or else the
-  // Last clean card, into view once.
-  var shown = SHOW !== 'last';
+  // Last clean card, into view once. ?show=dock (#23): the dock card, if it's still there.
+  var shown = SHOW !== 'last' && SHOW !== 'dock';
   function showOnce() {
     if (shown) return;
-    var target = S.state === 'error' ? document.getElementById('map') : document.getElementById('last');
+    var target = SHOW === 'dock' ? document.getElementById('dock')
+      : S.state === 'error' ? document.getElementById('map') : document.getElementById('last');
     if (!target) { if (S.state !== 'connecting') shown = true; return; }
     shown = true;
     try { target.scrollIntoView({block: 'start'}); } catch (e) { target.scrollIntoView(); }
@@ -682,7 +703,7 @@
   }
   window.bdhRoborock = {decode: decode, outcome: outcome, IC: IC, esc: esc, toast: toast, CSRF: CSRF, phoneMQ: phoneMQ,
     rot: function () { return readRot(); },   // the turn saved for the map shown now
-    setDot: function (help) { var d = document.querySelector('.rr-tab[data-tab="clean"] .rr-dot'); if (d) { d.hidden = !help; d.parentNode.setAttribute('aria-label', help ? 'Clean, robot needs help' : 'Clean'); } },
+    setDot: setDot,
     // For the page tests: which room a screen point resolves to, and whether taps are live.
     hitAt: function (x, y) { var room = hitAt(x, y); return room ? room.seg : null; },
     tapOK: function () { return tapOK(); }, rotation: function () { return rot; },
@@ -785,10 +806,16 @@
   }
   document.addEventListener('visibilitychange', function () { if (!document.hidden && TAB === 'clean') poll(true); });
   /* ── tabs ── */
-  function dot() {
+  // The Clean tab's dot: red while the robot needs help, amber while the dock needs attention (#23); red wins.
+  function setDot(help, dock) {
     var d = document.querySelector('.rr-tab[data-tab="clean"] .rr-dot');
-    var help = !!(S && S.state === 'error');
-    if (d) { d.hidden = !help; d.parentNode.setAttribute('aria-label', help ? 'Clean, robot needs help' : 'Clean'); }
+    if (!d) return;
+    d.hidden = !help && !dock;
+    d.classList.toggle('amber', !help && !!dock);
+    d.parentNode.setAttribute('aria-label', help ? 'Clean, robot needs help' : dock ? 'Clean, dock needs attention' : 'Clean');
+  }
+  function dot() {
+    setDot(!!(S && S.state === 'error'), !!(S && S.dock && S.dock.items && S.dock.items.length));
   }
   function showTab(initial) {
     TAB = tabNow();

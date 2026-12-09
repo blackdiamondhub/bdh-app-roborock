@@ -30,7 +30,7 @@ def _admin_or_404(request):
 @require_GET
 def index(request):
     admin = is_admin(request)
-    show = "last" if request.GET.get("show") == "last" else ""
+    show = request.GET.get("show") if request.GET.get("show") in ("last", "dock") else ""
     overlay = request.GET.get("view") == "overlay"
     conn = connection.manager()
     try:
