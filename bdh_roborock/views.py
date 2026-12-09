@@ -189,7 +189,22 @@ def _settings_state(now=None):
         out["step"] = "notready"
     if out["next_send"]:
         out["next_send_text"] = ui.fmt_time(out["next_send"])
+    if out["step"] == "signedin":
+        out["ready"] = _ready_state(conn, account, robot, now)
     return out
+
+
+def _ready_state(conn, account, robot, now):
+    """The "Scheduled cleans" card (#25): the setting, how many Routines it covers, the last check."""
+    from . import history, ready
+
+    setting = ready.load()
+    starts = ui.cloud_schedule(conn)
+    last = history.last_check(store.duid_hash(robot["device"]["duid"]), account.get("link"))
+    return {"warn": setting["warn"], "mode": setting["mode"], "at": setting["at"],
+            "at_value": f"{setting['at'] // 60:02d}:{setting['at'] % 60:02d}",
+            "at_text": ui.fmt_minutes(setting["at"]), "routines": len(starts),
+            "kept": ui.ready_kept(setting), "last_text": ui.last_check_text(last, now)}
 
 
 @require_GET
@@ -277,4 +292,26 @@ def signout(request):
     _admin_or_404(request)
     with connection.account_change():
         signin.sign_out()
+    return JsonResponse(_settings_state())
+
+
+@require_POST
+def ready_save(request):
+    """Save the "Scheduled cleans" setting: ``{"warn": bool, "mode": "auto"|"fixed", "at": minutes}``.
+
+    Strict: anything else is refused, and the answer says what is still in force.
+    """
+    from . import ready
+
+    _admin_or_404(request)
+    data = _body(request)
+    if not data or set(data) != {"warn", "mode", "at"} or not ready.valid(data["warn"], data["mode"], data["at"]):
+        return JsonResponse({"error": "invalid", "kept": ui.ready_kept(ready.load())}, status=400)
+    try:
+        ready.save(data["warn"], data["mode"], data["at"])
+    except (OSError, ValueError) as err:
+        _LOGGER.warning("Roborock: couldn't save the scheduled-cleans setting: %s", type(err).__name__)
+        return JsonResponse({"error": "save", "kept": ui.ready_kept(ready.load())}, status=500)
+    _LOGGER.info("Roborock scheduled-clean warning set: %s, %s", "on" if data["warn"] else "off",
+                 "automatic" if data["mode"] == "auto" else f"at {ui.fmt_minutes(data['at'])}")
     return JsonResponse(_settings_state())

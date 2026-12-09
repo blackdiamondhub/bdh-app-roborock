@@ -189,6 +189,56 @@ def next_clean(conn, now):
     return history.cloud_run(cloud_schedule(conn), now, now + history.CHECK_DAYS * 86400)
 
 
+def fmt_minutes(minutes):
+    """Hub-local minutes of the day as "7:00 PM"."""
+    return datetime.time(minutes // 60, minutes % 60).strftime("%I:%M %p").lstrip("0")
+
+
+def ready_kept(setting):
+    """What a refused save leaves in force, for the toast after "Not saved." (#25)."""
+    if not setting["warn"]:
+        return "Warnings are still off."
+    if setting["mode"] == "fixed":
+        return f"Still warning at {fmt_minutes(setting['at'])}."
+    return "Still warning 3 hours before each clean."
+
+
+LAST_RESULTS = {"clear": "all clear", "skipped": "skipped: robot unreachable", "missed": "missed: the app was asleep"}
+
+
+def last_check_text(last, now):
+    """"Last check: Today, 8:00 AM · all clear · next clean 11:00 AM", or ``None`` before the first."""
+    if not isinstance(last, dict) or last.get("result") not in ("clear", "warned", "skipped", "missed"):
+        return None
+    at, run = last.get("at"), last.get("run")
+    if not isinstance(at, int) or isinstance(at, bool):
+        return None
+    from django.utils import timezone
+
+    def local(t):
+        return timezone.localtime(datetime.datetime.fromtimestamp(t, datetime.UTC))
+
+    days = (local(now).date() - local(at).date()).days
+    day = "Today" if days <= 0 else "Yesterday" if days == 1 else local(at).strftime("%a")
+    head = f"Last check: {day}, {fmt_time(at)}"
+    result = last["result"]
+    if result == "warned":
+        what, n = last.get("what") if isinstance(last.get("what"), str) else "", last.get("n")
+        if isinstance(n, int) and n > 1:
+            said = f"{n} dock problems"
+        elif what.startswith("dock:") and what[5:] in dock._WORDS:
+            said = dock._WORDS[what[5:]][0]
+        elif what.startswith("error:") and what[6:].isdigit() and int(what[6:]) in ERRORS:
+            said = ERRORS[int(what[6:])]
+        else:
+            said = "the robot needs help"
+        return f"{head} · warned: {said[:1].lower() + said[1:]}"
+    text = f"{head} · {LAST_RESULTS[result]}"
+    if result == "clear" and isinstance(run, int) and run > now:
+        text += f" · next clean {fmt_next(run, now)}"
+    return text
+
+
 def fmt_day(ts):
     if not ts:
         return ""

@@ -77,9 +77,45 @@
       (S.rooms ? note('', 'Room names come from the robot. To rename a room, rename it in the Roborock app; the new name shows here within a few minutes.' +
         (S.areas ? ' The map also shows ' + (S.areas === 1 ? 'a grey “Unnamed area”: the robot doesn’t treat it as a room, so it can’t be chosen.'
                                                           : S.areas + ' grey “Unnamed areas”: the robot doesn’t treat them as rooms, so they can’t be chosen.') : '')) : '') +
-      '</section>' +
+      '</section>' + readyCard() +
       '<section class="hst-card"><h3>Who can use it</h3><div class="hst-kv"><span>Everyone on this hub</span><span>See status and the map, clean rooms, pause, resume and send the robot home</span>' +
       '<span>Admins only</span><span>The Roborock sign-in, this page</span></div></section>';
+  }
+  var HELP_AUTO = '3 hours before each clean. If that falls between 9 PM and 8 AM, it\'s sent at 8 PM the evening before instead, so it never wakes you.';
+  var HELP_FIXED = 'Once a day at this time, for any scheduled clean in the next 24 hours. Sent at this time even at night.';
+  function readyCard() {
+    var R = S.ready;
+    if (!R) return '';
+    var foot = R.last_text ? '<p class="rrs-foot">' + esc(R.last_text) + '</p>' : '';
+    if (!R.routines) {
+      return '<section class="hst-card rrs-ready"><h3>Scheduled cleans</h3>' +
+        note('', 'No Roborock Routines are switched on, so there\'s nothing to check. Schedules are set in the Roborock app.') + foot + '</section>';
+    }
+    var off = !R.warn, fixed = R.mode === 'fixed';
+    function seg(mode, label) {
+      var on = R.mode === mode;
+      return '<button type="button" role="radio" class="' + (on ? 'on' : '') + '" data-mode="' + mode + '" aria-checked="' + on + '"' +
+        (off ? ' disabled' : '') + (on ? '' : ' tabindex="-1"') + '>' + label + '</button>';
+    }
+    return '<section class="hst-card rrs-ready"><h3>Scheduled cleans</h3>' +
+      '<div class="hst-row rrs-sw"><div class="lbl"><b id="rrs-warn-l">Warn me if a scheduled clean can\'t run</b><small>Sends a phone notification before a scheduled Roborock Routine when something would stop it, like a full or empty tank, a missing part, or the robot needing help. At most one per clean. The Clean page and the home tile show the problem whether this is on or off.</small></div>' +
+      '<div class="ctl"><span class="hst-tog"><input type="checkbox" role="switch" id="rrs-warn" aria-labelledby="rrs-warn-l"' + (R.warn ? ' checked' : '') + '><span></span></span></div></div>' +
+      '<div class="hst-row rrs-when' + (off ? ' off' : '') + '"><div class="lbl"><b id="rrs-when-l">When</b><small id="rrs-when-h">' +
+      (off ? 'Turn on the warning to choose when.' : fixed ? HELP_FIXED : HELP_AUTO) + '</small></div>' +
+      '<div class="ctl"><div class="rrs-seg" role="radiogroup" aria-labelledby="rrs-when-l">' + seg('auto', 'Automatic') + seg('fixed', 'At a set time') + '</div></div>' +
+      (fixed ? '<div class="hst-full rrs-at"><input type="time" class="hst-in time" id="rrs-at" step="60" aria-label="Check at" value="' + esc(R.at_value) + '"' + (off ? ' disabled' : '') + '></div>' : '') +
+      '</div>' + foot + '</section>';
+  }
+  function saveReady(next) {
+    var before = S.ready;
+    S.ready = Object.assign({}, before, next);
+    draw();
+    post(U.readyUrl, {warn: S.ready.warn, mode: S.ready.mode, at: S.ready.at}).then(function (j) {
+      if (j._ok) { S = j; draw(); return; }
+      S.ready = before; draw();
+      toast('Not saved. ' + (j.kept || 'Nothing changed.'), 'error');
+      refresh();
+    });
   }
   function signOutRow() {
     return '<div class="hst-row"><div class="lbl"><small style="margin:0">Signing out stops the map and controls here until someone signs in again. Nothing changes in the Roborock app or on the robot.</small></div>' +
@@ -168,6 +204,25 @@
       b.addEventListener('click', function () { b.disabled = true; post(U.chooseUrl, {robot: b.dataset.robot}).then(apply); });
     });
     var so = document.getElementById('signout');
+    var warn = document.getElementById('rrs-warn');
+    if (warn) warn.addEventListener('change', function () { saveReady({warn: warn.checked}); });
+    document.querySelectorAll('.rrs-seg [data-mode]').forEach(function (b) {
+      b.addEventListener('click', function () { if (S.ready.mode !== b.dataset.mode) saveReady({mode: b.dataset.mode}); });
+      b.addEventListener('keydown', function (e) {
+        if (['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].indexOf(e.key) < 0) return;
+        e.preventDefault();
+        var mode = S.ready.mode === 'auto' ? 'fixed' : 'auto';
+        saveReady({mode: mode});
+        var nb = document.querySelector('.rrs-seg [data-mode="' + mode + '"]');
+        if (nb) nb.focus();
+      });
+    });
+    var at = document.getElementById('rrs-at');
+    if (at) at.addEventListener('change', function () {
+      var m = /^(\d\d):(\d\d)/.exec(at.value);
+      if (!m) { toast('Not saved. ' + S.ready.kept, 'error'); at.value = S.ready.at_value; return; }
+      saveReady({at: +m[1] * 60 + +m[2], at_value: m[1] + ':' + m[2]});
+    });
     if (so) {
       so.addEventListener('click', function () {
         var ask = window.bdh.confirm ? window.bdh.confirm(
