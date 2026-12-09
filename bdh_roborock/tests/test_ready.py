@@ -12,7 +12,7 @@ from unittest.mock import patch
 from bdh_sdk import lifecycle, notify
 from django.test import RequestFactory, SimpleTestCase, override_settings
 
-from bdh_roborock import connection, dock, history, homepage, ready, store, ui, views
+from bdh_roborock import connection, history, homepage, ready, store, ui, views
 
 from . import fakes
 from .test_dock import BLOCKED, CLEAR, DOCKED, ahead, at
@@ -76,10 +76,9 @@ class AutomaticTimingTests(SimpleTestCase):
         self.assertEqual(self.check(at(2026, 11, 1, 11)), at(2026, 11, 1, 8))
         self.assertEqual(self.check(at(2026, 11, 1, 3)), at(2026, 10, 31, 20))
         # 8 PM is local wall time both evenings.
-        for day in ((2026, 3, 7), (2026, 10, 31)):
-            local = datetime.datetime.fromtimestamp(self.check(at(day[0], day[1], day[2] + 1, 2)),
-                                                    datetime.UTC).astimezone(history._hub_zone())
-            self.assertEqual((local.hour, local.minute), (20, 0), day)
+        for run in (at(2026, 3, 8, 2, 30), at(2026, 11, 1, 2)):
+            local = datetime.datetime.fromtimestamp(self.check(run), datetime.UTC).astimezone(history._hub_zone())
+            self.assertEqual((local.hour, local.minute), (20, 0), run)
 
     def test_always_strictly_before_the_run(self):
         for h in range(24):
@@ -143,7 +142,9 @@ class PlanTests(SimpleTestCase):
 
     def test_only_the_cloud_list_counts(self):
         self.assertEqual(history.plan_checks([], auto(), at(*WED, 12)), [])
-        self.assertEqual(len(history.plan_checks([st(2, 0, [4])], auto(), at(*WED, 12))), 2, "Fridays in 8 days")
+        self.assertEqual(history.plan_checks([st(2, 0, [4])], auto(), at(*WED, 12)),
+                         [(at(*THU, 20), [at(2026, 12, 11, 2)])], "Fridays only, within 8 days")
+        self.assertEqual(len(history.plan_checks([st(2, 0, [4])], auto(), at(2026, 12, 4, 1))), 2, "this Friday and next")
 
 
 # ---- the setting -------------------------------------------------------------------
@@ -302,8 +303,8 @@ class CheckTests(WatcherBase, SimpleTestCase):
 
     def test_11_am_warns_at_8_am(self):
         self.at_check(at(*THU, 8), [st(11, 0)])
-        self.assertEqual([(p["title"], p["message"][-50:]) for p in self.ready_pushes()],
-                         [("Robot won't clean today", "before 11:00 AM PST and today's clean will run.")])
+        self.assertEqual([p["title"] for p in self.ready_pushes()], ["Robot won't clean today"])
+        self.assertTrue(self.ready_pushes()[0]["message"].endswith(" before 11:00 AM PST and today's clean will run."))
 
     def test_10_am_warns_at_8_pm_the_evening_before(self):
         self.at_check(at(*WED, 20), [st(10, 0)])

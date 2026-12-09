@@ -1,27 +1,21 @@
-"""The dock needs attention (#23): the dss decode, the card, the tile, voice and the evening push.
+"""The dock needs attention (#23): the dss decode, the card, the tile and voice (the check itself: test_ready).
 
 Synthetic data only: made-up Routines, placeholder room names from the fakes.
 """
 
-import asyncio
 import datetime
 import json
-import logging
 from unittest.mock import patch
 
-from bdh_sdk import notify
 from django.test import SimpleTestCase, override_settings
 
-from bdh_roborock import connection, dock, history, homepage, schedule, store, ui, voice
+from bdh_roborock import connection, dock, history, homepage, store, ui, voice
 
 from . import fakes
 from .test_connection import LiveBase
-from .test_history import HEALTHY, WatcherBase, record
+from .test_history import HEALTHY, record
 from .test_history import scene as page
-from .test_schedule import LA, LA_NAME, _valid_0_3_0, st
-from .test_schedule import Reader as CloudReader
-from .test_schedule import parse as parse_routines
-from .test_schedule import scene as routine
+from .test_schedule import LA, LA_NAME, st
 
 BLOCKED = 2196          # a real sample: clean and dirty tanks flagged
 CLEAR = 2216            # a real sample: all clear
