@@ -250,6 +250,57 @@ class ScreenTests(StaticLiveServerTestCase):
         self.assertNotIn("sign in again", self.css("#rr").text.lower(), "guests get no sign-in link")
         self.assertNoProblems()
 
+    def test_a_cold_start_shows_the_saved_map_at_once(self):
+        """#19: an app that has just started draws the last saved map, marked with its age,
+        while the robot hasn't answered yet; nothing on it can be tapped."""
+        fakes.seed_account()
+        fakes.save_a_map(age=connection.MAP_FRESH + 3600)
+        conn = fakes.fake_connection()
+        gate = fakes.gated(conn)
+        self.addCleanup(conn.close)
+        self.addCleanup(gate.set)
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(patch.object(connection, "CONNECT_GRACE", 600))
+        self.app("connecting-saved-map", conn, "connecting",
+                 ready="return !!document.querySelector('svg.rr-map')", scroll=".rr-mapcard")
+        text = self.css("#rr").text
+        self.assertIn("Map from", text)
+        self.assertEqual(conn.status, None, "the robot never answered: the drawing is the saved one")
+        self.assertEqual(sum(c.mqtt.count("get_map_v1") for c in conn.fake_channels), 0)
+        self.assertFalse(self.driver.execute_script("return window.bdhRoborock.tapOK()"),
+                         "a saved drawing is not proven against the robot, so it can't be tapped")
+        # Where the robot stopped last time isn't where it is now: no marker until a live status.
+        self.assertFalse(self.driver.execute_script("return !!document.querySelector('svg.rr-map g.robot, svg.rr-map g.stuck')"))
+        self.assertTrue(self.driver.execute_script("return !!document.querySelector('svg.rr-map g.dock')"))
+        legend = self.css(".rr-legend").text
+        self.assertIn("Dock", legend)
+        self.assertNotIn("Robot", legend)
+        # A tap on the drawing (before the room list has arrived) chooses nothing.
+        box = self.driver.execute_script(
+            "const b = document.querySelector('svg.rr-map').getBoundingClientRect();"
+            "return [b.left + b.width / 2, b.top + b.height / 2, b.left + b.width / 3, b.top + b.height / 3];")
+        self.click_at(box[0], box[1])
+        self.click_at(box[2], box[3])
+        self.assertEqual(self.pressed(), set())
+        self.assertNoProblems()
+
+    def test_a_saved_map_from_yesterday_names_the_day(self):
+        """#19: "Map from" says the day when the drawing isn't from today."""
+        fakes.seed_account()
+        fakes.save_a_map(age=24 * 3600)
+        conn = fakes.fake_connection()
+        gate = fakes.gated(conn)
+        self.addCleanup(conn.close)
+        self.addCleanup(gate.set)
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(patch.object(connection, "CONNECT_GRACE", 600))
+        self.app("connecting-saved-map-yesterday", conn, "connecting",
+                 ready="return !!document.querySelector('.rr-mapstale')", scroll=".rr-mapcard")
+        self.assertIn("Map from yesterday", self.css(".rr-mapstale").text)
+        self.assertNoProblems()
+
     def night(self):
         """Every page loaded from now on thinks it is 10 PM (the hub's night theme starts at 18:00)."""
         self.clock(22)
@@ -1701,6 +1752,8 @@ class NotReadyScreenTests(ScreenTests):
     test_a_late_state_reply_never_brings_taps_back = None
     test_a_restart_with_the_same_drawing_fetches_it_again_and_taps_come_back = None
     test_a_map_that_arrives_during_a_hold_is_not_hit_tested_until_drawn = None
+    test_a_cold_start_shows_the_saved_map_at_once = None
+    test_a_saved_map_from_yesterday_names_the_day = None
     test_the_chosen_room_has_a_white_ring_at_every_rotation = test_unnamed_room_chips_are_full_contrast = None
     test_reply_decoding = test_a_contradictory_reply_after_a_real_send_is_not_confirmed = None
     test_room_chips_fit_at_real_widths_including_the_voice_popup = None
@@ -1775,6 +1828,8 @@ class SettingsScreenTests(ScreenTests):
     test_a_late_state_reply_never_brings_taps_back = None
     test_a_restart_with_the_same_drawing_fetches_it_again_and_taps_come_back = None
     test_a_map_that_arrives_during_a_hold_is_not_hit_tested_until_drawn = None
+    test_a_cold_start_shows_the_saved_map_at_once = None
+    test_a_saved_map_from_yesterday_names_the_day = None
     test_the_chosen_room_has_a_white_ring_at_every_rotation = test_unnamed_room_chips_are_full_contrast = None
     test_reply_decoding = test_a_contradictory_reply_after_a_real_send_is_not_confirmed = None
     test_room_chips_fit_at_real_widths_including_the_voice_popup = None

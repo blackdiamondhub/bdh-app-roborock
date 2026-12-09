@@ -183,6 +183,9 @@ def verify(code, now=None):
         # account's tokens are stored, so the two never mix.
         store.clear_home_data()
         store.clear_pending_robots()
+    if store.account_id(store.user_data()) != store.account_id(user_data.as_dict()):
+        # Another Roborock account, even one that shares this robot: no drawing carries over (#19).
+        store.clear_map()
     store.save_user_data(user_data.as_dict())
     account = {"email": challenge["email"], "base_url": challenge["base_url"],
                "since": int(now), "revoked": None, "checking": None, "duid": None}
@@ -237,6 +240,7 @@ def _select(account, robot):
     if not link:
         # A new link (another robot, or a fresh sign-in): no earlier run may show under it.
         runs.delete_all()
+        store.clear_map()      # nor any drawing saved under the old one (#19)
         link = pysecrets.token_hex(8)
     store.save_home_data(robot)
     account = dict(account, duid=robot["device"]["duid"], link=link)

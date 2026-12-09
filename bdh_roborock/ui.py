@@ -81,6 +81,27 @@ def fmt_day(ts):
     return moment.strftime("%a, %b %d, ").replace(" 0", " ") + fmt_time(ts)
 
 
+def fmt_when(ts, now):
+    """A time with its day when that isn't today: "11:18 PM", "yesterday 11:18 PM",
+    "Sun 11:18 PM" within the week, else "Dec 1, 11:18 PM"."""
+    if not ts:
+        return ""
+    from django.utils import timezone
+
+    def local(t):
+        return timezone.localtime(datetime.datetime.fromtimestamp(t, datetime.UTC))
+
+    then, today = local(ts).date(), local(now).date()
+    days = (today - then).days
+    if days <= 0:
+        return fmt_time(ts)
+    if days == 1:
+        return "yesterday " + fmt_time(ts)
+    if days < 7:
+        return local(ts).strftime("%a ") + fmt_time(ts)
+    return local(ts).strftime("%b %d, ").replace(" 0", " ") + fmt_time(ts)
+
+
 def fmt_area(mm2):
     if not isinstance(mm2, (int, float)) or mm2 <= 0:
         return None
@@ -159,6 +180,9 @@ def match(conn, snap, view, binding, bound):
     """
     if not (bound and binding is not None and view is not None and snap.raw is not None):
         return "unproven"
+    if snap.restored:
+        # Saved at an earlier stop (#19): a picture only, until a fresh fetch replaces it.
+        return "unproven"
     if snap.bind != binding.rev or snap.index != binding.flag:
         return "unproven"
     model = ((conn.robot or {}).get("product") or {}).get("model")
@@ -198,6 +222,14 @@ def build(conn, admin, now=None):
     age = None if conn.status_at is None else now - conn.status_at
     if status is None:
         if now - (conn.started or now) < connection.CONNECT_GRACE:
+            snap = conn.map_snapshot()
+            if snap.restored and snap.raw is not None:
+                # The drawing saved at the last stop (#19), display-only, until the robot answers.
+                out["gen"] = conn.gen
+                out["map_id"] = conn.map_id      # its saved rotation applies from the first render
+                out["map"] = {"available": True, "match": "unproven", "at": fmt_when(snap.at, now),
+                              "rev": map_rev(conn, snap, conn.mapping, conn.room_names, "unproven"),
+                              "stale": bool(snap.at and now - snap.at > connection.MAP_FRESH) or out["reauth"]}
             return dict(out, state="connecting")
         cached = store.read_cache(store.duid_hash(robot["device"]["duid"])).get("status")
         status = cached if isinstance(cached, dict) else {}
@@ -240,7 +272,7 @@ def build(conn, admin, now=None):
         "available": snap.raw is not None and snap.index == index,
         "rev": map_rev(conn, snap, mapping, room_names, drawn),
         "match": drawn,
-        "at": fmt_time(snap.at),
+        "at": fmt_when(snap.at, now),
         "stale": bool(snap.at and now - snap.at > connection.MAP_FRESH) or out["reauth"],
     }
     out["robot"] = strip(status, link, conn, names, now,
@@ -576,6 +608,10 @@ def map_json(conn, now=None):
     data["match"] = drawn
     data["bind"] = binding.rev if drawn == "ok" else None
     data["gen"] = conn.gen
+    if snap.restored:
+        # Where the robot was at the last stop is not where it is now (#19). The page
+        # still draws it on the dock once a live status says it is docked.
+        data["robot"] = None
     return data
 
 

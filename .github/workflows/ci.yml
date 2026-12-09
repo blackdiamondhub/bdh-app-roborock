@@ -7,11 +7,11 @@ permissions:
   contents: read
 jobs:
   hub:
-    uses: blackdiamondhub/bdh-sdk/.github/workflows/app-ci.yml@v0.66.0b2
+    uses: blackdiamondhub/bdh-sdk/.github/workflows/app-ci.yml@v0.66.0b4
     with:
-      # Same SDK as hub main's pin (bdh-sdk 0.66.0b2; the app uses 0.65+ names).
+      # Same SDK as hub main's pin (bdh-sdk 0.66.0b4; the app uses 0.65+ names).
       # Back to @v0 / the default sdk_ref once 0.66.0 is final.
-      sdk_ref: v0.66.0b2
+      sdk_ref: v0.66.0b4
       app_id: roborock
       # python-roborock owns the top-level 'roborock' package.
       package: bdh_roborock
