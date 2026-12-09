@@ -106,13 +106,30 @@
       (fixed ? '<div class="hst-full rrs-at"><input type="time" class="hst-in time" id="rrs-at" step="60" aria-label="Check at" value="' + esc(R.at_value) + '"' + (off ? ' disabled' : '') + '></div>' : '') +
       '</div>' + foot + '</section>';
   }
+  // One save in flight at a time; taps made meanwhile collapse into one save of the
+  // latest choice, sent after it. Each save carries the whole setting, so the last
+  // tap is what the hub keeps, and the card never jumps back to an older answer.
+  var saving = false, queued = null, confirmed = null;
   function saveReady(next) {
-    var before = S.ready;
-    S.ready = Object.assign({}, before, next);
+    if (!saving && !queued) confirmed = S.ready;
+    S.ready = Object.assign({}, S.ready, next);
     draw();
-    post(U.readyUrl, {warn: S.ready.warn, mode: S.ready.mode, at: S.ready.at}).then(function (j) {
+    queued = {warn: S.ready.warn, mode: S.ready.mode, at: S.ready.at};
+    if (!saving) sendReady();
+  }
+  function sendReady() {
+    var body = queued;
+    queued = null; saving = true;
+    post(U.readyUrl, body).then(function (j) {
+      saving = false;
+      if (j._ok) confirmed = j.ready;
+      if (queued) {                         // a newer tap: keep showing it and send it
+        if (j._ok) { var mine = S.ready; S = j; S.ready = mine; }
+        sendReady();
+        return;
+      }
       if (j._ok) { S = j; draw(); return; }
-      S.ready = before; draw();
+      S.ready = confirmed; draw();
       toast('Not saved. ' + (j.kept || 'Nothing changed.'), 'error');
       refresh();
     });

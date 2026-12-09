@@ -204,7 +204,7 @@ def _ready_state(conn, account, robot, now):
     return {"warn": setting["warn"], "mode": setting["mode"], "at": setting["at"],
             "at_value": f"{setting['at'] // 60:02d}:{setting['at'] % 60:02d}",
             "at_text": ui.fmt_minutes(setting["at"]), "routines": len(starts),
-            "kept": ui.ready_kept(setting), "last_text": ui.last_check_text(last, now)}
+            "kept": ui.ready_kept(setting), "last_text": ui.last_check_text(last, now, bool(starts))}
 
 
 @require_GET

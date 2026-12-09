@@ -1861,20 +1861,20 @@ class ScreenTests(StaticLiveServerTestCase):
         failed = history._empty(robot)
         failed["failure"] = {"at": int(time.time()) - 7200, "verdict": "failed", "acked": False}
         states = (
-            ("tile-ready-next", lambda: self.dock_scene(dss=2216, dock_error_status=0), "Ready · Next clean "),
+            ("tile-ready-next", lambda: self.dock_scene(dss=2216, dock_error_status=0), "Ready · Next clean\u00a0"),
             ("tile-ready-attention", lambda: self.dock_scene(dss=(2216 & ~(0b11 << 6)) | (1 << 6)),
-             "Ready · Check the dust bag"),
+             "Ready · Check the dust\u00a0bag"),
             ("tile-ready-attention-2",
              lambda: self.dock_scene(dss=(2216 & ~(0b11 << 6)) | (1 << 6), dock_error_status=42),
-             "Ready · Dock needs 2 things"),
+             "Ready · Dock needs 2\u00a0things"),
             ("tile-not-ready-1", lambda: self.dock_scene(dss=2216, dock_error_status=39),
-             "Not ready · Dirty-water tank full"),
-            ("tile-not-ready-2", lambda: self.dock_scene(dss=2196), "Not ready · 2 dock problems"),
+             "Not ready · Dirty-water tank\u00a0full"),
+            ("tile-not-ready-2", lambda: self.dock_scene(dss=2196), "Not ready · 2 dock\u00a0problems"),
             ("tile-help", lambda: self.dock_scene(12, 90, error_code=5, charge_status=1), "Needs help"),
             ("tile-off-dock", lambda: self.dock_scene(3, 80, dss=2216), "Off the dock · 80%"),
-            ("tile-stale-docked", lambda: self.dock_scene(dss=2216, status_at=old), "Docked · checked "),
+            ("tile-stale-docked", lambda: self.dock_scene(dss=2216, status_at=old), "Docked · checked\u00a0"),
             ("tile-stale-off", lambda: self.dock_scene(3, 80, dss=2216, status_at=old),
-             "Last seen off the dock · checked "),
+             "Last seen off the dock · checked\u00a0"),
             ("tile-last-failed", lambda: (history.save(failed), self.dock_scene(dss=2216))[1],
              "Last clean didn't finish"),
             ("tile-ready-plain", lambda: (history.save(history._empty(robot)),
@@ -1884,7 +1884,7 @@ class ScreenTests(StaticLiveServerTestCase):
         for name, build, want in states:
             connection.set_manager(build())
             text = homepage.status().text
-            self.assertTrue(text == want or (want.endswith(" ") and text.startswith(want)), (name, text))
+            self.assertTrue(text == want or (want.endswith("\u00a0") and text.startswith(want)), (name, text))
             cache.clear()                           # the hub keeps each tile's line for a minute
             self.size(1920, 1080)
             self.driver.get(self.live_server_url + "/")
@@ -1919,7 +1919,8 @@ class ScreenTests(StaticLiveServerTestCase):
         self.assertIn("Charged and ready for 1:00 AM", self.driver.execute_script(sub))
         self.app("header-charging-ready", self.dock_scene(8, 64, dss=2216, dock_error_status=0), "ready for",
                  sizes=sizes)
-        self.assertIn("Charging · ready for 1:00 AM", self.driver.execute_script(sub))
+        self.assertIn("Ready for 1:00 AM", self.driver.execute_script(sub))
+        self.assertNotIn("Charging", self.driver.execute_script(sub), "the title already says it")
         self.night()
         self.app("night-header-ready", self.dock_scene(dss=2216, dock_error_status=0), "charged and ready for",
                  ready="return document.body.classList.contains('theme-night')", sizes=sizes)

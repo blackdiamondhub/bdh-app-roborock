@@ -7,6 +7,7 @@ import asyncio
 import datetime
 import json
 import logging
+import time
 from unittest.mock import patch
 
 from bdh_sdk import lifecycle, notify
@@ -218,6 +219,15 @@ class EndpointTests(fakes.Base, SimpleTestCase):
             self.assertEqual(json.loads(reply.content), {"error": "invalid", "kept": "Warnings are still off."})
         self.assertFalse(ready.load()["warn"])
 
+    def test_the_last_check_line(self):
+        reply = self.post({"warn": True, "mode": "auto", "at": 1140})
+        self.assertIsNone(json.loads(reply.content)["ready"]["last_text"], "no check has run: no line")
+        last = {"at": int(time.time()) - 60, "run": int(time.time()) + 3600, "n": 0, "what": None, "result": "clear"}
+        with patch.object(history, "last_check", return_value=last):
+            state = json.loads(self.post({"warn": True, "mode": "auto", "at": 1140}).content)["ready"]
+        self.assertEqual(state["routines"], 0)
+        self.assertTrue(state["last_text"].endswith(" · all clear"), state["last_text"])
+
     def test_a_failed_write(self):
         with patch.object(history, "_write", side_effect=OSError("disk full")):
             reply = self.post({"warn": False, "mode": "auto", "at": 1140})
@@ -247,6 +257,14 @@ class LastCheckTextTests(SimpleTestCase):
         # Yesterday, and a run that has passed isn't "next".
         self.assertEqual(self.text(dict(base, result="clear"), at(*THU, 9)),
                          "Last check: Yesterday, 8:00 PM · all clear")
+
+    def test_no_next_clean_without_routines(self):
+        last = {"at": at(*WED, 20), "run": at(*THU, 2), "n": 0, "what": None, "result": "clear"}
+        self.assertEqual(ui.last_check_text(last, at(*WED, 21), routines=False), "Last check: Today, 8:00 PM · all clear")
+
+    def test_quiet_hours(self):
+        last = {"at": at(*WED, 21, 5), "run": at(*WED, 23, 45), "n": 0, "what": "quiet", "result": "missed"}
+        self.assertEqual(self.text(last, at(*WED, 22)), "Last check: Today, 9:05 PM · not sent: quiet hours")
 
     def test_nothing_before_the_first(self):
         for last in (None, {}, {"result": "odd", "at": 1}, {"result": "clear", "at": "x"}):
@@ -331,7 +349,7 @@ class CheckTests(WatcherBase, SimpleTestCase):
     # -- fixed, off, several runs --
 
     def test_a_fixed_time(self):
-        ready.save(True, "fixed", 19 * 60)
+        ready.save(True, "fixed", 19 * 60, now=at(*WED, 0))
         self.assertEqual(history.check_time(at(*THU, 11), ready.load()), at(*WED, 19), "not 8 AM")
         self.at_check(at(*WED, 19), [st(11, 0)])
         self.assertEqual(len(self.ready_pushes()), 1)
@@ -439,6 +457,66 @@ class CheckTests(WatcherBase, SimpleTestCase):
             self.sample(blocked())
         self.assertFalse(any("missed" in line for line in logs.output))
         self.assertEqual(self.ready_pushes(), [])
+
+    def test_a_new_time_never_applies_backwards(self):
+        # 7:10 PM: the admin picks 7:00 PM. That check is inside its 30-minute window,
+        # but it was set after the fact: tonight's 2 AM clean isn't checked now.
+        ready.save(True, "fixed", 19 * 60, now=at(*WED, 19, 10))
+        with self.assertLogs("bdh_roborock.history", logging.INFO) as logs:
+            self.start(at(*WED, 19, 10))
+            self.sample(blocked())
+            self.clock.step(300)
+            self.sample(blocked())
+        self.assertEqual(self.ready_pushes(), [])
+        self.assertFalse(any("readiness check" in line for line in logs.output), logs.output)
+        self.assertFalse((store.data_dir() / history.CHECKS_FILE).exists(), "not decided, not missed")
+        # A time still ahead when it was saved is checked as usual.
+        ready.save(True, "fixed", 19 * 60 + 30, now=at(*WED, 19, 15))
+        self.at_check(at(*WED, 19, 30))
+        self.assertEqual(len(self.ready_pushes()), 1)
+
+    def test_saving_the_same_setting_again_keeps_a_due_check(self):
+        ready.save(True, "fixed", 19 * 60, now=at(*WED, 0))
+        ready.save(True, "fixed", 19 * 60, now=at(*WED, 19, 5))
+        self.assertEqual(ready.load()["since"], at(*WED, 0), "nothing changed")
+        self.start(at(*WED, 19, 5))
+        self.sample(blocked())
+        self.assertEqual(len(self.ready_pushes()), 1)
+
+    # -- quiet hours --
+
+    def test_automatic_never_pushes_in_quiet_hours(self):
+        # The 11:45 PM clean is checked at 8:45 PM. The app was asleep until 9:05 PM,
+        # still inside the check's window: it finds the problem but sends nothing.
+        self.assertEqual(history.check_time(at(*WED, 23, 45), ready.load()), at(*WED, 20, 45))
+        with self.assertLogs("bdh_roborock.history", logging.INFO) as logs:
+            self.start(at(*WED, 21, 5), [st(23, 45)])
+            self.sample(blocked())
+            self.sample(blocked())
+            self.start(self.clock.now + 60)
+            self.sample(blocked())
+        self.assertEqual(self.ready_pushes(), [])
+        lines = [line for line in logs.output if "readiness check" in line]
+        self.assertEqual(lines, ["INFO:bdh_roborock.history:Roborock: readiness check for the 11:45 PM clean: "
+                                 "missed, quiet hours"])
+        checks = self.checks()
+        self.assertEqual(checks["runs"][str(at(*WED, 23, 45))]["outcome"], "missed")
+        self.assertEqual((checks["last"]["result"], checks["last"]["what"]), ("missed", "quiet"))
+
+    def test_automatic_late_but_before_9_pm_still_pushes(self):
+        self.start(at(*WED, 20, 59), [st(23, 45)])
+        self.sample(blocked())
+        self.assertEqual(len(self.ready_pushes()), 1)
+
+    def test_a_clear_check_in_quiet_hours_is_still_clear(self):
+        self.start(at(*WED, 21, 5), [st(23, 45)])
+        self.sample(clear())
+        self.assertEqual(self.checks()["last"]["result"], "clear")
+
+    def test_a_set_time_in_quiet_hours_still_pushes(self):
+        ready.save(True, "fixed", 22 * 60 + 30, now=at(*WED, 0))
+        self.at_check(at(*WED, 22, 30), [st(2, 0)])
+        self.assertEqual(len(self.ready_pushes()), 1, "the admin chose 10:30 PM")
 
     def test_the_claim_is_on_disk_before_the_hub_is_asked(self):
         seen = []
@@ -683,16 +761,16 @@ class TileTests(fakes.Base, SimpleTestCase):
     def test_every_state(self):
         hours = 3600
         cases = (
-            (clear(), 2, "Ready · Next clean 2:00\u00a0AM", homepage.INFO),
-            (clear(), 11 * hours, "Ready · Next clean 2:00\u00a0AM", homepage.INFO),
-            (clear(), 13 * hours, "Docked · checked 2:00\u00a0AM", homepage.INFO),
-            (dict(DOCKED, dss=DUST), 2, "Ready · Check the dust bag", homepage.WARN),
-            (dict(DOCKED, dss=DUST, dock_error_status=42), 2, "Ready · Dock needs 2 things", homepage.WARN),
-            (blocked(dock_error_status=39), 2, "Not ready · 2 dock problems", homepage.WARN),
-            (dict(DOCKED, dock_error_status=39), 2, "Not ready · Dirty-water tank full", homepage.WARN),
-            (dict(DOCKED, dock_error_status=39), 3 * 86400, "Not ready · Dirty-water tank full", homepage.WARN),
+            (clear(), 2, "Ready · Next clean\u00a02:00\u00a0AM", homepage.INFO),
+            (clear(), 11 * hours, "Ready · Next clean\u00a02:00\u00a0AM", homepage.INFO),
+            (clear(), 13 * hours, "Docked · checked\u00a02:00\u00a0AM", homepage.INFO),
+            (dict(DOCKED, dss=DUST), 2, "Ready · Check the dust\u00a0bag", homepage.WARN),
+            (dict(DOCKED, dss=DUST, dock_error_status=42), 2, "Ready · Dock needs 2\u00a0things", homepage.WARN),
+            (blocked(dock_error_status=39), 2, "Not ready · 2 dock\u00a0problems", homepage.WARN),
+            (dict(DOCKED, dock_error_status=39), 2, "Not ready · Dirty-water tank\u00a0full", homepage.WARN),
+            (dict(DOCKED, dock_error_status=39), 3 * 86400, "Not ready · Dirty-water tank\u00a0full", homepage.WARN),
             ({"state": 3, "battery": 80, "error_code": 0}, 2, "Off the dock · 80%", homepage.INFO),
-            ({"state": 3, "battery": 80, "error_code": 0}, 13 * hours, "Last seen off the dock · checked 2:00\u00a0AM",
+            ({"state": 3, "battery": 80, "error_code": 0}, 13 * hours, "Last seen off the dock · checked\u00a02:00\u00a0AM",
              homepage.INFO),
             ({"state": 12, "error_code": 5, "charge_status": 1}, 2, "Needs help", homepage.WARN),
             ({"state": 101}, 2, "Can't reach the robot", homepage.WARN),
@@ -705,25 +783,25 @@ class TileTests(fakes.Base, SimpleTestCase):
 
     def test_the_next_clean_a_day_or_more_away_carries_its_day(self):
         history.save_sched(self.robot, {"at": 1, "starts": [st(2, 0, [4])]})      # Fridays
-        self.assertEqual(self.tile(clear()).text, "Ready · Next clean Fri 2:00\u00a0AM")
+        self.assertEqual(self.tile(clear()).text, "Ready · Next clean Fri\u00a02:00\u00a0AM")
         history.save_sched(self.robot, {"at": 1, "starts": []})
         self.assertEqual(self.tile(clear()).text, "Ready")
         history.save_sched(self.robot, {"at": 1, "starts": [st(2, 0)]})
         ready.save(False, "auto", 1140)
-        self.assertEqual(self.tile(clear()).text, "Ready · Next clean 2:00\u00a0AM", "shown with the warning off")
+        self.assertEqual(self.tile(clear()).text, "Ready · Next clean\u00a02:00\u00a0AM", "shown with the warning off")
 
     def test_last_clean_didnt_finish_comes_after_not_ready(self):
         state = history._empty(self.robot)
         state["failure"] = {"at": NOW - 7200, "acked": False}
         history.save(state)
         self.assertEqual(self.tile(clear()).text, "Last clean didn't finish")
-        self.assertEqual(self.tile(blocked()).text, "Not ready · 2 dock problems")
+        self.assertEqual(self.tile(blocked()).text, "Not ready · 2 dock\u00a0problems")
 
     def test_from_the_cache_while_the_app_sleeps(self):
         writer = fakes.StaticConnection(status=None)
         writer._set_status(clear(battery=100), "local")
         connection.set_manager(fakes.StaticConnection(status=None))
-        self.assertEqual(homepage.status().text, "Ready · Next clean 2:00\u00a0AM")
+        self.assertEqual(homepage.status().text, "Ready · Next clean\u00a02:00\u00a0AM")
 
     def test_the_header(self):
         def sub(status):
@@ -732,7 +810,10 @@ class TileTests(fakes.Base, SimpleTestCase):
             return ui.build(conn, False, now=NOW)["robot"]["sub"]
 
         self.assertEqual(sub(clear(battery=100)), "Charged and ready for 2:00 AM")
-        self.assertEqual(sub(dict(clear(battery=60), state=8)), "Charging · ready for 2:00 AM")
+        self.assertEqual(sub(dict(clear(battery=60), state=8)), "Ready for 2:00 AM", "the title says Charging")
+        history.save_sched(self.robot, {"at": 1, "starts": [st(2, 0, [4])]})
+        self.assertEqual(sub(dict(clear(battery=60), state=8)), "Ready for Fri 2:00 AM")
+        history.save_sched(self.robot, {"at": 1, "starts": [st(2, 0)]})
         self.assertEqual(sub(blocked()), "Charged, but the dock needs attention")
         history.save_sched(self.robot, {"at": 1, "starts": [st(2, 0, [4])]})
         self.assertEqual(sub(clear(battery=100)), "Charged and ready for Fri 2:00 AM")

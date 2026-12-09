@@ -206,8 +206,11 @@ def ready_kept(setting):
 LAST_RESULTS = {"clear": "all clear", "skipped": "skipped: robot unreachable", "missed": "missed: the app was asleep"}
 
 
-def last_check_text(last, now):
-    """"Last check: Today, 8:00 AM · all clear · next clean 11:00 AM", or ``None`` before the first."""
+def last_check_text(last, now, routines=True):
+    """"Last check: Today, 8:00 AM · all clear · next clean 11:00 AM", or ``None`` before the first.
+
+    With no Routine switched on there is no next clean to name (#25).
+    """
     if not isinstance(last, dict) or last.get("result") not in ("clear", "warned", "skipped", "missed"):
         return None
     at, run = last.get("at"), last.get("run")
@@ -233,8 +236,9 @@ def last_check_text(last, now):
         else:
             said = "the robot needs help"
         return f"{head} · warned: {said[:1].lower() + said[1:]}"
-    text = f"{head} · {LAST_RESULTS[result]}"
-    if result == "clear" and isinstance(run, int) and run > now:
+    said = "not sent: quiet hours" if result == "missed" and last.get("what") == "quiet" else LAST_RESULTS[result]
+    text = f"{head} · {said}"
+    if result == "clear" and routines and isinstance(run, int) and run > now:
         text += f" · next clean {fmt_next(run, now)}"
     return text
 
@@ -691,7 +695,7 @@ def strip(status, link, conn, names, now, marker=None):
     elif state in CHARGING and battery is not None and battery < 100:
         r.update(ui="charging", t="Charging", tone="busy",
                  sub="Charging, but the dock needs attention" if blocked
-                 else f"Charging · ready for {ready_for()}" if ready_for() else "Ready to clean")
+                 else f"Ready for {ready_for()}" if ready_for() else "Ready to clean")
     elif state in CHARGING | CHARGED:
         r.update(ui="docked", t="Docked",
                  sub="Charged, but the dock needs attention" if blocked

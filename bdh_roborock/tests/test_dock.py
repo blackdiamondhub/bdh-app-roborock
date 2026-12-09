@@ -242,22 +242,22 @@ class PageAndTileTests(fakes.Base, SimpleTestCase):
                          ["Check the dirty-water tank", "Check the clean-water tank"])
         self.assertTrue(out["dock"]["timed"])
         self.assertTrue(out["dock"]["footer"].endswith("clean at 1:00 AM won't start until this is fixed."))
-        self.assertEqual(homepage.status().text, "Not ready · 2 dock problems")
+        self.assertEqual(homepage.status().text, "Not ready · 2 dock\u00a0problems")
         self.assertEqual(homepage.status().level, homepage.WARN)
         # The dock sees the fix: the next sample clears everything, nothing to dismiss.
         out = self.build(dict(DOCKED, dss=CLEAR, dock_error_status=0))
         self.assertIsNone(out["dock"])
         self.assertTrue(out["robot"]["sub"].startswith("Charged and ready for "), out["robot"]["sub"])
-        self.assertTrue(homepage.status().text.startswith("Ready · Next clean "))
+        self.assertTrue(homepage.status().text.startswith("Ready · Next clean\u00a0"))
 
     def test_charging_sub_line_and_attention_only(self):
         out = self.build(dict(CHARGING, dock_error_status=39))
         self.assertEqual((out["robot"]["t"], out["robot"]["sub"]), ("Charging", "Charging, but the dock needs attention"))
-        self.assertEqual(homepage.status().text, "Not ready · Dirty-water tank full")
+        self.assertEqual(homepage.status().text, "Not ready · Dirty-water tank\u00a0full")
         out = self.build(dict(CHARGING, dss=1 << 6))
         self.assertEqual(out["robot"]["sub"], "Ready to clean", "attention-only doesn't block; no Routine")
         self.assertEqual(out["dock"]["footer"], ui.DOCK_FOOTER_CLEARS)
-        self.assertEqual(homepage.status().text, "Ready · Check the dust bag")
+        self.assertEqual(homepage.status().text, "Ready · Check the dust\u00a0bag")
         self.assertEqual(homepage.status().level, homepage.WARN)
 
     def test_tile_priority_help_then_dock_then_failed(self):
@@ -270,7 +270,7 @@ class PageAndTileTests(fakes.Base, SimpleTestCase):
         self.build({"state": 12, "error_code": 5, "dss": BLOCKED})
         self.assertEqual(homepage.status().text, "Needs help")
         self.build(dict(DOCKED, dss=BLOCKED))
-        self.assertEqual(homepage.status().text, "Not ready · 2 dock problems")
+        self.assertEqual(homepage.status().text, "Not ready · 2 dock\u00a0problems")
         self.build(dict(DOCKED, dss=CLEAR))
         self.assertEqual(homepage.status().text, "Last clean didn't finish")
         self.build({"state": 5, "in_cleaning": 1, "battery": 80, "error_code": 0, "dss": BLOCKED})
@@ -282,7 +282,7 @@ class PageAndTileTests(fakes.Base, SimpleTestCase):
         cached = store.read_cache(self.robot)["status"]
         self.assertEqual((cached["dss"], cached["dock_error_status"], cached["charge_status"]), (BLOCKED, 39, None))
         connection.set_manager(fakes.StaticConnection(status=None))        # a fresh, idle-stopped process
-        self.assertEqual(homepage.status().text, "Not ready · 2 dock problems")
+        self.assertEqual(homepage.status().text, "Not ready · 2 dock\u00a0problems")
 
     def test_the_cache_still_reads_in_0_4_1(self):
         writer = fakes.StaticConnection(status=None)

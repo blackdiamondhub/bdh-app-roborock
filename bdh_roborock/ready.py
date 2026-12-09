@@ -7,8 +7,8 @@ Stored in ``/data/roborock-ready.json`` as ``{"v": 1, "warn", "mode", "at", "sav
   that lands between 9 PM and 8 AM) or ``"fixed"`` (once a day at ``at``).
 * ``at``: hub-local minutes of the day for ``"fixed"`` (kept while Automatic,
   so switching back shows the last time chosen).
-* ``saved``: when it was saved (epoch). A check whose time had already passed
-  then was retimed, not missed, and isn't logged as missed.
+* ``saved``: when it last changed (epoch). A change applies to later checks
+  only: a check timed before it is never run, nor logged as missed.
 
 It is a hub preference, not account data: a sign-out keeps it. Older versions
 never open the file. Missing or invalid means the defaults (on, Automatic).
@@ -58,5 +58,8 @@ def save(warn, mode, at, now=None):
 
     if not valid(warn, mode, at):
         raise ValueError("invalid readiness setting")
+    old = load()
+    if old["since"] and (old["warn"], old["mode"], old["at"]) == (warn, mode, at):
+        return                    # unchanged: its time stays, so no check that is due now is dropped
     saved = int(time.time() if now is None else now)
     history._write(_path(), {"v": VERSION, "warn": warn, "mode": mode, "at": at, "saved": saved})

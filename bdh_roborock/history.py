@@ -793,6 +793,12 @@ def _local_instant(day, minutes, tz):
     return int(datetime.datetime(day.year, day.month, day.day, minutes // 60, minutes % 60, tzinfo=tz).timestamp())
 
 
+def quiet(t):
+    """Automatic's quiet hours, [21:00, 08:00) hub time: no check is timed, nor any push sent, in them."""
+    hour = datetime.datetime.fromtimestamp(t, _hub_zone()).hour
+    return hour >= QUIET_FROM or hour < MORNING_HOUR
+
+
 def check_auto(t):
     """Automatic: 3 h before the run (elapsed time); 20:00 the evening before when that is quiet.
 
@@ -1201,16 +1207,17 @@ class Watcher:
         for check, runs in plan:
             if check > now:
                 break
-            if now > check + CHECK_WINDOW:
-                # A check retimed into the past by a settings change wasn't missed: it never was due.
-                if check >= setting["since"]:
-                    self._decide(check, runs, now, "missed")
+            if check < setting["since"]:
+                # A settings change applies to later checks only: one timed before it never was due.
                 continue
-            await self._check(check, runs, now)
+            if now > check + CHECK_WINDOW:
+                self._decide(check, runs, now, "missed")
+                continue
+            await self._check(check, runs, now, setting)
         if self._next_ready(now) != self.ready_at:
             self.reconciled_at = None             # re-arm (or cancel) "ready" in this same tick
 
-    async def _check(self, check, runs, now):
+    async def _check(self, check, runs, now, setting):
         from . import dock, ui
 
         sample = self.dock_sample
@@ -1223,6 +1230,11 @@ class Watcher:
         robot_error = is_error(status) and ui.on_dock(status)
         if not rows and not robot_error:
             self._decide(check, runs, now, "clear")
+            return
+        if setting.get("mode") != "fixed" and quiet(now):
+            # Automatic never pushes in quiet hours, even when the check itself ran late.
+            # A set time is the admin's own choice, so it sends whenever it is.
+            self._decide(check, runs, now, "missed", quiet_hours=True)
             return
         await self._warn(check, runs, now, status, rows)
 
@@ -1237,16 +1249,17 @@ class Watcher:
             _LOGGER.warning("Roborock: couldn't save the readiness checks: %s", type(err).__name__)
             return False
 
-    def _decide(self, check, runs, now, outcome):
+    def _decide(self, check, runs, now, outcome, quiet_hours=False):
         """Record an outcome with no push: clear, skipped or missed. One log line, times only."""
         from . import ui
 
         for t in runs:
             self.checks["runs"][str(t)] = {"check": check, "outcome": outcome, "claim": None}
-        self._last(now, runs[0], outcome)
+        self._last(now, runs[0], outcome, what="quiet" if quiet_hours else None)
         with _lock:
             self._save_checks(now)    # a failed write: this process still won't repeat it
-        _LOGGER.info("Roborock: readiness check for the %s clean: %s", ui.fmt_time(runs[0]), OUTCOME_LOG[outcome])
+        _LOGGER.info("Roborock: readiness check for the %s clean: %s", ui.fmt_time(runs[0]),
+                     "missed, quiet hours" if quiet_hours else OUTCOME_LOG[outcome])
 
     async def _warn(self, check, runs, now, status, rows):
         """The one push for these runs: every run claimed on disk before the hub is asked."""

@@ -30,8 +30,10 @@ READY_FOR = 12 * 3600      # the tile says "Ready" / "Off the dock" from a statu
 
 
 def _nb(text):
-    """Keep a time on one line: a narrow tile must never wrap "AM" or "PM" on its own."""
-    return text.replace(" AM", "\u00a0AM").replace(" PM", "\u00a0PM")
+    """No lone word on a wrapped tile line: "AM"/"PM" stay with the time, the last word with the one before."""
+    text = text.replace(" AM", "\u00a0AM").replace(" PM", "\u00a0PM")
+    head, sep, tail = text.rpartition(" ")
+    return f"{head}\u00a0{tail}" if sep and " " in head else text
 
 
 def _docked(status):
@@ -75,7 +77,7 @@ def status(mode=None):
     # a problem only clears when a person fixes it.
     blocking = dock.blocking(current)
     if blocking:
-        return Status("Not ready · " + dock.tile_text(blocking), level=WARN)
+        return Status(_nb("Not ready · " + dock.tile_text(blocking)), level=WARN)
     from . import history
 
     failure = history.peek(robot_hash).get("failure")
@@ -91,13 +93,13 @@ def status(mode=None):
         return Status("Off the dock" + pct, level=INFO)
     attention = dock.conditions(current)
     if attention:
-        return Status("Ready · " + dock.tile_text(attention), level=WARN)
+        return Status(_nb("Ready · " + dock.tile_text(attention)), level=WARN)
     watcher = getattr(conn, "watcher", None)
     starts = history.cloud_starts(watcher.sched if watcher is not None else history.load_sched(robot_hash))
     at_next = history.cloud_run(starts, now, now + history.CHECK_DAYS * 86400)
     if at_next is None:
         return Status("Ready", level=INFO)
-    return Status("Ready · Next clean " + _nb(ui.fmt_next(at_next, now)), level=INFO)
+    return Status(_nb("Ready · Next clean " + ui.fmt_next(at_next, now)), level=INFO)
 
 
 def _current_status(conn, robot, now=None):
