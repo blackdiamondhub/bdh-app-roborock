@@ -491,7 +491,7 @@ class NotReadyTests(fakes.Base, SimpleTestCase):
                                     content_type="application/json")
         self.assertEqual(json.loads(response.content), {"result": "not_sent", "reason": "notready"})
         self.assertEqual(conn.fake_channels, [], "never connected")
-        self.assertIn("Not ready", homepage.status().text)
+        self.assertEqual(homepage.status().text, "Not set up")
 
     def test_no_lan_grant_blocks_sign_in_without_calling_roborock(self):
         from bdh_roborock import signin

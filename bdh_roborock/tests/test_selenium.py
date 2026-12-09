@@ -1734,13 +1734,15 @@ class ScreenTests(StaticLiveServerTestCase):
                 head: (document.querySelector('.rr-strip') || c).getBoundingClientRect().bottom,
                 top: r.top, bottom: r.bottom, right: r.right, width: innerWidth, height: innerHeight};"""
 
-    def dock_scene(self, state=100, battery=100, **extra):
+    def dock_scene(self, state=100, battery=100, status_at=None, **extra):
         """Docked, with dock fields; tonight's 1 AM Routine saved (any age counts)."""
         from bdh_roborock import history
 
         history.save_sched(store.duid_hash(fakes.CANARY["duid"]), {
             "at": int(time.time()), "starts": [{"tz": None, "h": 1, "m": 0, "days": list(range(7))}]})
-        return scene(status=status(state, battery, **extra))
+        if status_at is None:
+            return scene(status=status(state, battery, **extra))
+        return scene(status=status(state, battery, **extra), status_at=status_at)
 
     def test_dock_screens(self):
         fakes.seed_account()
@@ -1834,10 +1836,10 @@ class ScreenTests(StaticLiveServerTestCase):
         self.assertLess(d["top"], d["height"] / 2, "?show=dock scrolls the card into view")
 
     def test_hub_tile(self):
-        """The hub's own home page tile for one condition and for two (the hub draws it, from homepage.status)."""
+        """The hub's own home page tile in every readiness state (#25; the hub draws it, from homepage.status)."""
         from django.core.cache import cache
 
-        from bdh_roborock import homepage
+        from bdh_roborock import history, homepage
 
         fakes.seed_account()
         self.login_admin()
@@ -1849,22 +1851,57 @@ class ScreenTests(StaticLiveServerTestCase):
         bar = patch.object(quick, "prefs", return_value=quick.clean({}))
         bar.start()
         self.addCleanup(bar.stop)
+        robot = store.duid_hash(fakes.CANARY["duid"])
+        old = time.time() - 13 * 3600
         tile = "[data-plugin='roborock']"
-        for name, extra, want in (("tile-dock-1", {"dss": 2216, "dock_error_status": 39}, "Dirty-water tank full"),
-                                  ("tile-dock-2", {"dss": 2196},
-                                   "2 dock problems · Check the dirty-water tank")):
-            connection.set_manager(self.dock_scene(**extra))
-            self.assertEqual(homepage.status().text, want)
+        failed = history._empty(robot)
+        failed["failure"] = {"at": int(time.time()) - 7200, "verdict": "failed", "acked": False}
+        states = (
+            ("tile-ready-next", lambda: self.dock_scene(dss=2216, dock_error_status=0), "Ready · Next clean "),
+            ("tile-ready-attention", lambda: self.dock_scene(dss=(2216 & ~(0b11 << 6)) | (1 << 6)),
+             "Ready · Check the dust bag"),
+            ("tile-ready-attention-2",
+             lambda: self.dock_scene(dss=(2216 & ~(0b11 << 6)) | (1 << 6), dock_error_status=42),
+             "Ready · Dock needs 2 things"),
+            ("tile-not-ready-1", lambda: self.dock_scene(dss=2216, dock_error_status=39),
+             "Not ready · Dirty-water tank full"),
+            ("tile-not-ready-2", lambda: self.dock_scene(dss=2196), "Not ready · 2 dock problems"),
+            ("tile-help", lambda: self.dock_scene(12, 90, error_code=5, charge_status=1), "Needs help"),
+            ("tile-off-dock", lambda: self.dock_scene(3, 80, dss=2216), "Off the dock · 80%"),
+            ("tile-stale-docked", lambda: self.dock_scene(dss=2216, status_at=old), "Docked · checked "),
+            ("tile-stale-off", lambda: self.dock_scene(3, 80, dss=2216, status_at=old),
+             "Last seen off the dock · checked "),
+            ("tile-last-failed", lambda: (history.save(failed), self.dock_scene(dss=2216))[1],
+             "Last clean didn't finish"),
+            ("tile-ready-plain", lambda: (history.save(history._empty(robot)),
+                                          history.save_sched(robot, {"at": int(time.time()), "starts": []}),
+                                          scene(status=status(100, 100, dss=2216)))[2], "Ready"),
+        )
+        for name, build, want in states:
+            connection.set_manager(build())
+            text = homepage.status().text
+            self.assertTrue(text == want or (want.endswith(" ") and text.startswith(want)), (name, text))
             cache.clear()                           # the hub keeps each tile's line for a minute
             self.size(1920, 1080)
             self.driver.get(self.live_server_url + "/")
-            self.until(lambda d, w=want: w in " ".join(e.text for e in d.find_elements("css selector", tile)),
-                       f"{want!r} on the hub tile")
+            self.until(lambda d, w=text: w in " ".join(e.text for e in d.find_elements("css selector", tile)),
+                       f"{text!r} on the hub tile")
             time.sleep(0.4)
             if SHOTS:
                 pathlib.Path(SHOTS).mkdir(parents=True, exist_ok=True)
-                self.driver.save_screenshot(str(pathlib.Path(SHOTS) / f"{name}-home-1920.png"))
+                if name in ("tile-ready-next", "tile-not-ready-2"):
+                    self.driver.save_screenshot(str(pathlib.Path(SHOTS) / f"{name}-home-1920.png"))
                 self.driver.find_element("css selector", tile).screenshot(str(pathlib.Path(SHOTS) / f"{name}.png"))
+        # Night theme on the hub home page.
+        self.night()
+        connection.set_manager(self.dock_scene(dss=2196))
+        cache.clear()
+        self.driver.get(self.live_server_url + "/")
+        self.until(lambda d: "Not ready" in " ".join(e.text for e in d.find_elements("css selector", tile)),
+                   "the night tile")
+        time.sleep(0.4)
+        if SHOTS:
+            self.driver.find_element("css selector", tile).screenshot(str(pathlib.Path(SHOTS) / "night-tile-not-ready-2.png"))
 
 
 @tag("selenium")

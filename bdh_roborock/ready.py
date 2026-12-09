@@ -1,18 +1,21 @@
 """The "Scheduled cleans" setting (#25): whether to warn before a Routine, and when.
 
-Stored in ``/data/roborock-ready.json`` as ``{"v": 1, "warn", "mode", "at"}``:
+Stored in ``/data/roborock-ready.json`` as ``{"v": 1, "warn", "mode", "at", "saved"}``:
 
 * ``warn``: send the phone push when a check finds the robot can't clean.
 * ``mode``: ``"auto"`` (3 hours before each clean; 8 PM the evening before when
   that lands between 9 PM and 8 AM) or ``"fixed"`` (once a day at ``at``).
 * ``at``: hub-local minutes of the day for ``"fixed"`` (kept while Automatic,
   so switching back shows the last time chosen).
+* ``saved``: when it was saved (epoch). A check whose time had already passed
+  then was retimed, not missed, and isn't logged as missed.
 
 It is a hub preference, not account data: a sign-out keeps it. Older versions
 never open the file. Missing or invalid means the defaults (on, Automatic).
 """
 
 import json
+import time
 
 from . import store
 
@@ -38,20 +41,22 @@ def load():
     try:
         if path.stat().st_size > 4096:
             raise ValueError("too large")
-        since = int(path.stat().st_mtime)
         value = json.loads(path.read_text("utf-8"))
     except (OSError, ValueError, UnicodeDecodeError):
         return dict(DEFAULTS, since=0)
     if not (isinstance(value, dict) and value.get("v") == VERSION
             and valid(value.get("warn"), value.get("mode"), value.get("at"))):
         return dict(DEFAULTS, since=0)
+    since = value.get("saved")
+    since = since if isinstance(since, int) and not isinstance(since, bool) and since >= 0 else 0
     return {"warn": value["warn"], "mode": value["mode"], "at": value["at"], "since": since}
 
 
-def save(warn, mode, at):
+def save(warn, mode, at, now=None):
     """Write the setting atomically; ``ValueError`` when it isn't valid."""
     from . import history
 
     if not valid(warn, mode, at):
         raise ValueError("invalid readiness setting")
-    history._write(_path(), {"v": VERSION, "warn": warn, "mode": mode, "at": at})
+    saved = int(time.time() if now is None else now)
+    history._write(_path(), {"v": VERSION, "warn": warn, "mode": mode, "at": at, "saved": saved})

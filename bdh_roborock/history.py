@@ -928,7 +928,6 @@ class Watcher:
         self.dock_sample = None       # (status subset, at) from the last successful get_status (#23)
         self.checks = load_checks(robot, link_hash(link))   # per-run readiness outcomes and claims (#25)
         self.ready_at = None          # the instant the "ready" wake was last armed for (None = not wanted)
-        self.ready_quiet = set()      # checks retimed into the past: not logged as missed (this process)
         # The minutes the last process armed name its wakes even before anything is relearned.
         woken = woken_by(self.state["wakes"], self.starts or self.state["times"], clock())
         if woken:
