@@ -173,6 +173,7 @@ def clear_home_data():
             pass
         except OSError:
             write_cache({})
+        clear_map()
     _forget_runs()
 
 
@@ -191,6 +192,7 @@ def wipe_all():
         except OSError:
             # A cache we can't delete must at least be unusable.
             write_cache({})
+        clear_map()
     _forget_runs()
 
 
@@ -287,3 +289,115 @@ def update_cache(robot, **changes):
         current["robot"] = robot
         write_cache(current)
         return current
+
+
+# ---- the last drawing (#19) --------------------------------------------------
+#
+# ``/data/roborock-map.bin``: gzip of one JSON header line and the raw
+# ``get_map_v1`` bytes, so an app that was idle-stopped can show the last
+# drawing on its first page render. Ids only (account key, robot hash, map id,
+# segment -> room ids): no names, tokens or keys. Anything unreadable is
+# ignored with a warning and deleted; the app then fetches as it always did.
+
+MAP_FILE = "roborock-map.bin"
+MAP_VERSION = 1
+MAX_MAP_FILE = 1024 * 1024          # compressed, on disk
+MAX_MAP_RAW = 8 * 1024 * 1024       # decompressed (header + drawing)
+_HEADER_KEYS = {"v", "acct", "robot", "map_id", "index", "at", "made", "bind", "mapping"}
+
+
+def account_key(link, robot):
+    """Which account link and robot a saved drawing belongs to (a hash, never the values)."""
+    return hashlib.sha256(f"bdh-roborock-map:{link}:{robot}".encode()).hexdigest()[:20]
+
+
+def _int(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _map_header_ok(head):
+    if not isinstance(head, dict) or set(head) != _HEADER_KEYS or head["v"] != MAP_VERSION:
+        return False
+    if not all(isinstance(head[k], str) for k in ("acct", "robot", "map_id")):
+        return False
+    if not (_int(head["index"]) and _int(head["made"]) and isinstance(head["at"], (int, float))
+            and not isinstance(head["at"], bool)):
+        return False
+    if head["bind"] is not None and not (isinstance(head["bind"], str) and len(head["bind"]) <= 64):
+        return False
+    mapping = head["mapping"]
+    return (isinstance(mapping, dict) and len(mapping) <= 64
+            and all(isinstance(k, str) and k.isdigit() and isinstance(v, str) and len(v) <= 32
+                    for k, v in mapping.items()))
+
+
+def save_map(head, raw, still=lambda: True):
+    """Atomically replace the saved drawing. ``still()`` is checked under the store lock
+    right before the rename: a connection closed by a sign-out must not bring the file back."""
+    import gzip
+
+    head = dict(head, v=MAP_VERSION)
+    if not _map_header_ok(head):
+        raise ValueError("bad map header")
+    blob = gzip.compress(json.dumps(head, separators=(",", ":"), sort_keys=True).encode() + b"\n" + bytes(raw),
+                         compresslevel=6, mtime=0)
+    if len(blob) > MAX_MAP_FILE:
+        raise ValueError("map too large")
+    directory = data_dir()
+    directory.mkdir(parents=True, exist_ok=True)
+    with _lock:
+        if not still():
+            return False
+        fd, tmp = tempfile.mkstemp(prefix=".rr-map-", dir=directory)
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(blob)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp, directory / MAP_FILE)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+    return True
+
+
+def read_map():
+    """``(header, raw)`` of the saved drawing, or ``None`` (missing, or unreadable: then deleted)."""
+    import zlib
+
+    path = data_dir() / MAP_FILE
+    try:
+        if path.stat().st_size > MAX_MAP_FILE:
+            raise ValueError("file too large")
+        blob = path.read_bytes()
+        inflate = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        data = inflate.decompress(blob, MAX_MAP_RAW + 1)
+        if len(data) > MAX_MAP_RAW or inflate.unconsumed_tail or not inflate.eof:
+            raise ValueError("bad or oversized gzip")
+        line, sep, raw = data.partition(b"\n")
+        head = json.loads(line.decode("utf-8")) if sep else None
+        if not _map_header_ok(head) or not raw:
+            raise ValueError("bad header")
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, UnicodeDecodeError, zlib.error, EOFError) as err:
+        import logging
+
+        logging.getLogger(__name__).warning("Roborock: ignored the saved map (%s); fetching a new one",
+                                            type(err).__name__)
+        _discard(path)
+        return None
+    return head, raw
+
+
+def clear_map():
+    with _lock:
+        try:
+            (data_dir() / MAP_FILE).unlink()
+        except FileNotFoundError:
+            pass
+        except OSError:
+            pass

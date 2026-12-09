@@ -198,6 +198,13 @@ def build(conn, admin, now=None):
     age = None if conn.status_at is None else now - conn.status_at
     if status is None:
         if now - (conn.started or now) < connection.CONNECT_GRACE:
+            snap = conn.map_snapshot()
+            if snap.restored and snap.raw is not None:
+                # The drawing saved at the last stop (#19), display-only, until the robot answers.
+                out["gen"] = conn.gen
+                out["map"] = {"available": True, "match": "unproven", "at": fmt_time(snap.at),
+                              "rev": map_rev(conn, snap, conn.mapping, conn.room_names, "unproven"),
+                              "stale": bool(snap.at and now - snap.at > connection.MAP_FRESH) or out["reauth"]}
             return dict(out, state="connecting")
         cached = store.read_cache(store.duid_hash(robot["device"]["duid"])).get("status")
         status = cached if isinstance(cached, dict) else {}

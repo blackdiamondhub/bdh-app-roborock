@@ -237,6 +237,7 @@ def _select(account, robot):
     if not link:
         # A new link (another robot, or a fresh sign-in): no earlier run may show under it.
         runs.delete_all()
+        store.clear_map()      # nor any drawing saved under the old one (#19)
         link = pysecrets.token_hex(8)
     store.save_home_data(robot)
     account = dict(account, duid=robot["device"]["duid"], link=link)

@@ -184,7 +184,12 @@ class Binding:
         """
         if self.add_time is None:
             return None
-        return hashlib.sha256(f"rot:{robot_hash}:{self.flag}:{self.add_time}".encode()).hexdigest()[:16]
+        return map_id_for(robot_hash, self.flag, self.add_time)
+
+
+def map_id_for(robot_hash, flag, add_time):
+    """:meth:`Binding.map_id` for a map slot and creation time."""
+    return hashlib.sha256(f"rot:{robot_hash}:{flag}:{add_time}".encode()).hexdigest()[:16]
 
 
 @dataclass(frozen=True)
@@ -207,6 +212,10 @@ class MapSnap:
     # When this drawing was asked for (the clock just before the request): a
     # robot position is "where it is now" only if asked after the error began.
     asked: float = None
+    # Read back from /data at start (#19), not fetched by this process: shown
+    # until the first fetch replaces it, and dropped if the robot's binding
+    # says it is of another map.
+    restored: bool = False
 
 
 NO_DRAWING = MapSnap()
@@ -823,6 +832,8 @@ class Connection:
         self.watcher = None         # history.Watcher: runs, the last clean, the failure push
         self.history_job = None     # runs.Job: the History tab's refresh (#15)
         self._map_force = False     # an error began: fetch a new drawing (never join one in flight)
+        self._map_owner = None      # store.account_key of this link and robot (None: never saved/restored)
+        self._first_map = False     # the "first map after start" line was logged
 
     @property
     def episode(self):
@@ -908,6 +919,8 @@ class Connection:
             from . import history, runs
 
             robot_hash = store.duid_hash(robot["device"]["duid"])
+            self._map_owner = store.account_key(link, robot_hash) if link else None
+            self._restore_map(robot_hash)
             self.watcher = history.Watcher(robot_hash, _Reader(self), self._clock, parse_lock=self._parse_lock,
                                            rows=runs.Rows(robot_hash, link))
             self.history_job = runs.Job(self._clock)
@@ -1174,7 +1187,7 @@ class Connection:
         return job.view()
 
     async def _poll_loop(self, user_data):
-        last_map = 0.0
+        last_map = None             # the first pass always fetches, even with a saved drawing shown (#19)
         last_names = 0.0
         while not self.closed:
             if self._channel is None:
@@ -1206,7 +1219,8 @@ class Connection:
                 if rebind:
                     self._map_asked = self.binding.rev
                 force, self._map_force = self._map_force, False
-                if force or rebind or now - last_map > (MAP_REFRESH_ACTIVE if busy else MAP_REFRESH_IDLE) \
+                if force or rebind or last_map is None \
+                        or now - last_map > (MAP_REFRESH_ACTIVE if busy else MAP_REFRESH_IDLE) \
                         or self.map_raw is None:
                     if await self.refresh_map():
                         last_map = now
@@ -1352,6 +1366,11 @@ class Connection:
         # from that (see ui.build). self.mapping is the display-only copy.
         self.mapping, self.mapping_at = dict(binding.mapping), binding.at
         self.binding_error = None
+        old = self._map
+        if old.restored and (old.index != binding.flag or old.made != binding.add_time):
+            # The saved drawing is of a map the robot no longer has active (#19).
+            self._map = NO_DRAWING
+            _LOGGER.info("Roborock: the saved map is not the robot's current map; dropped it")
         self.binding = binding
         robot_hash = store.duid_hash(self.robot["device"]["duid"])
         map_id = binding.map_id(robot_hash)
@@ -1427,6 +1446,8 @@ class Connection:
             self._map = MapSnap(bytes(raw), before, self._clock(), proof, made, asked)
             self.map_error = None
             self._map_failed = None
+            self._log_first_map()
+            self._save_map(self._map)
             return True
 
     def _drop_map(self, reason, fresh=None):
@@ -1447,6 +1468,58 @@ class Connection:
             _LOGGER.info("map refresh failed (%s); %s", reason,
                          "kept the last drawing" if keep else "no drawing")
         self.map_error = reason
+
+    # ---- the saved drawing (#19) -------------------------------------------------
+
+    def _restore_map(self, robot_hash):
+        """Before the first page render: the last drawing saved for this very account
+        link, robot and map, else nothing (the poll loop fetches as before)."""
+        if self._map_owner is None or self.map_id is None:
+            return
+        try:
+            saved = store.read_map()
+        except Exception as err:  # noqa: BLE001 - a saved map never breaks a start
+            _LOGGER.warning("Roborock: couldn't read the saved map: %s", type(err).__name__)
+            return
+        if saved is None:
+            return
+        head, raw = saved
+        if head["acct"] != self._map_owner or head["robot"] != robot_hash or head["map_id"] != self.map_id:
+            _LOGGER.info("Roborock: the saved map is for another account, robot or map; not shown")
+            return
+        try:
+            masks.read_header(raw)
+        except masks.Unsupported:
+            _LOGGER.warning("Roborock: ignored the saved map (Unsupported); fetching a new one")
+            store.clear_map()
+            return
+        self._map = MapSnap(raw, head["index"], float(head["at"]), head["bind"], head["made"], None, True)
+        _LOGGER.info("Roborock: showing the saved map (%.0f min old) until a new one is fetched",
+                     max(0.0, time.time() - float(head["at"])) / 60)
+        if not self.mapping:
+            # Display-only room ids until the robot is read (labels on the drawing).
+            self.mapping = {int(seg): iot for seg, iot in head["mapping"].items()}
+
+    def _save_map(self, snap):
+        """Keep a fetched drawing for the next start, only when it is known which map it is."""
+        if self._map_owner is None or snap.made is None or snap.index is None or self.robot is None:
+            return
+        robot_hash = store.duid_hash(self.robot["device"]["duid"])
+        map_id = map_id_for(robot_hash, snap.index, snap.made)
+        if map_id != self.map_id:
+            return
+        head = {"acct": self._map_owner, "robot": robot_hash, "map_id": map_id, "index": snap.index,
+                "at": round(snap.at, 3), "made": snap.made, "bind": snap.bind,
+                "mapping": {str(seg): str(iot) for seg, iot in self.mapping.items()}}
+        try:
+            store.save_map(head, snap.raw, still=lambda: not self.closed)
+        except (OSError, ValueError) as err:
+            _LOGGER.warning("Roborock: couldn't save the map: %s", type(err).__name__)
+
+    def _log_first_map(self):
+        if not self._first_map:
+            self._first_map = True
+            _LOGGER.info("Roborock: first map fetched %.1f s after start", self._clock() - (self.started or 0))
 
     async def _check_account(self, user_data):
         """Settle a doubted sign-in (MQTT said "not authorised", or it was revoked).

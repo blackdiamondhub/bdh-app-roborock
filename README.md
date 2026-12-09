@@ -48,6 +48,10 @@ the Roborock account once in hub Settings. Design: issue #1.
 - `/data/roborock-cache.json` is a small, versioned, schema-checked JSON
   cache (no pickle) with no tokens, keys or ids. It is written atomically and
   discarded if corrupt.
+- `/data/roborock-map.bin` keeps the last map drawing (gzip, with only ids
+  beside it) so the page shows it at once after an idle stop. It is used only
+  for the same account, robot and map, written atomically, ignored if
+  unreadable, and deleted on sign-out, unlink or a robot change.
 - A log filter is installed before the library is first used. It redacts
   tokens, keys, device ids, emails and codes, including in tracebacks.
 - Sign-in codes are throttled across processes: 3 an hour, 8 a day, 5 tries

@@ -536,11 +536,14 @@
   }
   function connecting() {
     var sk = ''; for (var i = 0; i < 12; i++) sk += '<div class="rr-skel rr-skroom"></div>';
+    // The map saved at the last stop (#19) shows straight away; otherwise the skeleton.
+    var map = S.map && S.map.available ? mapCard()
+      : '<section class="rr-card rr-mapcard"><div class="rr-maphd"><span class="floor">Map</span></div><div class="rr-mapwrap"><div class="rr-skel rr-skmap"></div></div></section>';
     return '<div class="rr-pg rr-cleanpg"><section class="rr-card rr-strip"><div class="rr-status"><div class="rr-sico busy">' + IC.robot + '</div><div class="rr-sinfo"><div class="rr-stitle">Connecting to the robot…</div>' +
-      '<div class="rr-facts"><span class="f">Usually takes a few seconds.</span></div></div></div></section><div class="rr-row">' +
+      '<div class="rr-facts"><span class="f">Usually takes a few seconds.</span></div></div></div></section><div class="rr-row' + (mapDrawn() && land() ? ' land' : '') + '">' +
       '<section class="rr-card rr-core"><div class="rr-h"><h2>Choose rooms to clean</h2></div><div class="rr-rooms">' + sk +
       '</div><div class="rr-actbar"><button type="button" class="bdh-hold" data-bdh-hold disabled><span class="lbl">Connecting…</span><span class="sub"></span></button></div></section>' +
-      '<section class="rr-card rr-mapcard"><div class="rr-maphd"><span class="floor">Map</span></div><div class="rr-mapwrap"><div class="rr-skel rr-skmap"></div></div></section></div></div>';
+      map + '</div></div>';
   }
   function fullNote() {
     var h, link = '<a class="rr-btn pri" href="' + esc(URLS.settings) + '" data-bdh-nav="hub_settings_app" data-bdh-args=\'["roborock"]\'>';

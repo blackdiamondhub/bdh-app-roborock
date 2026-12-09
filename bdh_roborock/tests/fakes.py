@@ -392,9 +392,38 @@ def ready(conn):
     """Start ``conn`` and wait until status, mapping and map are in."""
     assert conn.ensure_started()
     wait_for(lambda: conn.status is not None and conn.mapping and conn.map_raw is not None
+             and not conn.map_snapshot().restored
              and (conn.binding is not None or not conn._channel or not conn._channel.is_local_connected),
              what="first status, binding and map")
     return conn
+
+
+def save_a_map(age=None, robot=None):
+    """Run a connection until it has fetched (and so saved) a drawing, then stop it like an
+    idle stop. ``age`` (seconds) back-dates the saved drawing."""
+    conn = ready(fake_connection(robot=robot))
+    wait_for(lambda: (store.data_dir() / store.MAP_FILE).exists(), what="the saved map")
+    conn.close()
+    if age is not None:
+        head, raw = store.read_map()
+        assert store.save_map(dict(head, at=time.time() - age), raw)
+    return store.read_map()
+
+
+def gated(conn):
+    """Hold ``conn``'s connect until the returned event is set (a robot that hasn't answered yet)."""
+    import threading
+
+    gate = threading.Event()
+    real = conn._factory
+
+    async def factory(*args):
+        while not gate.is_set():
+            await asyncio.sleep(0.02)
+        return await real(*args)
+
+    conn._factory = factory
+    return gate
 
 
 class StaticConnection(connection.Connection):
