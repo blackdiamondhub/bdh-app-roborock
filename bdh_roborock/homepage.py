@@ -26,16 +26,31 @@ SENT = "Sent"   # acknowledged by the robot; nothing watches for it taking effec
 NOT_CONFIRMED = "Not confirmed - check the robot"
 
 
+READY_FOR = 12 * 3600      # the tile says "Ready" / "Off the dock" from a status up to this old (#25)
+
+
+def _docked(status):
+    return (ui.on_dock(status) or status.get("state") in ui.DOCK_BUSY
+            or (status.get("dry_status") == 1 and not status.get("in_cleaning")))
+
+
 def status(mode=None):
+    """The tile, in priority order (#25): set-up, help, reach, running, blocked, last clean, ready."""
     if not connection.lan_granted():
-        return Status("Not ready", level=WARN)
+        return Status("Not set up", level=WARN)
     robot = store.home_data()
     if not robot or not store.account():
         return Status("Not set up", level=WARN)
     conn = connection.manager()
-    live = conn.status if conn.status_at is not None else None
-    cached = store.read_cache(store.duid_hash(robot["device"]["duid"])).get("status")
-    current = live or (cached if isinstance(cached, dict) else None)
+    now = time.time()
+    robot_hash = store.duid_hash(robot["device"]["duid"])
+    if conn.status_at is not None and isinstance(conn.status, dict):
+        current, at = conn.status, conn.status_at
+    else:
+        cache = store.read_cache(robot_hash)
+        current, at = cache.get("status"), cache.get("status_at")
+        current = current if isinstance(current, dict) else None
+        at = at if isinstance(at, (int, float)) and not isinstance(at, bool) else None
     if not current:
         return Status("Roborock", level=INFO)
     battery = current.get("battery")
@@ -51,17 +66,33 @@ def status(mode=None):
         return Status("Paused" + pct, level=ON, refresh=30)
     if state in ui.RETURNING:
         return Status("Going back to the dock", level=ON, refresh=30)
-    rows = dock.conditions(current)        # the cache keeps both dock fields: works while the app sleeps
-    if rows:
-        return Status(dock.tile_text(rows), level=WARN)
+    # The cache keeps both dock fields, so this works while the app sleeps, from a status of any age:
+    # a problem only clears when a person fixes it.
+    blocking = dock.blocking(current)
+    if blocking:
+        return Status("Not ready · " + dock.tile_text(blocking), level=WARN)
     from . import history
 
-    failure = history.peek(store.duid_hash(robot["device"]["duid"])).get("failure")
+    failure = history.peek(robot_hash).get("failure")
     if failure is not None and not failure.get("acked"):
         return Status("Last clean didn't finish", level=WARN)
-    if state in ui.CHARGING | ui.CHARGED:
-        return Status("Docked" + pct, level=INFO)
-    return Status("Ready" + pct, level=INFO)
+    docked = _docked(current)
+    if at is None or now - at > READY_FOR:
+        # Too old to vouch for: the last-known state with its time, never "Ready" and no battery.
+        when = ui.fmt_when(at, now) if at is not None else ""
+        word = "Docked" if docked else "Last seen off the dock"
+        return Status(f"{word} · checked {when}" if when else word, level=INFO)
+    if not docked:
+        return Status("Off the dock" + pct, level=INFO)
+    attention = dock.conditions(current)
+    if attention:
+        return Status("Ready · " + dock.tile_text(attention), level=WARN)
+    watcher = getattr(conn, "watcher", None)
+    starts = history.cloud_starts(watcher.sched if watcher is not None else history.load_sched(robot_hash))
+    at_next = history.cloud_run(starts, now, now + history.CHECK_DAYS * 86400)
+    if at_next is None:
+        return Status("Ready", level=INFO)
+    return Status("Ready · Next clean " + ui.fmt_next(at_next, now), level=INFO)
 
 
 def _current_status(conn, robot, now=None):

@@ -162,6 +162,33 @@ def fmt_time(ts):
     return moment.strftime("%I:%M %p").lstrip("0")
 
 
+def fmt_zone(ts):
+    """The hub zone's abbreviation at ``ts`` ("PST", "PDT"): push times carry it (#25)."""
+    if not ts:
+        return ""
+    from django.utils import timezone
+
+    return timezone.localtime(datetime.datetime.fromtimestamp(ts, datetime.UTC)).strftime("%Z")
+
+
+def fmt_next(at, now):
+    """A next clean: "2:00 AM" within 24 hours, else with its weekday ("Fri 2:00 AM")."""
+    if not at:
+        return ""
+    if at - now <= 86400:
+        return fmt_time(at)
+    from django.utils import timezone
+
+    return timezone.localtime(datetime.datetime.fromtimestamp(at, datetime.UTC)).strftime("%a ") + fmt_time(at)
+
+
+def next_clean(conn, now):
+    """The next enabled cloud Routine run within 8 days (epoch), or ``None``."""
+    from . import history
+
+    return history.cloud_run(cloud_schedule(conn), now, now + history.CHECK_DAYS * 86400)
+
+
 def fmt_day(ts):
     if not ts:
         return ""
@@ -520,6 +547,14 @@ def strip(status, link, conn, names, now, marker=None):
     def started():
         return fmt_time(job["started"]) if job else None
 
+    nxt = []
+
+    def ready_for():
+        # The next enabled Routine run (#25): the header's one echo of the readiness state.
+        if not nxt:
+            nxt.append(fmt_next(next_clean(conn, now), now))
+        return nxt[0]
+
     def room_progress():
         # The room it is in, or the next one it will clean: rooms done + 1.
         if not job or not job.get("segs"):
@@ -605,10 +640,12 @@ def strip(status, link, conn, names, now, marker=None):
         r.update(ui="charging", t="Charging", sub="Charging to finish the clean", tone="busy")
     elif state in CHARGING and battery is not None and battery < 100:
         r.update(ui="charging", t="Charging", tone="busy",
-                 sub="Charging, but the dock needs attention" if blocked else "Ready to clean")
+                 sub="Charging, but the dock needs attention" if blocked
+                 else f"Charging · ready for {ready_for()}" if ready_for() else "Ready to clean")
     elif state in CHARGING | CHARGED:
         r.update(ui="docked", t="Docked",
-                 sub="Charged, but the dock needs attention" if blocked else "Charged and ready")
+                 sub="Charged, but the dock needs attention" if blocked
+                 else f"Charged and ready for {ready_for()}" if ready_for() else "Charged and ready")
     elif in_cleaning:
         # A job is open but the robot isn't paused: it stopped. The server
         # only resumes a paused job (resuming a stopped one could start a

@@ -922,7 +922,7 @@ class Connection:
             self._map_owner = store.account_key(store.account_id(user_data), link, robot_hash)
             self._restore_map(robot_hash)
             self.watcher = history.Watcher(robot_hash, _Reader(self), self._clock, parse_lock=self._parse_lock,
-                                           rows=runs.Rows(robot_hash, link))
+                                           rows=runs.Rows(robot_hash, link), link=link)
             self.history_job = runs.Job(self._clock)
             self.started = self._clock()
             self._loop = asyncio.new_event_loop()
@@ -1195,6 +1195,15 @@ class Connection:
                     await self._connect(user_data)
                 except Exception as err:  # noqa: BLE001
                     self.last_error = type(err).__name__
+                if self._channel is None and self.watcher is not None and not self.closed:
+                    # No robot this poll: a due readiness check is logged as skipped and its wake
+                    # moves on (#25). Hub broker calls only; nothing more is asked of the robot.
+                    try:
+                        await self.watcher.offline_tick()
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as err:  # noqa: BLE001 - the watch never stops the poll
+                        _LOGGER.warning("Roborock readiness check failed: %s", type(err).__name__)
             if self._channel is not None:
                 await self.refresh_status()
                 now = self._clock()
