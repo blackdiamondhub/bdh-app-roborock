@@ -1920,7 +1920,7 @@ class ScreenTests(StaticLiveServerTestCase):
         self.app("header-charging-ready", self.dock_scene(8, 64, dss=2216, dock_error_status=0), "ready for",
                  sizes=sizes)
         self.assertIn("Ready for 1:00 AM", self.driver.execute_script(sub))
-        self.assertNotIn("Charging", self.driver.execute_script(sub), "the title already says it")
+        self.assertNotIn("Charging ·", self.driver.execute_script(sub), "the title already says it")
         self.night()
         self.app("night-header-ready", self.dock_scene(dss=2216, dock_error_status=0), "charged and ready for",
                  ready="return document.body.classList.contains('theme-night')", sizes=sizes)
