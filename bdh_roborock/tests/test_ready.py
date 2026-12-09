@@ -683,16 +683,16 @@ class TileTests(fakes.Base, SimpleTestCase):
     def test_every_state(self):
         hours = 3600
         cases = (
-            (clear(), 2, "Ready · Next clean 2:00 AM", homepage.INFO),
-            (clear(), 11 * hours, "Ready · Next clean 2:00 AM", homepage.INFO),
-            (clear(), 13 * hours, "Docked · checked 2:00 AM", homepage.INFO),
+            (clear(), 2, "Ready · Next clean 2:00\u00a0AM", homepage.INFO),
+            (clear(), 11 * hours, "Ready · Next clean 2:00\u00a0AM", homepage.INFO),
+            (clear(), 13 * hours, "Docked · checked 2:00\u00a0AM", homepage.INFO),
             (dict(DOCKED, dss=DUST), 2, "Ready · Check the dust bag", homepage.WARN),
             (dict(DOCKED, dss=DUST, dock_error_status=42), 2, "Ready · Dock needs 2 things", homepage.WARN),
             (blocked(dock_error_status=39), 2, "Not ready · 2 dock problems", homepage.WARN),
             (dict(DOCKED, dock_error_status=39), 2, "Not ready · Dirty-water tank full", homepage.WARN),
             (dict(DOCKED, dock_error_status=39), 3 * 86400, "Not ready · Dirty-water tank full", homepage.WARN),
             ({"state": 3, "battery": 80, "error_code": 0}, 2, "Off the dock · 80%", homepage.INFO),
-            ({"state": 3, "battery": 80, "error_code": 0}, 13 * hours, "Last seen off the dock · checked 2:00 AM",
+            ({"state": 3, "battery": 80, "error_code": 0}, 13 * hours, "Last seen off the dock · checked 2:00\u00a0AM",
              homepage.INFO),
             ({"state": 12, "error_code": 5, "charge_status": 1}, 2, "Needs help", homepage.WARN),
             ({"state": 101}, 2, "Can't reach the robot", homepage.WARN),
@@ -705,12 +705,12 @@ class TileTests(fakes.Base, SimpleTestCase):
 
     def test_the_next_clean_a_day_or_more_away_carries_its_day(self):
         history.save_sched(self.robot, {"at": 1, "starts": [st(2, 0, [4])]})      # Fridays
-        self.assertEqual(self.tile(clear()).text, "Ready · Next clean Fri 2:00 AM")
+        self.assertEqual(self.tile(clear()).text, "Ready · Next clean Fri 2:00\u00a0AM")
         history.save_sched(self.robot, {"at": 1, "starts": []})
         self.assertEqual(self.tile(clear()).text, "Ready")
         history.save_sched(self.robot, {"at": 1, "starts": [st(2, 0)]})
         ready.save(False, "auto", 1140)
-        self.assertEqual(self.tile(clear()).text, "Ready · Next clean 2:00 AM", "shown with the warning off")
+        self.assertEqual(self.tile(clear()).text, "Ready · Next clean 2:00\u00a0AM", "shown with the warning off")
 
     def test_last_clean_didnt_finish_comes_after_not_ready(self):
         state = history._empty(self.robot)
@@ -723,7 +723,7 @@ class TileTests(fakes.Base, SimpleTestCase):
         writer = fakes.StaticConnection(status=None)
         writer._set_status(clear(battery=100), "local")
         connection.set_manager(fakes.StaticConnection(status=None))
-        self.assertEqual(homepage.status().text, "Ready · Next clean 2:00 AM")
+        self.assertEqual(homepage.status().text, "Ready · Next clean 2:00\u00a0AM")
 
     def test_the_header(self):
         def sub(status):

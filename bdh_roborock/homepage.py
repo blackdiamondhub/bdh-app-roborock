@@ -29,6 +29,11 @@ NOT_CONFIRMED = "Not confirmed - check the robot"
 READY_FOR = 12 * 3600      # the tile says "Ready" / "Off the dock" from a status up to this old (#25)
 
 
+def _nb(text):
+    """Keep a time on one line: a narrow tile must never wrap "AM" or "PM" on its own."""
+    return text.replace(" AM", "\u00a0AM").replace(" PM", "\u00a0PM")
+
+
 def _docked(status):
     return (ui.on_dock(status) or status.get("state") in ui.DOCK_BUSY
             or (status.get("dry_status") == 1 and not status.get("in_cleaning")))
@@ -81,7 +86,7 @@ def status(mode=None):
         # Too old to vouch for: the last-known state with its time, never "Ready" and no battery.
         when = ui.fmt_when(at, now) if at is not None else ""
         word = "Docked" if docked else "Last seen off the dock"
-        return Status(f"{word} · checked {when}" if when else word, level=INFO)
+        return Status(_nb(f"{word} · checked {when}") if when else word, level=INFO)
     if not docked:
         return Status("Off the dock" + pct, level=INFO)
     attention = dock.conditions(current)
@@ -92,7 +97,7 @@ def status(mode=None):
     at_next = history.cloud_run(starts, now, now + history.CHECK_DAYS * 86400)
     if at_next is None:
         return Status("Ready", level=INFO)
-    return Status("Ready · Next clean " + ui.fmt_next(at_next, now), level=INFO)
+    return Status("Ready · Next clean " + _nb(ui.fmt_next(at_next, now)), level=INFO)
 
 
 def _current_status(conn, robot, now=None):
