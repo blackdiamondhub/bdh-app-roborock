@@ -135,7 +135,7 @@ class WatcherScheduleTests(WatcherBase, SimpleTestCase):
             self.sample(HEALTHY)
         self.assertEqual(self.cloud.reads, 1)
         self.assertEqual(self.watcher.state["times"], [120])
-        self.assertEqual(set(self.broker.wakes), {"pre:0200", "check:0200", "eve"})
+        self.assertEqual(set(self.broker.wakes), {"pre:0200", "check:0200", "ready"})
 
     def test_every_good_read_is_logged_even_when_nothing_changed(self):
         self.cloud.times = [st(2, 0)]
@@ -183,7 +183,7 @@ class WatcherScheduleTests(WatcherBase, SimpleTestCase):
         self.watcher.want_schedule(self.clock.now)
         self.sample(HEALTHY)
         self.assertEqual(self.cloud.reads, 2)
-        self.assertEqual(set(self.broker.wakes), {"pre:0300", "check:0300", "eve"}, "re-armed, the old keys cancelled")
+        self.assertEqual(set(self.broker.wakes), {"pre:0300", "check:0300", "ready"}, "re-armed, the old keys cancelled")
         self.assertEqual(history.load_sched(self.robot)["starts"], [st(3, 0, [0, 2, 4])])
 
     def test_a_failed_read_isnt_retried_until_the_next_trigger(self):

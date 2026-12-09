@@ -146,12 +146,19 @@ def blocking(status):
 
 
 def tile_text(rows):
-    """"Dirty-water tank full", or "2 dock problems · Dirty-water tank full" (count first: a cut keeps it)."""
+    """The tile's words after "Not ready · " or "Ready · " (#25).
+
+    Blocking rows: "Dirty-water tank full", or "2 dock problems" when several.
+    Attention-only rows: "Check the dust bag", or "Dock needs 2 things". A count
+    when there are several, so the tile never implies there's only one.
+    """
     if not rows:
         return None
     if len(rows) == 1:
         return rows[0]["name"]
-    return f"{len(rows)} dock problems · {rows[0]['name']}"
+    if any(r["blocking"] for r in rows):
+        return f"{len(rows)} dock problems"
+    return f"Dock needs {len(rows)} things"
 
 
 def _cap(text):
@@ -180,20 +187,33 @@ def refused_note(status):
 
 TITLE = "Robot won't clean tonight"
 PUSH_CLICK = "/?show=dock"
+ERROR_CLICK = "/"           # the robot's own error: the Clean tab, where the red note is
 
 
-def push_text(rows, when, robot_error=None):
-    """``(title, body)`` for the evening push. ``rows`` are blocking rows; ``robot_error`` the robot's
-    own short error name when it is in error on the dock. No room or Routine names, ever."""
+def title(day="Tonight's"):
+    """"Robot won't clean tonight / today / tomorrow / on Friday" from :func:`ui.day_word`."""
+    word = day[:-2] if day.endswith("'s") else day
+    if word in ("Tonight", "Today", "Tomorrow"):
+        return f"Robot won't clean {word.lower()}"
+    return f"Robot won't clean on {word}"
+
+
+def push_text(rows, when, robot_error=None, day="Tonight's"):
+    """``(title, body)`` for the readiness push. ``rows`` are blocking rows; ``robot_error`` the robot's
+    own short error name when it is in error on the dock; ``day`` the run's day word ("Today's").
+    ``when`` carries the zone ("11:00 AM PST"). No room or Routine names, ever."""
+    head = title(day)
+    clean = day[:1].lower() + day[1:] if day in ("Tonight's", "Today's", "Tomorrow's") else day
     if rows:
         if len(rows) == 1:
-            return TITLE, (f"{_cap(rows[0]['say'])}. {rows[0]['verb']} before {when} "
-                           "and tonight's clean will run.")
+            return head, (f"{_cap(rows[0]['say'])}. {rows[0]['verb']} before {when} "
+                          f"and {clean} clean will run.")
         if len(rows) == 2:
-            return TITLE, (f"{_cap(rows[0]['say'])} and {rows[1]['say']}. Sort them before {when} "
-                           "and tonight's clean will run.")
-        return TITLE, (f"The dock needs {len(rows)} things: {rows[0]['say']}, {rows[1]['say']}, "
-                       f"and {len(rows) - 2} more. Open the app to see them.")
+            return head, (f"{_cap(rows[0]['say'])} and {rows[1]['say']}. Sort them before {when} "
+                          f"and {clean} clean will run.")
+        return head, (f"The dock needs {len(rows)} things: {rows[0]['say']}, {rows[1]['say']}, "
+                      f"and {len(rows) - 2} more. Open the app to see them.")
     if robot_error is None:
-        return TITLE, f"It reports an error. Clear it before {when} and tonight's clean will run."
-    return TITLE, f"It reports \"{robot_error}\". Clear it before {when} and tonight's clean will run."
+        return head, f"It needs help. Fix it before {when} and {clean} clean will run."
+    name = robot_error[:1].lower() + robot_error[1:]
+    return head, f"It needs help: {name}. Fix it before {when} and {clean} clean will run."

@@ -22,7 +22,8 @@
      data-verify-url="{% url 'roborock_signin_verify' %}"
      data-choose-url="{% url 'roborock_signin_choose' %}"
      data-cancel-url="{% url 'roborock_signin_cancel' %}"
-     data-signout-url="{% url 'roborock_signout' %}">
+     data-signout-url="{% url 'roborock_signout' %}"
+     data-ready-url="{% url 'roborock_ready' %}">
   {% csrf_token %}
   <div id="rrs-body"></div>
 </div>

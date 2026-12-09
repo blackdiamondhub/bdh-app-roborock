@@ -18,4 +18,5 @@ urlpatterns = [
     path("settings/choose", views.signin_choose, name="roborock_signin_choose"),
     path("settings/cancel", views.signin_cancel, name="roborock_signin_cancel"),
     path("settings/signout", views.signout, name="roborock_signout"),
+    path("settings/ready", views.ready_save, name="roborock_ready"),
 ]

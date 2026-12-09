@@ -31,6 +31,18 @@
 .hst-btn.rrs-danger{background:rgba(185,28,28,.18);color:#ff9a9a;box-shadow:inset 0 0 0 2px rgba(255,154,154,.45)}
 .rr-toast{position:fixed;left:50%;bottom:32px;transform:translateX(-50%);z-index:1100;max-width:min(900px,calc(100% - 32px));background:#1f2937;color:#fff;border-radius:16px;padding:16px 24px;font-size:18px;box-shadow:0 14px 40px rgba(0,0,0,.5)}
 .rr-toast.success{background:#15803d}.rr-toast.warning{background:#b45309}.rr-toast.error{background:#b91c1c}
+/* Scheduled cleans (#25): a two-segment "When" control at 48 px, the time under the label. */
+.rrs-seg{display:flex;gap:4px;padding:4px;border-radius:14px;background:rgba(255,255,255,.05)}
+.rrs-seg button{min-height:48px;min-width:150px;padding:0 18px;border:2px solid transparent;border-radius:11px;background:transparent;color:var(--fg,#eef3fa);font:inherit;font-size:15px;font-weight:600;cursor:pointer;white-space:nowrap}
+.rrs-seg button.on{background:var(--acc,#3b82f6);color:#0d1420}
+.rrs-seg button:focus-visible{outline:2px solid var(--acc2,#7cc4ff);outline-offset:2px}
+.rrs-seg button:disabled{cursor:default;color:var(--mut,#a9b8cc)}
+/* Off: no fill, a dim outline on the choice still in force. */
+.rrs-when.off .rrs-seg button.on{background:transparent;color:var(--mut,#a9b8cc);border-color:rgba(255,255,255,.18)}
+.rrs-when.off .hst-in.time{opacity:.55}
+.rrs-at{padding-top:0}
+.rrs-foot{margin:0;padding:12px 22px 16px;font-size:13.5px;color:var(--mut,#a9b8cc);border-top:1px solid rgba(255,255,255,.05)}
+.rrs-ready > .hst-note + .rrs-foot{margin-top:16px}
 @media (max-width:760px){
   .hst-in.txt{width:100%}
   .hst-row .ctl{width:100%;flex-wrap:wrap}
@@ -39,4 +51,10 @@
   .hst-kv span:nth-child(even){margin-bottom:8px}
   .bdh-hold[data-hold-variant="compact"]{width:100%}
   .rr-toast{left:0;right:0;transform:none;max-width:none;border-radius:0;bottom:0}
+  /* The switch stays on the right of its label; segments and the time span the card. */
+  .rrs-sw{flex-wrap:nowrap;align-items:flex-start}
+  .hst-row.rrs-sw .ctl{width:auto}
+  .rrs-seg{width:100%}
+  .rrs-seg button{flex:1;min-width:0}
+  .rrs-at .hst-in.time{width:100%}
 }

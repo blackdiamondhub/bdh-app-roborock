@@ -162,6 +162,87 @@ def fmt_time(ts):
     return moment.strftime("%I:%M %p").lstrip("0")
 
 
+def fmt_zone(ts):
+    """The hub zone's abbreviation at ``ts`` ("PST", "PDT"): push times carry it (#25)."""
+    if not ts:
+        return ""
+    from django.utils import timezone
+
+    return timezone.localtime(datetime.datetime.fromtimestamp(ts, datetime.UTC)).strftime("%Z")
+
+
+def fmt_next(at, now):
+    """A next clean: "2:00 AM" within 24 hours, else with its weekday ("Fri 2:00 AM")."""
+    if not at:
+        return ""
+    if at - now <= 86400:
+        return fmt_time(at)
+    from django.utils import timezone
+
+    return timezone.localtime(datetime.datetime.fromtimestamp(at, datetime.UTC)).strftime("%a ") + fmt_time(at)
+
+
+def next_clean(conn, now):
+    """The next enabled cloud Routine run within 8 days (epoch), or ``None``."""
+    from . import history
+
+    return history.cloud_run(cloud_schedule(conn), now, now + history.CHECK_DAYS * 86400)
+
+
+def fmt_minutes(minutes):
+    """Hub-local minutes of the day as "7:00 PM"."""
+    return datetime.time(minutes // 60, minutes % 60).strftime("%I:%M %p").lstrip("0")
+
+
+def ready_kept(setting):
+    """What a refused save leaves in force, for the toast after "Not saved." (#25)."""
+    if not setting["warn"]:
+        return "Warnings are still off."
+    if setting["mode"] == "fixed":
+        return f"Still warning at {fmt_minutes(setting['at'])}."
+    return "Still warning 3 hours before each clean."
+
+
+LAST_RESULTS = {"clear": "all clear", "skipped": "skipped: robot unreachable", "missed": "missed: the app was asleep"}
+
+
+def last_check_text(last, now, routines=True):
+    """"Last check: Today, 8:00 AM · all clear · next clean 11:00 AM", or ``None`` before the first.
+
+    With no Routine switched on there is no next clean to name (#25).
+    """
+    if not isinstance(last, dict) or last.get("result") not in ("clear", "warned", "skipped", "missed"):
+        return None
+    at, run = last.get("at"), last.get("run")
+    if not isinstance(at, int) or isinstance(at, bool):
+        return None
+    from django.utils import timezone
+
+    def local(t):
+        return timezone.localtime(datetime.datetime.fromtimestamp(t, datetime.UTC))
+
+    days = (local(now).date() - local(at).date()).days
+    day = "Today" if days <= 0 else "Yesterday" if days == 1 else local(at).strftime("%a")
+    head = f"Last check: {day}, {fmt_time(at)}"
+    result = last["result"]
+    if result == "warned":
+        what, n = last.get("what") if isinstance(last.get("what"), str) else "", last.get("n")
+        if isinstance(n, int) and n > 1:
+            said = f"{n} dock problems"
+        elif what.startswith("dock:") and what[5:] in dock._WORDS:
+            said = dock._WORDS[what[5:]][0]
+        elif what.startswith("error:") and what[6:].isdigit() and int(what[6:]) in ERRORS:
+            said = ERRORS[int(what[6:])]
+        else:
+            said = "the robot needs help"
+        return f"{head} · warned: {said[:1].lower() + said[1:]}"
+    said = "not sent: quiet hours" if result == "missed" and last.get("what") == "quiet" else LAST_RESULTS[result]
+    text = f"{head} · {said}"
+    if result == "clear" and routines and isinstance(run, int) and run > now:
+        text += f" · next clean {fmt_next(run, now)}"
+    return text
+
+
 def fmt_day(ts):
     if not ts:
         return ""
@@ -520,6 +601,14 @@ def strip(status, link, conn, names, now, marker=None):
     def started():
         return fmt_time(job["started"]) if job else None
 
+    nxt = []
+
+    def ready_for():
+        # The next enabled Routine run (#25): the header's one echo of the readiness state.
+        if not nxt:
+            nxt.append(fmt_next(next_clean(conn, now), now))
+        return nxt[0]
+
     def room_progress():
         # The room it is in, or the next one it will clean: rooms done + 1.
         if not job or not job.get("segs"):
@@ -605,10 +694,12 @@ def strip(status, link, conn, names, now, marker=None):
         r.update(ui="charging", t="Charging", sub="Charging to finish the clean", tone="busy")
     elif state in CHARGING and battery is not None and battery < 100:
         r.update(ui="charging", t="Charging", tone="busy",
-                 sub="Charging, but the dock needs attention" if blocked else "Ready to clean")
+                 sub="Charging, but the dock needs attention" if blocked
+                 else f"Ready for {ready_for()}" if ready_for() else "Ready to clean")
     elif state in CHARGING | CHARGED:
         r.update(ui="docked", t="Docked",
-                 sub="Charged, but the dock needs attention" if blocked else "Charged and ready")
+                 sub="Charged, but the dock needs attention" if blocked
+                 else f"Charged and ready for {ready_for()}" if ready_for() else "Charged and ready")
     elif in_cleaning:
         # A job is open but the robot isn't paused: it stopped. The server
         # only resumes a paused job (resuming a stopped one could start a
