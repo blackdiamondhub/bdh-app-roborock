@@ -2074,6 +2074,7 @@ class SettingsScreenTests(ScreenTests):
         history.save_sched(robot, {"at": int(time.time()), "starts": []})
         d = self.ready_screens("settings-ready-none", sizes)
         self.assertIn("No Roborock Routines are switched on", d["text"])
+        self.assertNotIn("next clean", d["text"], "no Routine, no next clean")
         self.assertIsNone(d["warn"])
         # Night.
         history.save_sched(robot, {"at": int(time.time()), "starts": [nightly]})
@@ -2110,6 +2111,46 @@ class SettingsScreenTests(ScreenTests):
             if SHOTS:
                 self.driver.save_screenshot(str(pathlib.Path(SHOTS) / "settings-ready-refused-390.png"))
         self.until(lambda d: d.execute_script(self.READY)["warn"] is False, "the switch back off")
+
+    def test_quick_taps_the_last_one_wins(self):
+        """#25: saves go one at a time, so a slow first answer never undoes a later tap, on screen or on disk."""
+        from bdh_roborock import history, ready
+
+        self.login_admin()
+        fakes.seed_account()
+        history.save_sched(store.duid_hash(fakes.CANARY["duid"]), {
+            "at": int(time.time()), "starts": [{"tz": None, "h": 2, "m": 0, "days": list(range(7))}]})
+        connection.set_manager(scene())
+        real, calls = ready.save, []
+
+        def slow(*args, **kwargs):
+            calls.append(args)
+            if len(calls) == 1:
+                time.sleep(1.5)                     # the first answer comes back last
+            return real(*args, **kwargs)
+
+        self.size(390, 844)
+        self.driver.get(self.live_server_url + reverse("roborock_settings"))
+        self.until(lambda d: d.find_elements("css selector", ".rrs-seg"), "the card")
+        with patch.object(ready, "save", side_effect=slow):
+            self.tap('.rrs-seg [data-mode="fixed"]')
+            self.tap('.rrs-seg [data-mode="auto"]')
+            self.tap('.rrs-seg [data-mode="fixed"]')
+            self.tap(".rrs-sw .hst-tog")            # off
+            d = self.driver.execute_script(self.READY)
+            self.assertEqual((d["warn"], d["on"]), (False, ["fixed"]), "the last tap shows at once")
+            self.until(lambda d: len(calls) == 2, "the first save, then one for the latest taps")
+            self.until(lambda d: ready.load()["warn"] is False, "saved")
+            time.sleep(0.5)
+        self.assertEqual([c[:2] for c in calls], [(True, "fixed"), (False, "fixed")])
+        self.assertEqual({k: ready.load()[k] for k in ("warn", "mode")}, {"warn": False, "mode": "fixed"})
+        d = self.driver.execute_script(self.READY)
+        self.assertEqual((d["warn"], d["on"]), (False, ["fixed"]), "still the last tap once both answers are in")
+        self.driver.refresh()
+        self.until(lambda d: d.find_elements("css selector", ".rrs-seg"), "the card again")
+        d = self.driver.execute_script(self.READY)
+        self.assertEqual((d["warn"], d["on"]), (False, ["fixed"]), "and after a reload")
+        self.assertNoProblems()
 
     test_guest_screens = test_choosing_rooms = test_hold_sends_the_chosen_rooms = None
     test_unconfirmed_write_says_check_the_robot = None
