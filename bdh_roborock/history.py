@@ -1061,8 +1061,9 @@ class Watcher:
         if not rows:
             name = ui.ERRORS.get(status.get("error_code"))
         title, body = dock.push_text(rows, ui.fmt_time(run_at), robot_error=name)
-        ok, _ = await self._hub_ok(self.notify.phone, title, body, key=f"dock:{eve['night']}",
-                                   priority="default", click=dock.PUSH_CLICK)
+        # notify.phone answers True only when the hub took it; it never raises.
+        ok = bool(await self._hub(self.notify.phone, title, body, key=f"dock:{eve['night']}",
+                                  priority="default", click=dock.PUSH_CLICK))
         _LOGGER.info("Roborock: evening dock push %s (%d condition(s))", "sent" if ok else "not confirmed",
                      len(rows) or 1)
         try:

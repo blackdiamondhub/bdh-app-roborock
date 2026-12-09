@@ -582,7 +582,9 @@
   function dockCard() {
     var D = S.dock;
     if (!D || !D.items || !D.items.length) return '';
-    var h = '<section class="rr-card rr-dock" id="dock" role="status"><div class="rr-dhd">' + IC.warn + '<h2>Dock needs attention</h2></div><ul class="rr-dlist">';
+    // From an old sample: the same "not updated recently" clock as the header.
+    var stale = S.robot && S.robot.stale ? STALE : '';
+    var h = '<section class="rr-card rr-dock" id="dock" role="status"><div class="rr-dhd">' + IC.warn + '<h2>' + stale + 'Dock needs attention</h2></div><ul class="rr-dlist">';
     h += D.items.map(function (it) {
       return '<li><b>' + esc(it.name) + '</b><span class="sep" aria-hidden="true"> · </span><span class="act">' + esc(it.action) + '</span></li>';
     }).join('');
