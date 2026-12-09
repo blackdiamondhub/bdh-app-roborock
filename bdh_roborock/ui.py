@@ -83,7 +83,38 @@ def on_dock(status):
 
 
 DOCK_FOOTER_CLEARS = "This clears by itself once the dock sees it's fixed."
-DOCK_EVENING_FROM = 17      # a run from 5 PM to the next morning is "tonight's"
+DOCK_EVENING_FROM = 18      # a run from 6 PM to the next morning (history.MORNING_HOUR) is "tonight's"
+
+
+def day_word(at, now):
+    """"Tonight's", "Today's", "Tomorrow's" or the weekday ("Friday's") for a run at ``at``.
+
+    Named after the run's own time. "Tonight's" is the night now is in, or the
+    next one: 6 PM to 8 AM, the same nights the 8 PM push calls "tonight", so
+    the card and the push agree. A 1:00 AM run reads "Tonight's" from 8 AM the
+    day before until it runs.
+    """
+    from django.utils import timezone
+
+    from . import history
+
+    def local(t):
+        return timezone.localtime(datetime.datetime.fromtimestamp(t, datetime.UTC))
+
+    here, run = local(now), local(at)
+    # The night now is in (or the next one): 18:00 on ``eve`` to 08:00 the day after.
+    eve = here.date() - datetime.timedelta(days=1) if here.hour < history.MORNING_HOUR else here.date()
+    start = datetime.datetime.combine(eve, datetime.time(DOCK_EVENING_FROM), here.tzinfo)
+    end = datetime.datetime.combine(eve + datetime.timedelta(days=1), datetime.time(history.MORNING_HOUR),
+                                    here.tzinfo)
+    if at - now <= 86400 and start.timestamp() <= at < end.timestamp():
+        return "Tonight's"
+    days = (run.date() - here.date()).days
+    if days == 0:
+        return "Today's"
+    if days == 1:
+        return "Tomorrow's"
+    return run.strftime("%A") + "'s"
 
 
 def dock_card(status, starts, now):
@@ -101,21 +132,7 @@ def dock_card(status, starts, now):
     footer = DOCK_FOOTER_CLEARS
     at = history.cloud_run(starts, now, now + 86400) if blocking else None
     if at is not None:
-        from django.utils import timezone
-
-        def local(t):
-            return timezone.localtime(datetime.datetime.fromtimestamp(t, datetime.UTC))
-
-        here = local(now)
-        morning = here.replace(hour=history.MORNING_HOUR, minute=0, second=0, microsecond=0)
-        if morning.timestamp() <= now:
-            morning = (here + datetime.timedelta(days=1)).replace(
-                hour=history.MORNING_HOUR, minute=0, second=0, microsecond=0)
-        hour = local(at).hour
-        night = hour >= DOCK_EVENING_FROM or hour < history.MORNING_HOUR
-        when = ("Tonight's" if night and at <= morning.timestamp()
-                else "Today's" if local(at).date() == here.date() else "Tomorrow's")
-        footer = f"{when} clean at {fmt_time(at)} won't start until this is fixed."
+        footer = f"{day_word(at, now)} clean at {fmt_time(at)} won't start until this is fixed."
     return {"items": [{"name": r["name"], "action": r["action"], "blocking": r["blocking"]} for r in rows],
             "blocking": blocking, "footer": footer, "timed": at is not None}
 

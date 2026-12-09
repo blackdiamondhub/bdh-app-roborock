@@ -1730,6 +1730,8 @@ class ScreenTests(StaticLiveServerTestCase):
                 sub: (document.querySelector('.rr-strip') || {}).textContent || '',
                 indent: Math.max(0, ...[...c.querySelectorAll('.rr-dlist li')].map(li =>
                     li.querySelector('b').getBoundingClientRect().left - li.parentNode.getBoundingClientRect().left)),
+                scrolled: Math.max(scrollY, ...[...document.querySelectorAll('.rr-pg')].map(p => p.scrollTop)),
+                head: (document.querySelector('.rr-strip') || c).getBoundingClientRect().bottom,
                 top: r.top, bottom: r.bottom, right: r.right, width: innerWidth, height: innerHeight};"""
 
     def dock_scene(self, state=100, battery=100, **extra):
@@ -1745,27 +1747,31 @@ class ScreenTests(StaticLiveServerTestCase):
         card = "return !!document.getElementById('dock')"
         sizes = self.WALL_OVERLAY_PHONE
         self.app("dock-1", self.dock_scene(dss=2216, dock_error_status=39), "dock needs attention",
-                 ready=card, scroll="#dock", sizes=sizes)
+                 ready=card, sizes=sizes)
         d = self.driver.execute_script(self.DOCK)
         self.assertEqual(d["rows"], ["Dirty-water tank full"])
         self.assertIn("clean at 1:00 AM won't start until this is fixed.", d["foot"])
         self.assertIn("Charged, but the dock needs attention", d["sub"])
         self.assertEqual(d["buttons"], 0, "nothing to press on the card")
         self.assertTrue(d["dot"] and d["amber"], "the Clean tab's dot is amber")
-        self.app("dock-2", self.dock_scene(dss=2196), "dock needs attention", ready=card, scroll="#dock", sizes=sizes)
+        self.app("dock-2", self.dock_scene(dss=2196), "dock needs attention", ready=card, sizes=sizes)
         d = self.driver.execute_script(self.DOCK)
         self.assertEqual(d["rows"], ["Check the dirty-water tank", "Check the clean-water tank"])
         self.assertLessEqual(d["indent"], 1, "rows start at the card's left edge on the phone")
+        # A normal open isn't scrolled (only ?show=dock scrolls): the header, then the card right under it.
+        self.assertEqual(d["scrolled"], 0, "the page opens at the top")
+        self.assertGreaterEqual(d["top"], d["head"])
+        self.assertLess(d["top"] - d["head"], 40, "the card sits directly under the header")
         # Three rows, one attention-only (a long card on the phone).
         bag = (2196 & ~(0b11 << 6)) | (1 << 6)
         self.app("dock-3", self.dock_scene(8, 64, dss=bag, dock_error_status=39), "dock needs attention",
-                 ready=card, scroll="#dock", sizes=sizes)
+                 ready=card, sizes=sizes)
         self.assertEqual(self.driver.execute_script(self.DOCK)["rows"],
                          ["Dirty-water tank full", "Check the clean-water tank", "Check the dust bag"])
         self.assertIn("Charging, but the dock needs attention", self.driver.execute_script(self.DOCK)["sub"])
         # Attention-only: the footer says it clears by itself, the header stays "ready".
         self.app("dock-attention", self.dock_scene(dss=(2216 & ~(0b11 << 6)) | (1 << 6)), "dock needs attention",
-                 ready=card, scroll="#dock", sizes=sizes)
+                 ready=card, sizes=sizes)
         d = self.driver.execute_script(self.DOCK)
         self.assertEqual(d["foot"], ui.DOCK_FOOTER_CLEARS)
         self.assertIn("Charged and ready", d["sub"])
@@ -1788,7 +1794,7 @@ class ScreenTests(StaticLiveServerTestCase):
         # Night.
         self.night()
         dark = "return document.body.classList.contains('theme-night') && !!document.getElementById('dock')"
-        self.app("night-dock-2", self.dock_scene(dss=2196), "dock needs attention", ready=dark, scroll="#dock",
+        self.app("night-dock-2", self.dock_scene(dss=2196), "dock needs attention", ready=dark,
                  sizes=sizes)
         self.app("night-dock-error", self.dock_scene(12, 90, error_code=5, charge_status=1, dss=2196), "needs help",
                  ready=dark, sizes=sizes)

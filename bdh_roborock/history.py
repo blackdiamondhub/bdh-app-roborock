@@ -881,12 +881,17 @@ class Watcher:
             _LOGGER.info("Roborock: routine list unavailable (%s); keeping the %s schedule",
                          type(err).__name__, "routine" if self.sched else "learned")
             return
+        before = cloud_starts(self.sched)
         self.sched = {"at": int(now), "starts": starts}
         try:
             save_sched(self.robot, self.sched)
         except (OSError, ValueError) as err:
             _LOGGER.warning("Roborock: couldn't save the routine schedule: %s", type(err).__name__)
         self._apply_times(now)
+        if cloud_starts(self.sched) != before:
+            # The 8 PM wake follows the Routine list alone (#23): re-arm or cancel it now,
+            # even when the merged starts didn't change (a Routine at a learned time).
+            self.reconciled_at = None
         self._save()
         # Every good read says so, changed or not: counts and wake keys only, never Routine names.
         _LOGGER.info("Roborock: routine list read: %d start(s); wakes %s", len(starts),

@@ -131,6 +131,13 @@ class DecodeTests(SimpleTestCase):
         self.assertEqual(dock.refused_note({"dss": BLOCKED}), "The dock needs 2 things; they're on the screen.")
 
     def test_push_copy(self):
+        tanks = dock.conditions({"dock_error_status": 44})
+        self.assertEqual([(r["name"], r["action"], r["blocking"]) for r in tanks], [(
+            "Check the water tanks", "Push both water tanks in until they click, and make sure their lids are shut.",
+            True)])
+        self.assertEqual(dock.push_text(dock.blocking({"dock_error_status": 44}), "1:00 AM")[1],
+                         "A water tank isn't fitted or its lid is open. Check the tanks before 1:00 AM "
+                         "and tonight's clean will run.")
         one = dock.blocking({"dock_error_status": 39})
         self.assertEqual(dock.push_text(one, "1:00 AM"), (
             "Robot won't clean tonight",
@@ -167,6 +174,29 @@ class CardTests(SimpleTestCase):
                          "Today's clean at 2:00 PM won't start until this is fixed.")
         self.assertEqual(self.footer(at(*wed, 15), [st(9, 0)]),
                          "Tomorrow's clean at 9:00 AM won't start until this is fixed.")
+
+    def test_a_1_am_run_seen_at_10_am_is_tonights(self):
+        self.assertEqual(self.footer(at(2026, 12, 9, 10), [st(1, 0)]),
+                         "Tonight's clean at 1:00 AM won't start until this is fixed.")
+
+    def test_the_day_word_follows_the_runs_own_time(self):
+        wed = (2026, 12, 9)
+        word = ui.day_word
+        self.assertEqual(word(at(2026, 12, 10, 1), at(*wed, 8)), "Tonight's", "8 AM: the coming night")
+        self.assertEqual(word(at(*wed, 18), at(*wed, 10)), "Tonight's", "6 PM is tonight")
+        self.assertEqual(word(at(*wed, 17, 59), at(*wed, 10)), "Today's")
+        # The same nights the 8 PM push calls "tonight": up to 8 AM.
+        self.assertEqual(word(at(2026, 12, 10, 7, 30), at(*wed, 20)), "Tonight's")
+        self.assertEqual(word(at(2026, 12, 10, 8), at(*wed, 20)), "Tomorrow's")
+        # At 8 PM a run tomorrow evening is tomorrow's, not tonight's (it's under 24 h away).
+        self.assertEqual(word(at(2026, 12, 10, 19), at(*wed, 20)), "Tomorrow's")
+        # In the small hours: this morning's run is still tonight's; the next night's is tomorrow's.
+        self.assertEqual(word(at(*wed, 1), at(*wed, 0, 30)), "Tonight's")
+        self.assertEqual(word(at(2026, 12, 10, 1), at(*wed, 2, 48)), "Tomorrow's")
+        # Further out: the weekday.
+        self.assertEqual(word(at(2026, 12, 11, 1), at(*wed, 10)), "Friday's")
+        # DST: the night the clocks go back still ends at 8 AM local.
+        self.assertEqual(word(at(2026, 11, 1, 7, 30), at(2026, 10, 31, 20)), "Tonight's")
 
     def test_clears_by_itself_without_a_timed_run(self):
         now = at(2026, 12, 9, 15)
@@ -544,6 +574,57 @@ class EveningTests(WatcherBase, SimpleTestCase):
         self.sample(clear())
         self.assertNotIn("eve", self.broker.wakes)
         self.assertNotIn("eve", self.watcher.state["wakes"])
+
+    def learned_timer(self, day, h=1):
+        """The robot's own timer ran at ``h``:00 on the three days before ``day``: a learned start."""
+        self.watcher.state["runs"] = {
+            str(at(*(day - datetime.timedelta(days=n)).timetuple()[:3], h)): 3 for n in (1, 2, 3)}
+        self.watcher._apply_times(self.clock.now)
+
+    def read_routines(self, times):
+        """A page opens and the Routine list is read now (no hour passes for the hourly reconcile)."""
+        self.cloud.times = times
+        self.watcher.sched_due = True
+        return self.sample(clear(), step=60)
+
+    def test_a_routine_at_a_learned_time_arms_the_evening_wake_at_once(self):
+        mon = ahead(0)
+        self.start(at(mon.year, mon.month, mon.day, 12), [])
+        self.sample(clear())
+        self.learned_timer(mon)
+        self.sample(clear())
+        merged = list(self.watcher.starts)
+        self.assertEqual(len(merged), 1)
+        self.assertNotIn("eve", self.broker.wakes, "learned times never arm it")
+        # A 1:00 AM Routine is enabled at the learned time: the merged starts don't change...
+        now = self.read_routines([st(1, 0)])
+        self.assertEqual(self.watcher.starts, merged)
+        # ...but the 8 PM wake is armed now, not at the next hourly reconcile.
+        self.assertIn("eve", self.broker.wakes)
+        self.assertEqual(self.watcher.state["wakes"][0], "eve")
+        self.assertEqual(self.watcher.reconciled_at, now)
+
+    def test_a_routine_removed_at_a_learned_time_cancels_the_evening_wake_at_once(self):
+        mon = ahead(0)
+        self.start(at(mon.year, mon.month, mon.day, 12), [st(1, 0)])
+        self.sample(clear())
+        self.learned_timer(mon)
+        self.sample(clear())
+        merged = list(self.watcher.starts)
+        self.assertIn("eve", self.broker.wakes)
+        now = self.read_routines([])
+        self.assertEqual(self.watcher.starts, merged, "the learned timer still covers 1:00 AM")
+        self.assertNotIn("eve", self.broker.wakes)
+        self.assertNotIn("eve", self.watcher.state["wakes"])
+        self.assertEqual(self.watcher.reconciled_at, now)
+
+    def test_an_unchanged_routine_list_doesnt_reconcile_again(self):
+        mon = ahead(0)
+        self.start(at(mon.year, mon.month, mon.day, 12), [st(1, 0)])
+        self.sample(clear())
+        done = self.watcher.reconciled_at
+        self.read_routines([st(1, 0)])
+        self.assertEqual(self.watcher.reconciled_at, done)
 
     def test_a_failed_arm_keeps_the_key_and_retries(self):
         from bdh_sdk import lifecycle
