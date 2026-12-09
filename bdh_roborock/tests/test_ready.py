@@ -475,6 +475,17 @@ class CheckTests(WatcherBase, SimpleTestCase):
         self.at_check(at(*WED, 19, 30))
         self.assertEqual(len(self.ready_pushes()), 1)
 
+    def test_a_backdated_time_still_arms_the_next_check(self):
+        day = ahead()
+        nxt = day + datetime.timedelta(days=1)
+        ready.save(True, "fixed", 19 * 60, now=at(day.year, day.month, day.day, 19, 10))
+        self.start(at(day.year, day.month, day.day, 19, 10))
+        self.sample(blocked())
+        self.assertEqual(self.ready_pushes(), [])
+        self.assertEqual(self.broker.wakes["ready"]["at"].timestamp(), at(nxt.year, nxt.month, nxt.day, 19),
+                         "tomorrow's 7:00 PM check")
+        self.assertEqual(self.watcher.state["wakes"][0], "ready")
+
     def test_saving_the_same_setting_again_keeps_a_due_check(self):
         ready.save(True, "fixed", 19 * 60, now=at(*WED, 0))
         ready.save(True, "fixed", 19 * 60, now=at(*WED, 19, 5))
@@ -505,8 +516,23 @@ class CheckTests(WatcherBase, SimpleTestCase):
 
     def test_automatic_late_but_before_9_pm_still_pushes(self):
         self.start(at(*WED, 20, 59), [st(23, 45)])
-        self.sample(blocked())
+        self.sample(blocked(), step=59)                  # 8:59:59 PM
         self.assertEqual(len(self.ready_pushes()), 1)
+
+    def test_automatic_at_9_pm_sharp_is_quiet(self):
+        self.start(at(*WED, 21) - 30, [st(23, 45)])
+        self.sample(blocked())                           # 9:00:00 PM
+        self.assertEqual(self.ready_pushes(), [])
+        self.assertEqual(self.checks()["last"]["what"], "quiet")
+
+    def test_a_quiet_miss_keeps_the_next_check_armed(self):
+        day = ahead()
+        nxt = day + datetime.timedelta(days=1)
+        self.start(at(day.year, day.month, day.day, 21, 5), [st(23, 45)])
+        self.sample(blocked())
+        self.assertEqual(self.ready_pushes(), [])
+        self.assertEqual(self.broker.wakes["ready"]["at"].timestamp(), at(nxt.year, nxt.month, nxt.day, 20, 45))
+        self.assertEqual(self.watcher.state["wakes"][0], "ready")
 
     def test_a_clear_check_in_quiet_hours_is_still_clear(self):
         self.start(at(*WED, 21, 5), [st(23, 45)])
