@@ -1904,6 +1904,22 @@ class ScreenTests(StaticLiveServerTestCase):
             self.driver.find_element("css selector", tile).screenshot(str(pathlib.Path(SHOTS) / "night-tile-not-ready-2.png"))
 
 
+    def test_ready_header(self):
+        """#25: the header's one echo of readiness, the next clean's time, charged and charging, day and night."""
+        fakes.seed_account()
+        sub = "return (document.querySelector('.rr-strip') || {}).innerText || ''"
+        sizes = self.WALL_OVERLAY_PHONE
+        self.app("header-ready", self.dock_scene(dss=2216, dock_error_status=0), "charged and ready for", sizes=sizes)
+        self.assertIn("Charged and ready for 1:00 AM", self.driver.execute_script(sub))
+        self.app("header-charging-ready", self.dock_scene(8, 64, dss=2216, dock_error_status=0), "ready for",
+                 sizes=sizes)
+        self.assertIn("Charging · ready for 1:00 AM", self.driver.execute_script(sub))
+        self.night()
+        self.app("night-header-ready", self.dock_scene(dss=2216, dock_error_status=0), "charged and ready for",
+                 ready="return document.body.classList.contains('theme-night')", sizes=sizes)
+        self.assertNoProblems()
+
+
 @tag("selenium")
 class NotReadyScreenTests(ScreenTests):
     lan = False
@@ -1947,7 +1963,7 @@ class NotReadyScreenTests(ScreenTests):
     test_a_new_error_drawing_on_its_way_never_marks_the_old_one_stuck_here = None
     test_history_screens = test_history_link_on_the_last_clean_card_opens_that_run = None
     test_dock_screens = test_dock_card_fits_every_width_and_clears_by_itself = None
-    test_show_dock_brings_the_card_into_view = test_hub_tile = None
+    test_show_dock_brings_the_card_into_view = test_hub_tile = test_ready_header = None
 
 
 @tag("selenium")
@@ -1998,6 +2014,96 @@ class SettingsScreenTests(ScreenTests):
         self.tap(".bdh-sheet-btns button:last-child")       # Sign out
         self.until(lambda d: store.user_data() is None, "signed out")
 
+    READY = """const c = document.querySelector('.rrs-ready'); if (!c) return null;
+        const sw = c.querySelector('#rrs-warn'), seg = c.querySelector('.rrs-seg');
+        const swr = sw && sw.closest('.hst-tog').getBoundingClientRect(), lr = c.querySelector('.rrs-sw .lbl');
+        return {text: c.innerText, warn: sw ? sw.checked : null,
+                on: [...c.querySelectorAll('.rrs-seg button.on')].map(b => b.dataset.mode),
+                disabled: [...c.querySelectorAll('.rrs-seg button')].map(b => b.disabled),
+                time: (c.querySelector('#rrs-at') || {}).value || null,
+                switchRight: swr ? swr.right : 0, switchTop: swr ? swr.top : 0,
+                labelTop: lr ? lr.getBoundingClientRect().top : 0, cardRight: c.getBoundingClientRect().right,
+                segH: seg ? Math.min(...[...seg.querySelectorAll('button')].map(b => b.getBoundingClientRect().height)) : 0};"""
+
+    def ready_screens(self, name, sizes):
+        card = "return !!document.querySelector('.rrs-ready')"
+        self.screens(name, reverse("roborock_settings"), "#rrs", "scheduled cleans", ready=card, sizes=sizes,
+                     after=lambda w: self.driver.execute_script(
+                         "document.querySelector('.rrs-ready').scrollIntoView({block: 'start'})"))
+        return self.driver.execute_script(self.READY)
+
+    def test_scheduled_cleans_card(self):
+        """#25: the setting's four looks at the wall, the voice pop-up and phone widths, and it saves."""
+        from bdh_roborock import history, ready
+
+        self.login_admin()
+        fakes.seed_account()
+        robot = store.duid_hash(fakes.CANARY["duid"])
+        nightly = {"tz": None, "h": 2, "m": 0, "days": list(range(7))}
+        history.save_sched(robot, {"at": int(time.time()), "starts": [nightly]})
+        now = int(time.time())
+        history.save_checks(dict(history._empty_checks(robot, history.link_hash(store.account().get("link"))),
+                                 last={"at": now - 60, "run": now + 6 * 3600, "result": "clear", "n": 0,
+                                       "what": None}))
+        connection.set_manager(scene())
+        sizes = ((1920, 1080), (1098, 618), (390, 844))
+        d = self.ready_screens("settings-ready-auto", sizes)
+        self.assertTrue(d["warn"])
+        self.assertEqual(d["on"], ["auto"])
+        self.assertIn("3 hours before each clean", d["text"])
+        self.assertIn("Last check: Today", d["text"])
+        self.assertIn("all clear", d["text"])
+        self.assertGreaterEqual(d["segH"], 47.5)
+        self.assertGreater(d["switchRight"], d["cardRight"] - 60, "the switch sits on the right at 390 too")
+        ready.save(True, "fixed", 19 * 60 + 30)
+        d = self.ready_screens("settings-ready-fixed", sizes)
+        self.assertEqual((d["on"], d["time"]), (["fixed"], "19:30"))
+        self.assertIn("Once a day at this time", d["text"])
+        ready.save(False, "fixed", 19 * 60 + 30)
+        d = self.ready_screens("settings-ready-off", sizes)
+        self.assertFalse(d["warn"])
+        self.assertEqual(d["disabled"], [True, True])
+        self.assertIn("Turn on the warning to choose when.", d["text"])
+        history.save_sched(robot, {"at": int(time.time()), "starts": []})
+        d = self.ready_screens("settings-ready-none", sizes)
+        self.assertIn("No Roborock Routines are switched on", d["text"])
+        self.assertIsNone(d["warn"])
+        # Night.
+        history.save_sched(robot, {"at": int(time.time()), "starts": [nightly]})
+        ready.save(True, "auto", 19 * 60 + 30)
+        self.night()
+        self.ready_screens("night-settings-ready-auto", sizes)
+        self.assertNoProblems()
+
+    def test_scheduled_cleans_saves(self):
+        from bdh_roborock import history, ready
+
+        self.login_admin()
+        fakes.seed_account()
+        history.save_sched(store.duid_hash(fakes.CANARY["duid"]), {
+            "at": int(time.time()), "starts": [{"tz": None, "h": 2, "m": 0, "days": list(range(7))}]})
+        connection.set_manager(scene())
+        self.size(390, 844)
+        self.driver.get(self.live_server_url + reverse("roborock_settings"))
+        self.until(lambda d: d.find_elements("css selector", ".rrs-seg"), "the card")
+        self.tap('.rrs-seg [data-mode="fixed"]')
+        self.until(lambda d: ready.load()["mode"] == "fixed", "fixed saved")
+        self.until(lambda d: d.find_elements("css selector", "#rrs-at"), "the time")
+        self.driver.execute_script("const i = document.getElementById('rrs-at'); i.value = '06:45';"
+                                   "i.dispatchEvent(new Event('change'))")
+        self.until(lambda d: ready.load()["at"] == 6 * 60 + 45, "the time saved")
+        self.tap(".rrs-sw .hst-tog")
+        self.until(lambda d: ready.load()["warn"] is False, "off saved")
+        self.until(lambda d: all(d.execute_script(self.READY)["disabled"]), "the choice dims")
+        # A refused save puts the switch back and says what is kept.
+        with patch.object(ready, "save", side_effect=OSError("disk full")):
+            self.tap(".rrs-sw .hst-tog")
+            self.until(lambda d: "Not saved. Warnings are still off." in d.find_element("tag name", "body").text,
+                       "the toast")
+            if SHOTS:
+                self.driver.save_screenshot(str(pathlib.Path(SHOTS) / "settings-ready-refused-390.png"))
+        self.until(lambda d: d.execute_script(self.READY)["warn"] is False, "the switch back off")
+
     test_guest_screens = test_choosing_rooms = test_hold_sends_the_chosen_rooms = None
     test_unconfirmed_write_says_check_the_robot = None
     test_night_screens = test_docked_robot_is_drawn_on_the_dock = test_hold_results = None
@@ -2025,4 +2131,4 @@ class SettingsScreenTests(ScreenTests):
     test_a_new_error_drawing_on_its_way_never_marks_the_old_one_stuck_here = None
     test_history_screens = test_history_link_on_the_last_clean_card_opens_that_run = None
     test_dock_screens = test_dock_card_fits_every_width_and_clears_by_itself = None
-    test_show_dock_brings_the_card_into_view = test_hub_tile = None
+    test_show_dock_brings_the_card_into_view = test_hub_tile = test_ready_header = None
