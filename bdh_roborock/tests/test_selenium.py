@@ -1888,8 +1888,10 @@ class ScreenTests(StaticLiveServerTestCase):
             cache.clear()                           # the hub keeps each tile's line for a minute
             self.size(1920, 1080)
             self.driver.get(self.live_server_url + "/")
-            self.until(lambda d, w=text: w in " ".join(e.text for e in d.find_elements("css selector", tile)),
-                       f"{text!r} on the hub tile")
+            # textContent, not .text: WebDriver folds the no-break space that keeps "1:00 AM" on one line.
+            self.until(lambda d, w=text: w in d.execute_script(
+                "return Array.from(document.querySelectorAll(arguments[0])).map(e => e.textContent).join(' ')", tile),
+                f"{text!r} on the hub tile")
             time.sleep(0.4)
             if SHOTS:
                 pathlib.Path(SHOTS).mkdir(parents=True, exist_ok=True)
