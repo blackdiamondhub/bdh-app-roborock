@@ -520,11 +520,13 @@
     }
     var stale = S.map.stale || r.stale, un = unmatched();
     var areas = !un && drawnMap.rooms.some(function (room) { return room.kind === 'area'; });
-    var mk = r.marker, legendRobot = mk && drawnMap.robot
+    var mk = r.marker, robotDrawn = r.docked && drawnMap.dock ? drawnMap.dock : drawnMap.robot;
+    var legendRobot = mk && drawnMap.robot
       ? (markerNow()
         ? '<span class="lg-stuck"><svg viewBox="0 0 20 20"><circle cx="10" cy="10" r="8.5" fill="#dc2626" stroke="#fff" stroke-width="2"/></svg>' + (mk.stuck === false ? 'Stopped here' : 'Stuck here') + '</span>'
         : '<span class="lg-last"><svg viewBox="0 0 20 20"><circle cx="10" cy="10" r="7.5" fill="none" stroke="#dc2626" stroke-width="3"/></svg>Last known position</span>')
-      : '<span><svg viewBox="0 0 20 20"><circle cx="10" cy="10" r="7" fill="#fff" stroke="#0B0D10" stroke-width="1.5"/></svg>Robot</span>';
+      // A saved drawing (#19) carries no robot until a live status puts it on the dock.
+      : robotDrawn ? '<span><svg viewBox="0 0 20 20"><circle cx="10" cy="10" r="7" fill="#fff" stroke="#0B0D10" stroke-width="1.5"/></svg>Robot</span>' : '';
     h += (un ? '<div class="rr-note small rr-mapnote">' + IC.info + '<div>This map doesn\'t match the robot\'s rooms right now, so it can\'t be tapped. Choose rooms from the list.</div></div>' : '') +
       '<div class="rr-mapwrap">' + mapSvg() +
       (stale ? '<div class="rr-mapstale">' + IC.clock + 'Map from ' + esc(S.map.at) + (r.unreach || S.reauth ? ' · Not updating' : '') + '</div>' : '') + '</div>' +

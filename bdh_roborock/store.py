@@ -16,6 +16,7 @@ Two places, never mixed:
 
 import hashlib
 import json
+import math
 import os
 import tempfile
 import threading
@@ -303,27 +304,45 @@ MAP_FILE = "roborock-map.bin"
 MAP_VERSION = 1
 MAX_MAP_FILE = 1024 * 1024          # compressed, on disk
 MAX_MAP_RAW = 8 * 1024 * 1024       # decompressed (header + drawing)
-_HEADER_KEYS = {"v", "acct", "robot", "map_id", "index", "at", "made", "bind", "mapping"}
+_HEADER_KEYS = {"v", "acct", "robot", "map_id", "index", "at", "made", "mapping"}
+MAP_SKEW = 300                      # seconds a saved "at" may be ahead of this clock
+_EARLIEST = 1_500_000_000           # 2017: no drawing (or map) is older than that
 
 
-def account_key(link, robot):
-    """Which account link and robot a saved drawing belongs to (a hash, never the values)."""
-    return hashlib.sha256(f"bdh-roborock-map:{link}:{robot}".encode()).hexdigest()[:20]
+def account_id(user_data):
+    """The Roborock account a sign-in belongs to (its user id), or ``None``."""
+    if not isinstance(user_data, dict):
+        return None
+    value = user_data.get("rruid") or user_data.get("uid")
+    return str(value) if value not in (None, "") else None
+
+
+def account_key(account, link, robot):
+    """Which Roborock account, History link and robot a saved drawing belongs to (a hash,
+    never the values). ``None`` when any of them is unknown: nothing is saved or shown."""
+    if not (account and link and robot):
+        return None
+    return hashlib.sha256(f"bdh-roborock-map:{account}:{link}:{robot}".encode()).hexdigest()[:20]
 
 
 def _int(value):
     return isinstance(value, int) and not isinstance(value, bool)
 
 
-def _map_header_ok(head):
+def _time_ok(value, now):
+    return (isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+            and _EARLIEST <= value <= now + MAP_SKEW)
+
+
+def _map_header_ok(head, now=None):
+    now = time.time() if now is None else now
     if not isinstance(head, dict) or set(head) != _HEADER_KEYS or head["v"] != MAP_VERSION:
         return False
-    if not all(isinstance(head[k], str) for k in ("acct", "robot", "map_id")):
+    if not all(isinstance(head[k], str) and 0 < len(head[k]) <= 64 for k in ("acct", "robot", "map_id")):
         return False
-    if not (_int(head["index"]) and _int(head["made"]) and isinstance(head["at"], (int, float))
-            and not isinstance(head["at"], bool)):
+    if not (_int(head["index"]) and 0 <= head["index"] < 256):
         return False
-    if head["bind"] is not None and not (isinstance(head["bind"], str) and len(head["bind"]) <= 64):
+    if not (_int(head["made"]) and _time_ok(head["made"], now) and _time_ok(head["at"], now)):
         return False
     mapping = head["mapping"]
     return (isinstance(mapping, dict) and len(mapping) <= 64

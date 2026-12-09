@@ -919,7 +919,7 @@ class Connection:
             from . import history, runs
 
             robot_hash = store.duid_hash(robot["device"]["duid"])
-            self._map_owner = store.account_key(link, robot_hash) if link else None
+            self._map_owner = store.account_key(store.account_id(user_data), link, robot_hash)
             self._restore_map(robot_hash)
             self.watcher = history.Watcher(robot_hash, _Reader(self), self._clock, parse_lock=self._parse_lock,
                                            rows=runs.Rows(robot_hash, link))
@@ -1488,12 +1488,17 @@ class Connection:
             _LOGGER.info("Roborock: the saved map is for another account, robot or map; not shown")
             return
         try:
-            masks.read_header(raw)
-        except masks.Unsupported:
-            _LOGGER.warning("Roborock: ignored the saved map (Unsupported); fetching a new one")
+            # The whole drawing, not just its header: a saved map is shown only if it draws.
+            view = masks.parse(raw)
+            if not view.rooms or not view.as_json(commandable=set()).get("rooms"):
+                raise masks.Unsupported("no rooms drawn")
+        except Exception as err:  # noqa: BLE001 - a saved map never breaks a start
+            _LOGGER.warning("Roborock: ignored the saved map (%s); fetching a new one", type(err).__name__)
             store.clear_map()
             return
-        self._map = MapSnap(raw, head["index"], float(head["at"]), head["bind"], head["made"], None, True)
+        # Never proof for taps (bind=None, restored): a picture until a fresh fetch replaces it.
+        self._map = MapSnap(raw, head["index"], float(head["at"]), None, head["made"], None, True)
+        self._map_views = {hashlib.sha256(raw).hexdigest()[:16]: view}
         _LOGGER.info("Roborock: showing the saved map (%.0f min old) until a new one is fetched",
                      max(0.0, time.time() - float(head["at"])) / 60)
         if not self.mapping:
@@ -1509,7 +1514,7 @@ class Connection:
         if map_id != self.map_id:
             return
         head = {"acct": self._map_owner, "robot": robot_hash, "map_id": map_id, "index": snap.index,
-                "at": round(snap.at, 3), "made": snap.made, "bind": snap.bind,
+                "at": round(snap.at, 3), "made": snap.made,
                 "mapping": {str(seg): str(iot) for seg, iot in self.mapping.items()}}
         try:
             store.save_map(head, snap.raw, still=lambda: not self.closed)
@@ -1579,6 +1584,8 @@ class Connection:
             return None
         names = ",".join(f"{seg}:{room_names.get(str(iot), '')}" for seg, iot in sorted(mapping.items()))
         text = hashlib.sha256(snap.raw).hexdigest()[:16] + "|" + names + "|" + (snap.bind or "")
+        if snap.restored:
+            text += "|saved"    # the same bytes fetched again draw the robot (#19)
         return hashlib.sha256(text.encode()).hexdigest()[:16]
 
     # ---- writes ----------------------------------------------------------------

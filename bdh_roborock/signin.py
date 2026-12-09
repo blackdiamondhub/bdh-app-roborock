@@ -183,6 +183,9 @@ def verify(code, now=None):
         # account's tokens are stored, so the two never mix.
         store.clear_home_data()
         store.clear_pending_robots()
+    if store.account_id(store.user_data()) != store.account_id(user_data.as_dict()):
+        # Another Roborock account, even one that shares this robot: no drawing carries over (#19).
+        store.clear_map()
     store.save_user_data(user_data.as_dict())
     account = {"email": challenge["email"], "base_url": challenge["base_url"],
                "since": int(now), "revoked": None, "checking": None, "duid": None}
