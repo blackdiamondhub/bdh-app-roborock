@@ -57,6 +57,25 @@ the Roborock account once in hub Settings. Design: issue #1.
 - Sign-in codes are throttled across processes: 3 an hour, 8 a day, 5 tries
   per code. Signing out wipes everything. A revoked sign-in keeps working
   locally and asks the admin to sign in again.
+- `/data/roborock-ready.json` holds the Scheduled cleans setting (warning
+  on or off, Automatic or a fixed time). It survives sign-out.
+  `/data/roborock-checks.json` records each readiness check per scheduled
+  run (when it ran, the outcome, the push claim), so a restart never sends a
+  second push for the same run. Both are versioned and ignored if unreadable.
+
+### Readiness checks and rollback
+
+One check runs before each enabled cloud Routine run: Automatic is 3 hours
+before, or 8 PM the evening before when that lands between 9 PM and 8 AM;
+a fixed time is the last such time strictly before the run. Each check
+reads only fresh status (no new polling, no robot writes), logs one line
+and pushes at most once per run, and only when the warning is on.
+
+Rolling back to 0.4.2b1 is safe: it ignores `roborock-ready.json` and
+`roborock-checks.json`, cancels the `ready` wake and re-arms its 8 PM `eve`
+wake; 0.5.0b1 does the reverse on the way forward. `roborock-dock.json` is
+still written best-effort in the 0.4.2b1 format. Across a version change
+one duplicate or one missed push for that night is accepted.
 
 ## Not in this version
 

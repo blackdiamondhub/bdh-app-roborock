@@ -109,7 +109,11 @@ class ScreenTests(StaticLiveServerTestCase):
         stack = contextlib.ExitStack()
         self.addCleanup(stack.close)
         stack.enter_context(fakes.environment(lan=self.lan))
-        self.wait = WebDriverWait(self.driver, 10)
+        from selenium.common.exceptions import StaleElementReferenceException
+
+        # The page re-renders on each poll, so an element found in a
+        # condition can go stale before it is read; retry instead.
+        self.wait = WebDriverWait(self.driver, 10, ignored_exceptions=(StaleElementReferenceException,))
         if self.driver.current_url.startswith("http"):
             self.driver.delete_all_cookies()
         self.problems = []
