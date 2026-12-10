@@ -753,6 +753,7 @@
     // For the page tests: which room a screen point resolves to, and whether taps are live.
     hitAt: function (x, y) { var room = hitAt(x, y); return room ? room.seg : null; },
     tapOK: function () { return tapOK(); }, rotation: function () { return rot; },
+    rotSaving: function () { return rotSaves; },
     mapCurrent: function () { return !!MAP && MAP === drawnMap; }};
   // The intent captured when the current hold started (see intent()).
   var held = null;
