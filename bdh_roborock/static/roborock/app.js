@@ -138,8 +138,8 @@
      across restarts) and handed back in every state reply as S.map_rot (null:
      the hub has none), so all screens share it and a kiosk that loses its
      storage keeps it (#27). Browser storage is only read once, to move an
-     older screen's turn to the hub, and still written as a mirror so an older
-     version shows the same turn. ?rot= is a preview: never saved.
+     older screen's turn to the hub, and still written with the hub's confirmed
+     turn so an older version shows the same turn. ?rot= is a preview: never saved.
      The drawing turns inside a
      <g>; labels, the dock and the robot are placed at turned points but drawn
      upright at a constant on-screen size.
@@ -151,10 +151,17 @@
   var ROT_PREFIX = 'roborock.rot.';
   var PREVIEW = Q.has('rot');
   var rot = 0, rotFor, mapScale = 0;
-  // rotSaves: saves in flight. rotEpoch moves when one starts and when it ends:
-  // a state reply asked for before the latest save finished may carry the old
-  // turn, so its map_rot is ignored (poll() drops it).
-  var rotSaves = 0, rotEpoch = 0;
+  // Saves from this screen go one at a time, so the last tap is the last
+  // write: rotBusy is the one in flight, rotWant the newest turn waiting
+  // behind it (earlier waiting taps are dropped). rotHub is the hub's
+  // confirmed turn for rotFor (null: none, shown upright); a save that fails
+  // goes back to it. Only confirmed turns are mirrored to browser storage, so
+  // a failed one can't be moved up later as an older screen's turn.
+  // rotEpoch moves when a save starts and ends: a state reply asked for
+  // before the latest save finished may carry the old turn, so poll() drops
+  // its map_rot.
+  var rotBusy = false, rotWant = null, rotHub = null, rotEpoch = 0;
+  function rotSaving() { return (rotBusy ? 1 : 0) + (rotWant ? 1 : 0); }
   function okRot(v) { return typeof v === 'number' && [0, 90, 180, 270].indexOf(v) >= 0; }
   function localRot(id) {
     try { var v = localStorage.getItem(ROT_PREFIX + id); return v === null ? null : +v; } catch (e) { return null; }
@@ -168,19 +175,26 @@
   }
   function saveRot(id, v, migrate) {
     if (!URLS.rotation) return;
-    rotSaves++; rotEpoch++;
-    var body = {map_id: id, rot: v}; if (migrate) body.migrate = true;
+    rotWant = {id: id, rot: v, migrate: !!migrate};
+    if (!rotBusy) sendRot();
+  }
+  function sendRot() {
+    var w = rotWant; rotWant = null;
+    rotBusy = true; rotEpoch++;
+    var body = {map_id: w.id, rot: w.rot}; if (w.migrate) body.migrate = true;
     fetch(URLS.rotation, {method: 'POST', credentials: 'same-origin',
       headers: {'Content-Type': 'application/json', 'X-CSRFToken': CSRF}, body: JSON.stringify(body)})
       .then(function (r) { return r.ok ? r.json() : null; })
       .catch(function () { return null; })
       .then(function (j) {
-        rotSaves--; rotEpoch++;
+        rotBusy = false; rotEpoch++;
+        if (w.id !== rotFor) { if (rotWant) sendRot(); return; }   // the map changed meanwhile
         // The hub's answer is the turn in force (a migration may find one already there).
-        if (j && j.map_id === rotFor && okRot(j.rot) && !rotSaves) {
-          mirrorRot(j.map_id, j.rot);
-          if (j.rot !== rot) { setRot(j.rot); render(true); }
-        }
+        var ok = j && j.map_id === w.id && okRot(j.rot);
+        if (ok) { rotHub = j.rot; mirrorRot(w.id, j.rot); }
+        if (rotWant) { sendRot(); return; }   // a later tap: it decides what shows
+        var v = okRot(rotHub) ? rotHub : 0;
+        if (v !== rot) { setRot(v); render(true); }
       });
   }
   function syncRot() {
@@ -191,7 +205,7 @@
     }
     var hub = S ? S.map_rot : undefined;
     if (id !== rotFor) {
-      rotFor = id;
+      rotFor = id; rotWant = null; rotHub = okRot(hub) ? hub : null;
       setRot(okRot(hub) ? hub : 0);
       if (!id) return;
       if (hub === null) {
@@ -201,8 +215,11 @@
       } else if (okRot(hub)) mirrorRot(id, hub);
       return;
     }
-    // Same map: follow the hub (another screen may have turned it). Last write wins.
-    if (id && okRot(hub) && hub !== rot && !rotSaves) { setRot(hub); mirrorRot(id, hub); }
+    // Same map: follow the hub (another screen may have turned it; none is
+    // upright). Last write wins. undefined: a reply poll() didn't trust.
+    if (!id || hub === undefined || rotSaving()) return;
+    if (okRot(hub)) { rotHub = hub; mirrorRot(id, hub); } else if (hub === null) rotHub = null; else return;
+    setRot(okRot(rotHub) ? rotHub : 0);
   }
   function land() { return rot === 90 || rot === 270; }
   function rp(x, y) {   // a drawing point -> its point in the turned view
@@ -436,7 +453,7 @@
   function rotateMap() {
     setRot((rot + 90) % 360);
     // Saved on the hub for every screen; the turn shows at once, whatever the reply.
-    if (rotFor && !PREVIEW) { mirrorRot(rotFor, rot); saveRot(rotFor, rot, false); }
+    if (rotFor && !PREVIEW) saveRot(rotFor, rot, false);
     render(true);
     var b = document.querySelector('[data-rotate]'); if (b) b.focus();
     var lv = document.getElementById('rot-live'); if (lv) lv.textContent = rot ? 'Map turned ' + rot + ' degrees' : 'Map back to its usual way up';
@@ -753,7 +770,7 @@
     // For the page tests: which room a screen point resolves to, and whether taps are live.
     hitAt: function (x, y) { var room = hitAt(x, y); return room ? room.seg : null; },
     tapOK: function () { return tapOK(); }, rotation: function () { return rot; },
-    rotSaving: function () { return rotSaves; },
+    rotSaving: rotSaving,
     mapCurrent: function () { return !!MAP && MAP === drawnMap; }};
   // The intent captured when the current hold started (see intent()).
   var held = null;
@@ -831,7 +848,7 @@
     fetch(URLS.state, {credentials: 'same-origin'}).then(function (r) { return r.json(); }).then(function (s) {
       if (seq !== stateSeq) return;
       // Asked for before this screen's latest turn was saved: its map_rot may be the old one.
-      if (s && (ep !== rotEpoch || rotSaves)) delete s.map_rot;
+      if (s && (ep !== rotEpoch || rotSaving())) delete s.map_rot;
       var relinked = seenGen !== undefined && s.gen !== seenGen;
       S = s; seenGen = S.gen;
       if (relinked) {

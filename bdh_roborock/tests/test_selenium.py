@@ -921,6 +921,84 @@ class ScreenTests(StaticLiveServerTestCase):
         self.map_page(fresh)
         time.sleep(0.5)
         self.assertIsNone(rotation.get(fresh.map_id))
+
+    ROT_FETCH = """
+        const url = arguments[0], mode = arguments[1], real = window.fetch;
+        window.__rotSent = 0; window.__rotRelease = null;
+        window.fetch = function (u, opts) {
+          if (String(u).indexOf(url) < 0) return real.apply(this, arguments);
+          window.__rotSent++;
+          if (mode === 'offline') return Promise.reject(new TypeError('offline'));
+          if (mode === 'error') return Promise.resolve(new Response('{"error":"save"}', {status: 500}));
+          if (mode === 'hold-first' && window.__rotSent === 1)
+            return new Promise(r => { window.__rotRelease = () => r(real(u, opts)); });
+          return real.apply(this, arguments);
+        };"""
+
+    def rot_fetch(self, mode):
+        """Make this page's rotation saves fail (``offline``/``error``) or hold the first one (``hold-first``)."""
+        self.driver.execute_script(self.ROT_FETCH, reverse("roborock_rotation"), mode)
+
+    def saving(self):
+        return self.driver.execute_script("return window.bdhRoborock.rotSaving()")
+
+    def test_a_turn_the_hub_did_not_save_goes_back_and_is_never_moved_up_later(self):
+        from bdh_roborock import rotation
+
+        fakes.seed_account()
+        conn = scene()
+        key = "roborock.rot." + conn.map_id
+        local = lambda: self.driver.execute_script("return localStorage.getItem(arguments[0])", key)  # noqa: E731
+        # Never turned (the hub has none), and the save is lost: back to upright.
+        self.map_page(conn, clear=True)
+        self.rot_fetch("offline")
+        self.tap("[data-rotate]")
+        self.until(lambda d: self.saving() == 0 and self.rotation() == 0, "back to upright")
+        self.assertIsNone(rotation.get(conn.map_id))
+        self.assertIsNone(local(), "a turn the hub didn't confirm is not kept in the browser")
+        time.sleep(3.5)   # a state poll (map_rot null) keeps it upright
+        self.assertEqual(self.rotation(), 0)
+        # A reload doesn't move a failed turn up as an older screen's turn.
+        self.map_page(conn)
+        time.sleep(0.5)
+        self.assertEqual(self.rotation(), 0)
+        self.assertIsNone(rotation.get(conn.map_id))
+        # The hub has a turn and refuses the next one: back to the hub's.
+        rotation.save(conn.map_id, 90)
+        self.map_page(conn)
+        self.assertEqual(self.rotation(), 90)
+        self.rot_fetch("error")
+        self.tap("[data-rotate]")
+        self.until(lambda d: self.saving() == 0 and self.rotation() == 90, "back to the hub's turn")
+        self.assertEqual(local(), "90")
+        time.sleep(3.5)
+        self.assertEqual(self.rotation(), 90)
+        self.assertEqual(rotation.get(conn.map_id), 90)
+
+    def test_quick_turns_are_saved_in_order_when_the_first_save_is_slow(self):
+        from bdh_roborock import rotation
+
+        fakes.seed_account()
+        conn = scene()
+        self.map_page(conn, clear=True)
+        self.rot_fetch("hold-first")
+        self.tap("[data-rotate]")
+        self.until(lambda d: self.rotation() == 90, "the first turn")
+        self.tap("[data-rotate]")
+        self.until(lambda d: self.rotation() == 180, "the second turn")
+        time.sleep(0.5)   # an unordered second save would land now, before the first
+        self.assertEqual(self.driver.execute_script("return window.__rotSent"), 1, "one save at a time")
+        self.driver.execute_script("window.__rotRelease()")
+        self.until(lambda d: self.saving() == 0, "both saved")
+        time.sleep(0.3)
+        self.assertEqual(self.driver.execute_script("return window.__rotSent"), 2)
+        self.assertEqual(self.rotation(), 180, "the last tap shows")
+        self.assertEqual(rotation.get(conn.map_id), 180, "the last tap is saved")
+        time.sleep(3.5)   # and a state poll agrees
+        self.assertEqual(self.rotation(), 180)
+        self.assertEqual(self.driver.execute_script(
+            "return localStorage.getItem(arguments[0])", "roborock.rot." + conn.map_id), "180")
+
     def test_rotate_and_taps_work_when_storage_throws(self):
         fakes.seed_account()
         added = self.driver.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {"source": """
@@ -2029,6 +2107,8 @@ class NotReadyScreenTests(ScreenTests):
     test_map_taps_select_the_same_chip_at_every_rotation = test_overlapping_discs_choose_nothing = None
     test_rotation_is_saved_on_the_hub_for_every_screen_and_a_preview_is_not = test_rotate_and_taps_work_when_storage_throws = None
     test_a_turn_kept_in_the_browser_moves_to_the_hub_once = None
+    test_a_turn_the_hub_did_not_save_goes_back_and_is_never_moved_up_later = None
+    test_quick_turns_are_saved_in_order_when_the_first_save_is_slow = None
     test_unproven_map_is_not_tappable = test_a_map_reply_checked_against_another_binding_gives_no_taps = None
     test_an_unnamed_area_says_why_it_cannot_be_chosen = test_an_unmatched_map_says_so_and_the_list_still_works = None
     test_map_screens = None
@@ -2239,6 +2319,8 @@ class SettingsScreenTests(ScreenTests):
     test_map_taps_select_the_same_chip_at_every_rotation = test_overlapping_discs_choose_nothing = None
     test_rotation_is_saved_on_the_hub_for_every_screen_and_a_preview_is_not = test_rotate_and_taps_work_when_storage_throws = None
     test_a_turn_kept_in_the_browser_moves_to_the_hub_once = None
+    test_a_turn_the_hub_did_not_save_goes_back_and_is_never_moved_up_later = None
+    test_quick_turns_are_saved_in_order_when_the_first_save_is_slow = None
     test_unproven_map_is_not_tappable = test_a_map_reply_checked_against_another_binding_gives_no_taps = None
     test_an_unnamed_area_says_why_it_cannot_be_chosen = test_an_unmatched_map_says_so_and_the_list_still_works = None
     test_map_screens = None
