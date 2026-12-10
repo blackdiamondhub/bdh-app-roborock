@@ -188,6 +188,7 @@
       .catch(function () { return null; })
       .then(function (j) {
         rotBusy = false; rotEpoch++;
+        if (S) delete S.map_rot;   // the state on hand is older than this save: wait for the next poll
         if (w.id !== rotFor) { if (rotWant) sendRot(); return; }   // the map changed meanwhile
         // The hub's answer is the turn in force (a migration may find one already there).
         var ok = j && j.map_id === w.id && okRot(j.rot);
