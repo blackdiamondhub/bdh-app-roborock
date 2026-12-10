@@ -9,6 +9,7 @@ from django.urls import reverse
 from bdh_roborock import connection, rotation, store, ui, views
 
 from . import fakes
+from .test_selenium import scene   # a linked robot with a drawn map (no browser needed)
 from .test_views import ADMIN, GUEST
 
 A = "0123456789abcdef"
@@ -108,7 +109,7 @@ class EndpointTests(fakes.Base, SimpleTestCase):
     def setUp(self):
         super().setUp()
         fakes.seed_account()
-        self.conn = fakes.StaticConnection()
+        self.conn = scene()
         connection.set_manager(self.conn)
 
     def post(self, body, user=GUEST):
@@ -137,7 +138,7 @@ class EndpointTests(fakes.Base, SimpleTestCase):
     def test_the_page_renders_turned_after_a_restart(self):
         rotation.save(self.conn.map_id, 270)
         importlib.reload(rotation)
-        again = fakes.StaticConnection()
+        again = scene()
         self.assertEqual(again.map_id, self.conn.map_id)
         connection.set_manager(again)
         request = RequestFactory().get("/")
