@@ -104,6 +104,37 @@ def seen(request):
     return JsonResponse({"ok": done})
 
 
+@require_POST
+def save_rotation(request):
+    """Save the map's turn on the hub (#27): ``{"map_id", "rot", "migrate"?}``.
+
+    Anyone who may use the page may turn the map (as with the Rotate button
+    before). Only the current map's id is taken; ``migrate`` (a browser's old
+    saved turn) never replaces one the hub has. Reads and writes one local file:
+    no robot or cloud traffic. Answers the turn now in force.
+    """
+    from . import rotation
+
+    data = _body(request)
+    migrate = data.get("migrate", False) if data else None
+    if (not data or set(data) - {"map_id", "rot", "migrate"} or not isinstance(migrate, bool)
+            or not rotation.valid_id(data.get("map_id")) or not rotation.valid_rot(data.get("rot"))):
+        return JsonResponse({"error": "invalid"}, status=400)
+    if not connection.lan_granted() or not store.home_data():
+        return JsonResponse({"error": "notready"}, status=400)
+    current = connection.manager().map_id
+    if data["map_id"] != current:
+        return JsonResponse({"error": "map_changed", "map_id": current}, status=409)
+    try:
+        rot = rotation.save(data["map_id"], data["rot"], only_if_unset=migrate)
+    except (OSError, ValueError) as err:
+        _LOGGER.warning("Roborock: couldn't save the map rotation: %s", type(err).__name__)
+        return JsonResponse({"error": "save"}, status=500)
+    _LOGGER.info("Roborock map rotation %s %d by %s", "moved from a browser:" if migrate else "set to", rot,
+                 "admin" if is_admin(request) else "guest")
+    return JsonResponse({"map_id": data["map_id"], "rot": rot})
+
+
 # ---- the History tab (#15) -----------------------------------------------------
 # data and map read the app's own store only; refresh starts at most one job
 # (never within a minute of the last). Nothing here can 500 the tab.

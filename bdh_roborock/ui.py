@@ -8,7 +8,7 @@ it server-side keeps the rules in one tested place.
 import datetime
 import time
 
-from . import connection, dock, masks, store
+from . import connection, dock, masks, rotation, store
 
 # Room colours: consecutive entries come from different hue families (blue,
 # orange, green, purple, yellow, red, teal, ...), so rooms with neighbouring
@@ -398,6 +398,7 @@ def build(conn, admin, now=None):
                 # The drawing saved at the last stop (#19), display-only, until the robot answers.
                 out["gen"] = conn.gen
                 out["map_id"] = conn.map_id      # its saved rotation applies from the first render
+                out["map_rot"] = rotation.get(conn.map_id)
                 out["map"] = {"available": True, "match": "unproven", "at": fmt_when(snap.at, now),
                               "rev": map_rev(conn, snap, conn.mapping, conn.room_names, "unproven"),
                               "stale": bool(snap.at and now - snap.at > connection.MAP_FRESH) or out["reauth"]}
@@ -438,6 +439,7 @@ def build(conn, admin, now=None):
     out["rooms_off"] = None if bound else (conn.binding_error if conn.binding_error == "floors" else "unverified")
     out["rev"] = binding.rev if bound else None
     out["map_id"] = conn.map_id
+    out["map_rot"] = rotation.get(conn.map_id)    # saved on the hub (#27); None: never turned here
     drawn = match(conn, snap, view, binding, bound)
     out["map"] = {
         "available": snap.raw is not None and snap.index == index,
