@@ -116,6 +116,8 @@ class ScreenTests(StaticLiveServerTestCase):
         self.wait = WebDriverWait(self.driver, 10, ignored_exceptions=(StaleElementReferenceException,))
         if self.driver.current_url.startswith("http"):
             self.driver.delete_all_cookies()
+            # No test inherits another's browser storage (an old turn there moves to the hub, #27).
+            self.driver.execute_script("try { localStorage.clear(); } catch (e) {}")
         self.problems = []
         self.clock(12)  # day theme unless a test says otherwise; the builder's own clock varies
 
@@ -686,10 +688,11 @@ class ScreenTests(StaticLiveServerTestCase):
         """Open the app page on ``conn`` and bring the map into view (``clear``: forget saved turns first)."""
         connection.set_manager(conn)
         self.size(width, height)
-        self.driver.get(self.live_server_url + reverse("roborock_index") + query)
         if clear:
+            # Before the page loads: it would move an old screen's turn to the hub (#27).
+            self.driver.get(self.live_server_url + "/favicon.ico")
             self.driver.execute_script("localStorage.clear()")
-            self.driver.refresh()
+        self.driver.get(self.live_server_url + reverse("roborock_index") + query)
         self.until(lambda d: d.execute_script("return !!document.querySelector('svg.rr-map .rr-draw')"), "the map")
         self.show_map()
 
