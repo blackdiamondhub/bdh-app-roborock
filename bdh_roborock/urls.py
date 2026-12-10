@@ -8,6 +8,7 @@ urlpatterns = [
     path("api/map", views.map_data, name="roborock_map"),
     path("api/command", views.command, name="roborock_command"),
     path("api/seen", views.seen, name="roborock_seen"),
+    path("api/rotation", views.save_rotation, name="roborock_rotation"),
     path("api/history/data", views.history_data, name="roborock_history_data"),
     path("api/history/refresh", views.history_refresh, name="roborock_history_refresh"),
     path("api/history/map", views.history_map, name="roborock_history_map"),

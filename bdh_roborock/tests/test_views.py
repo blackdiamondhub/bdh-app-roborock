@@ -46,6 +46,7 @@ class RoleTests(fakes.Base, SimpleTestCase):
     """
 
     GUEST_ROUTES = {"roborock_index", "roborock_state", "roborock_map", "roborock_command", "roborock_seen",
+                    "roborock_rotation",
                     "roborock_history_data", "roborock_history_refresh", "roborock_history_map"}
 
     def call(self, view, method, user, body=None):
@@ -260,7 +261,7 @@ class PageTests(fakes.Base, SimpleTestCase):
 
     def test_forms_need_csrf(self):
         csrf = Client(enforce_csrf_checks=True)
-        for name in ("roborock_command", "roborock_signin_send", "roborock_signin_verify",
+        for name in ("roborock_command", "roborock_rotation", "roborock_signin_send", "roborock_signin_verify",
                      "roborock_signout", "roborock_signin_choose", "roborock_signin_cancel"):
             response = csrf.post(reverse(name), "{}", content_type="application/json")
             self.assertEqual(response.status_code, 403, name)

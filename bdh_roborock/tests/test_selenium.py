@@ -116,6 +116,8 @@ class ScreenTests(StaticLiveServerTestCase):
         self.wait = WebDriverWait(self.driver, 10, ignored_exceptions=(StaleElementReferenceException,))
         if self.driver.current_url.startswith("http"):
             self.driver.delete_all_cookies()
+            # No test inherits another's browser storage (an old turn there moves to the hub, #27).
+            self.driver.execute_script("try { localStorage.clear(); } catch (e) {}")
         self.problems = []
         self.clock(12)  # day theme unless a test says otherwise; the builder's own clock varies
 
@@ -686,10 +688,11 @@ class ScreenTests(StaticLiveServerTestCase):
         """Open the app page on ``conn`` and bring the map into view (``clear``: forget saved turns first)."""
         connection.set_manager(conn)
         self.size(width, height)
-        self.driver.get(self.live_server_url + reverse("roborock_index") + query)
         if clear:
+            # Before the page loads: it would move an old screen's turn to the hub (#27).
+            self.driver.get(self.live_server_url + "/favicon.ico")
             self.driver.execute_script("localStorage.clear()")
-            self.driver.refresh()
+        self.driver.get(self.live_server_url + reverse("roborock_index") + query)
         self.until(lambda d: d.execute_script("return !!document.querySelector('svg.rr-map .rr-draw')"), "the map")
         self.show_map()
 
@@ -720,10 +723,12 @@ class ScreenTests(StaticLiveServerTestCase):
     def rotation(self):
         return self.driver.execute_script("return +document.querySelector('svg.rr-map').dataset.rot")
 
-    def rotate(self):
+    def rotate(self, saved=True):
         before = self.rotation()
         self.tap("[data-rotate]")
         self.until(lambda d: self.rotation() == (before + 90) % 360, "a quarter turn")
+        if saved:
+            self.until(lambda d: d.execute_script("return window.bdhRoborock.rotSaving()") == 0, "saved on the hub")
         time.sleep(0.2)
 
     def centre_of(self, seg):
@@ -818,7 +823,25 @@ class ScreenTests(StaticLiveServerTestCase):
             self.click_at(cx, cy)
             self.assertEqual(self.pressed(), {17})
 
-    def test_rotation_is_remembered_per_map_and_a_preview_is_not(self):
+    def browser(self):
+        """A second, separate browser (a fresh profile: empty storage, no cookies), like another screen."""
+        from selenium import webdriver
+
+        options = webdriver.ChromeOptions()
+        for arg in ("--headless=new", "--no-sandbox", "--disable-dev-shm-usage", "--hide-scrollbars",
+                    "--force-device-scale-factor=1", "--window-size=1920,1080"):
+            options.add_argument(arg)
+        other = webdriver.Chrome(options=options)
+        self.addCleanup(other.quit)
+        return other
+
+    @staticmethod
+    def turn_in(driver):
+        return driver.execute_script("return window.bdhRoborock ? window.bdhRoborock.rotation() : null")
+
+    def test_rotation_is_saved_on_the_hub_for_every_screen_and_a_preview_is_not(self):
+        from bdh_roborock import rotation
+
         fakes.seed_account()
         conn = scene()
         self.map_page(conn, clear=True)
@@ -827,28 +850,154 @@ class ScreenTests(StaticLiveServerTestCase):
         self.assertEqual(self.rotation(), 90)
         self.assertEqual(self.driver.execute_script("return document.activeElement.hasAttribute('data-rotate')"), True)
         self.assertIn("90", self.css("#rot-live").get_attribute("textContent"))
+        self.assertEqual(rotation.get(conn.map_id), 90, "saved on the hub")
         key = "roborock.rot." + conn.map_id
-        self.assertEqual(self.driver.execute_script("return localStorage.getItem(arguments[0])", key), "90")
+        self.assertEqual(self.driver.execute_script("return localStorage.getItem(arguments[0])", key), "90",
+                         "mirrored for an older version after a rollback")
+        # The kiosk loses its storage (#27): the turn comes back from the hub.
+        self.driver.execute_script("localStorage.clear()")
         self.map_page(conn)
-        self.assertEqual(self.rotation(), 90, "after a reload")
+        self.assertEqual(self.rotation(), 90, "after a reload with cleared storage")
         self.assertIn("land", self.css(".rr-mapcard").get_attribute("class"))
         # The app restarts or idle-stops: a new connection, the same robot map, the same turn.
         again = scene()
         self.assertEqual(again.map_id, conn.map_id)
         self.map_page(again)
         self.assertEqual(self.rotation(), 90)
+        # Another screen: a separate browser with empty storage is turned from its first render.
+        other = self.browser()
+        other.get(self.live_server_url + reverse("roborock_index"))
+        self.assertEqual(self.turn_in(other), 90, "turned before the drawing even arrives")
+        self.wait.until(lambda d: other.execute_script(
+            "return !!document.querySelector('svg.rr-map .rr-draw')"), "the map on the other screen")
+        self.assertEqual(other.execute_script("return +document.querySelector('svg.rr-map').dataset.rot"), 90)
+        # Turned on the other screen: this one follows on its next poll (last write wins).
+        other.execute_script("document.querySelector('[data-rotate]').click()")
+        self.until(lambda d: rotation.get(conn.map_id) == 180, "saved from the other screen")
+        self.until(lambda d: self.rotation() == 180, "picked up on the next poll")
+        self.assertEqual(self.turn_in(other), 180)
         # Another robot map starts upright.
-        other = scene()
-        other.map_id = "0123456789abcdef"
-        self.map_page(other)
+        other_map = scene()
+        other_map.map_id = "0123456789abcdef"
+        self.map_page(other_map)
         self.assertEqual(self.rotation(), 0)
         # ?rot= previews a turn and never saves it.
-        self.map_page(conn, query="?rot=180")
+        self.map_page(conn, query="?rot=270")
+        self.assertEqual(self.rotation(), 270)
+        self.rotate(saved=False)
+        self.assertEqual(self.rotation(), 0)
+        time.sleep(0.5)
+        self.assertEqual(rotation.get(conn.map_id), 180, "a preview never saves")
+        self.assertEqual(self.driver.execute_script("return localStorage.getItem(arguments[0])", key), "180")
+        self.map_page(conn)
         self.assertEqual(self.rotation(), 180)
-        self.rotate()
-        self.assertEqual(self.driver.execute_script("return localStorage.getItem(arguments[0])", key), "90")
+
+    def test_a_turn_kept_in_the_browser_moves_to_the_hub_once(self):
+        from bdh_roborock import rotation
+
+        fakes.seed_account()
+        conn = scene()
+        key = "roborock.rot." + conn.map_id
+        # An older version kept this screen's turn in the browser; the hub has none.
+        self.map_page(conn, clear=True)
+        self.driver.execute_script("localStorage.setItem(arguments[0], '270')", key)
+        self.map_page(conn)
+        self.assertEqual(self.rotation(), 270)
+        self.until(lambda d: rotation.get(conn.map_id) == 270, "moved to the hub")
+        self.assertEqual(self.rotation(), 270)
+        # A second screen with another old value doesn't overwrite the hub's: it shows the hub's.
+        other = self.browser()
+        other.get(self.live_server_url + "/favicon.ico")
+        other.execute_script("localStorage.setItem(arguments[0], '90')", key)
+        other.get(self.live_server_url + reverse("roborock_index"))
+        self.assertEqual(self.turn_in(other), 270)
+        time.sleep(1)
+        self.assertEqual(rotation.get(conn.map_id), 270)
+        self.assertEqual(other.execute_script("return localStorage.getItem(arguments[0])", key), "270")
+        # Upright in the browser is nothing to move.
+        fresh = scene()
+        fresh.map_id = "0123456789abcdef"
+        self.driver.execute_script("localStorage.setItem('roborock.rot.0123456789abcdef', '0')")
+        self.map_page(fresh)
+        time.sleep(0.5)
+        self.assertIsNone(rotation.get(fresh.map_id))
+
+    ROT_FETCH = """
+        const url = arguments[0], mode = arguments[1], real = window.fetch;
+        window.__rotSent = 0; window.__rotRelease = null;
+        window.fetch = function (u, opts) {
+          if (String(u).indexOf(url) < 0) return real.apply(this, arguments);
+          window.__rotSent++;
+          if (mode === 'offline') return Promise.reject(new TypeError('offline'));
+          if (mode === 'error') return Promise.resolve(new Response('{"error":"save"}', {status: 500}));
+          if (mode === 'hold-first' && window.__rotSent === 1)
+            return new Promise(r => { window.__rotRelease = () => r(real(u, opts)); });
+          return real.apply(this, arguments);
+        };"""
+
+    def rot_fetch(self, mode):
+        """Make this page's rotation saves fail (``offline``/``error``) or hold the first one (``hold-first``)."""
+        self.driver.execute_script(self.ROT_FETCH, reverse("roborock_rotation"), mode)
+
+    def saving(self):
+        return self.driver.execute_script("return window.bdhRoborock.rotSaving()")
+
+    def test_a_turn_the_hub_did_not_save_goes_back_and_is_never_moved_up_later(self):
+        from bdh_roborock import rotation
+
+        fakes.seed_account()
+        conn = scene()
+        key = "roborock.rot." + conn.map_id
+        local = lambda: self.driver.execute_script("return localStorage.getItem(arguments[0])", key)  # noqa: E731
+        # Never turned (the hub has none), and the save is lost: back to upright.
+        self.map_page(conn, clear=True)
+        self.rot_fetch("offline")
+        self.tap("[data-rotate]")
+        self.until(lambda d: self.saving() == 0 and self.rotation() == 0, "back to upright")
+        self.assertIsNone(rotation.get(conn.map_id))
+        self.assertIsNone(local(), "a turn the hub didn't confirm is not kept in the browser")
+        time.sleep(3.5)   # a state poll (map_rot null) keeps it upright
+        self.assertEqual(self.rotation(), 0)
+        # A reload doesn't move a failed turn up as an older screen's turn.
+        self.map_page(conn)
+        time.sleep(0.5)
+        self.assertEqual(self.rotation(), 0)
+        self.assertIsNone(rotation.get(conn.map_id))
+        # The hub has a turn and refuses the next one: back to the hub's.
+        rotation.save(conn.map_id, 90)
         self.map_page(conn)
         self.assertEqual(self.rotation(), 90)
+        self.rot_fetch("error")
+        self.tap("[data-rotate]")
+        self.until(lambda d: self.saving() == 0 and self.rotation() == 90, "back to the hub's turn")
+        self.assertEqual(local(), "90")
+        time.sleep(3.5)
+        self.assertEqual(self.rotation(), 90)
+        self.assertEqual(rotation.get(conn.map_id), 90)
+
+    def test_quick_turns_are_saved_in_order_when_the_first_save_is_slow(self):
+        from bdh_roborock import rotation
+
+        fakes.seed_account()
+        conn = scene()
+        self.map_page(conn, clear=True)
+        self.rot_fetch("hold-first")
+        self.tap("[data-rotate]")
+        self.until(lambda d: self.rotation() == 90, "the first turn")
+        self.tap("[data-rotate]")
+        self.until(lambda d: self.rotation() == 180, "the second turn")
+        time.sleep(0.5)   # an unordered second save would land now, before the first
+        self.assertEqual(self.driver.execute_script("return window.__rotSent"), 1, "one save at a time")
+        self.driver.execute_script("window.__rotRelease()")
+        self.until(lambda d: self.saving() == 0, "both saved")
+        time.sleep(0.3)
+        self.assertEqual(self.driver.execute_script("return window.__rotSent"), 2)
+        self.assertEqual(self.rotation(), 180, "the last tap shows")
+        self.assertEqual(rotation.get(conn.map_id), 180, "the last tap is saved")
+        time.sleep(3.5)   # and a state poll agrees
+        self.assertEqual(self.rotation(), 180)
+        self.assertEqual(self.driver.execute_script(
+            "return localStorage.getItem(arguments[0])", "roborock.rot." + conn.map_id), "180")
 
     def test_rotate_and_taps_work_when_storage_throws(self):
         fakes.seed_account()
@@ -857,10 +1006,14 @@ class ScreenTests(StaticLiveServerTestCase):
             Storage.prototype.setItem = function () { throw new Error('denied'); };"""})
         self.addCleanup(self.driver.execute_cdp_cmd, "Page.removeScriptToEvaluateOnNewDocument",
                         {"identifier": added["identifier"]})
-        self.map_page(scene())
+        from bdh_roborock import rotation
+
+        conn = scene()
+        self.map_page(conn)
         self.assertEqual(self.rotation(), 0)
         self.rotate()
         self.assertEqual(self.rotation(), 90)
+        self.assertEqual(rotation.get(conn.map_id), 90, "saved on the hub without browser storage")
         x, y = self.centre_of(17)
         self.click_at(x, y)
         self.assertEqual(self.pressed(), {17})
@@ -1952,7 +2105,10 @@ class NotReadyScreenTests(ScreenTests):
     test_a_tap_drawn_for_the_old_link_sends_nothing = None
     test_changing_passes_during_the_hold_sends_nothing = None
     test_map_taps_select_the_same_chip_at_every_rotation = test_overlapping_discs_choose_nothing = None
-    test_rotation_is_remembered_per_map_and_a_preview_is_not = test_rotate_and_taps_work_when_storage_throws = None
+    test_rotation_is_saved_on_the_hub_for_every_screen_and_a_preview_is_not = test_rotate_and_taps_work_when_storage_throws = None
+    test_a_turn_kept_in_the_browser_moves_to_the_hub_once = None
+    test_a_turn_the_hub_did_not_save_goes_back_and_is_never_moved_up_later = None
+    test_quick_turns_are_saved_in_order_when_the_first_save_is_slow = None
     test_unproven_map_is_not_tappable = test_a_map_reply_checked_against_another_binding_gives_no_taps = None
     test_an_unnamed_area_says_why_it_cannot_be_chosen = test_an_unmatched_map_says_so_and_the_list_still_works = None
     test_map_screens = None
@@ -2161,7 +2317,10 @@ class SettingsScreenTests(ScreenTests):
     test_a_tap_drawn_for_the_old_link_sends_nothing = None
     test_changing_passes_during_the_hold_sends_nothing = None
     test_map_taps_select_the_same_chip_at_every_rotation = test_overlapping_discs_choose_nothing = None
-    test_rotation_is_remembered_per_map_and_a_preview_is_not = test_rotate_and_taps_work_when_storage_throws = None
+    test_rotation_is_saved_on_the_hub_for_every_screen_and_a_preview_is_not = test_rotate_and_taps_work_when_storage_throws = None
+    test_a_turn_kept_in_the_browser_moves_to_the_hub_once = None
+    test_a_turn_the_hub_did_not_save_goes_back_and_is_never_moved_up_later = None
+    test_quick_turns_are_saved_in_order_when_the_first_save_is_slow = None
     test_unproven_map_is_not_tappable = test_a_map_reply_checked_against_another_binding_gives_no_taps = None
     test_an_unnamed_area_says_why_it_cannot_be_chosen = test_an_unmatched_map_says_so_and_the_list_still_works = None
     test_map_screens = None
