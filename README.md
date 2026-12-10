@@ -35,9 +35,11 @@ the Roborock account once in hub Settings. Design: issue #1.
   as not-a-room are drawn hatched as "Unnamed area" and can't be chosen.
   Known limit: if a room's outline changes without its id changing, taps use
   the older drawing until the next map fetch (at most 5 minutes idle).
-- **Rotate** turns the map a quarter turn. Each screen remembers its choice
-  per robot map in browser storage (key from the robot and the map's creation
-  time, so it survives restarts and idle-stops).
+- **Rotate** turns the map a quarter turn. The turn is saved on the hub per
+  robot map (key from the robot and the map's creation time, so it survives
+  restarts and idle-stops), so every screen shows it and a kiosk that loses
+  its browser storage keeps it. Other open screens follow on their next poll;
+  the last turn wins. `?rot=` previews a turn without saving it.
 - **Passes 1/2/3** apply to this clean only; saved per-room settings are
   never written.
 
@@ -62,6 +64,11 @@ the Roborock account once in hub Settings. Design: issue #1.
   `/data/roborock-checks.json` records each readiness check per scheduled
   run (when it ran, the outcome, the push claim), so a restart never sends a
   second push for the same run. Both are versioned and ignored if unreadable.
+- `/data/roborock-rotation.json` holds the map's turn for at most 8 robot
+  maps (the oldest change is dropped). It survives sign-out. A screen that
+  kept a turn in browser storage under an older version sends it once, and
+  only if the hub has none. The browser copy is still written, so rolling
+  back to 0.5.0b1 (which ignores the file) keeps the last turn each screen saw.
 
 ### Readiness checks and rollback
 
