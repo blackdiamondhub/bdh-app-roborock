@@ -53,7 +53,7 @@ SAY = {
     "not_set_up": "The robot vacuum isn't set up on this hub yet.",
     "relinked": "The robot connection just restarted, so nothing was sent. Please ask again.",
     "pick": "I still can't tell which room you mean. You can choose it in the Roborock app.",
-    "room_hidden": "That room isn't on the robot's map, so nothing was sent.",
+    "room_hidden": "That room isn't on the robot's map, so I didn't start a clean.",
 }
 
 # Command refusal codes -> line. Anything not listed can't reach the robot.

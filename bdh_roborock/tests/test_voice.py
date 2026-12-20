@@ -253,7 +253,8 @@ class VoiceTests(LiveBase, SimpleTestCase):
         self.assertTrue(self.conn.call(self.conn.refresh_map(), 5))
         with patch.object(ui, "hidden", return_value=frozenset()):
             out = self.run_tool("clean_rooms", {"rooms": "gallery 2"})
-        self.assertEqual(out, {"result": "not_sent", "say": voice.SAY["room_hidden"]})
+        self.assertEqual(out, {"result": "not_sent",
+                               "say": "That room isn't on the robot's map, so I didn't start a clean."})
         self.nothing_sent()
 
     def test_an_unnamed_area_is_not_a_voice_room(self):
