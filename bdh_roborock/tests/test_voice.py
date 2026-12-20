@@ -220,6 +220,16 @@ class VoiceTests(LiveBase, SimpleTestCase):
         self.assertEqual(len(out["rooms"]), 8)
         self.nothing_sent()
 
+    def test_a_room_erased_from_the_map_is_not_a_voice_room(self):
+        # #29: the robot lists it, but every pixel is marked removed on the map.
+        self.robot.map_bytes = fakes.ten_r_like(removed=[(61, 32, 119, 59)])   # all of 19, "Gallery 2"
+        self.assertTrue(self.conn.call(self.conn.refresh_map(), 5))
+        out = self.run_tool("clean_rooms", {"rooms": "gallery 2"})
+        self.assertEqual(out["result"], "unknown_room")
+        self.assertEqual(out["say"], "I don't know a room called gallery 2. The rooms are "
+                                     "Bed and bath, Gallery 1, Pantry and Studio.")
+        self.nothing_sent()
+
     def test_an_unnamed_area_is_not_a_voice_room(self):
         name_rooms(self.robot, {s: n for s, n in NAMES.items() if s != 20})
         out = self.run_tool("clean_rooms", {"rooms": "unnamed room 1"})

@@ -340,11 +340,11 @@ def match(conn, snap, view, binding, bound):
       robot/map layout isn't one checked against the robot's room list. The
       map is a picture; the list works as always.
     * ``unmatched``: the drawing was fetched under this binding but doesn't
-      agree with it: a drawn segment the robot doesn't list, listed with a
-      room id the mapping doesn't have, or a room that isn't drawn. The page
-      says so and leaves choosing to the list.
+      agree with it: a drawn segment the robot doesn't list, or listed with a
+      room id the mapping doesn't have. The page says so and leaves choosing
+      to the list.
     * ``ok``: every drawn segment is a bound room or one of the robot's
-      "not a room" areas, and every bound room is drawn.
+      "not a room" areas. A bound room that isn't drawn is hidden (#29).
 
     Decided from robot data and the segment ids drawn, every time it is
     asked: nothing decoded from the drawing feeds back into the binding.
@@ -356,22 +356,64 @@ def match(conn, snap, view, binding, bound):
         return "unproven"
     if snap.bind != binding.rev or snap.index != binding.flag:
         return "unproven"
-    model = ((conn.robot or {}).get("product") or {}).get("model")
-    if (model, view.version) not in masks.TESTED_LAYOUTS or view.boxes_only:
+    if not _tested(conn, view):
         return "unproven"
+    if not _drawn_agree(view, binding):
+        return "unmatched"
+    # A bound room that isn't drawn is hidden (#29, :func:`hidden`), not a mismatch.
+    return "ok"
+
+
+def _tested(conn, view):
+    model = ((conn.robot or {}).get("product") or {}).get("model")
+    return (model, view.version) in masks.TESTED_LAYOUTS and not view.boxes_only
+
+
+def _drawn_agree(view, binding):
+    """Every drawn segment is a room the robot lists with the same id, or its "not a room" marker."""
     listed = binding.listed
     if not listed:
-        return "unmatched"
-    drawn = set(view.rooms)
-    for seg in drawn:
+        return False
+    for seg in view.rooms:
         if seg in binding.mapping:
             if listed.get(seg) != str(binding.mapping[seg]):
-                return "unmatched"
+                return False
         elif listed.get(seg) != connection.PLACEHOLDER:
-            return "unmatched"
-    if set(binding.mapping) - drawn:
-        return "unmatched"
-    return "ok"
+            return False
+    return True
+
+
+def hidden(conn, snap, view, binding):
+    """Rooms the robot lists that this map doesn't show: hidden everywhere rooms are chosen (#29).
+
+    A room whose every pixel the robot marks removed (an area erased in the
+    Roborock app, e.g. "Outside" seen through an open door), or that has no
+    pixels at all, isn't drawn, and the Roborock app won't delete it. Judged
+    only on a drawing fetched under exactly ``binding`` (or the saved drawing
+    of this very map at start) whose drawn rooms all agree with the robot's
+    list; otherwise nothing is hidden. A partly removed room is still drawn,
+    so still listed. A newly split room isn't hidden by a drawing fetched
+    before it: the new binding revision has none until the poll loop fetches
+    one (at start the saved drawing may hide it for the second or so before
+    the first fetch).
+    """
+    if binding is None or view is None or snap.raw is None or not _tested(conn, view):
+        return frozenset()
+    if snap.index != binding.flag:
+        return frozenset()
+    if snap.bind != binding.rev and not (snap.restored and snap.made is not None and snap.made == binding.add_time):
+        # Fetched between two reads of exactly this binding, or the drawing saved for
+        # this very map shown at start (#19) until the first fetch replaces it.
+        return frozenset()
+    if not _drawn_agree(view, binding):
+        return frozenset()
+    return frozenset(set(binding.mapping) - set(view.rooms))
+
+
+def choosable(conn, snap, view, binding):
+    """``binding.mapping`` without the :func:`hidden` rooms."""
+    gone = hidden(conn, snap, view, binding)
+    return {seg: iot for seg, iot in binding.mapping.items() if seg not in gone}
 
 
 def build(conn, admin, now=None):
@@ -429,9 +471,9 @@ def build(conn, admin, now=None):
     # Chips that can be chosen are labelled from the very mapping their
     # revision is derived from (binding.mapping -> binding.rev), never from a
     # separately read conn.mapping, which may belong to another binding.
-    chips = dict(binding.mapping) if bound else mapping
-    room_names = names_for(room_names, binding if bound else None)
     view = conn.map_view(snap)
+    chips = choosable(conn, snap, view, binding) if bound else mapping
+    room_names = names_for(room_names, binding if bound else None)
     room_list = rooms(conn, view, chips, room_names)
     names = {r["seg"]: r["name"] for r in room_list}
     out["rooms"] = room_list
@@ -784,7 +826,7 @@ def map_json(conn, now=None):
         data = view.as_json(commandable=set())
     except masks.Unsupported:
         return {"off": "unsupported", "key": key}
-    chips = dict(binding.mapping) if bound else mapping
+    chips = choosable(conn, snap, view, binding) if bound else mapping
     names = {r["seg"]: r["name"] for r in rooms(conn, view, chips, room_names)}
     areas = binding.areas if binding is not None and bound else frozenset()
     for room in data["rooms"]:

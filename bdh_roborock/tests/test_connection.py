@@ -615,13 +615,57 @@ class MapTapTests(LiveBase, SimpleTestCase):
         self.assertFalse(any(r["tap"] or r["name"] for r in data["rooms"]), "no labels that may be wrong")
         self.assertTrue(self.build()["rooms_ok"])
 
-    def test_a_room_that_is_not_drawn_is_unmatched(self):
+    def test_a_listed_room_with_no_pixels_is_hidden_not_a_mismatch(self):
+        # #29: a room the robot lists but the map doesn't draw doesn't exist for the page.
         self.robot.mapping.append([21, "9005", 14])
         self.listed(s21=("9005", "Loft"))
         data = self.rebind_and_fetch()
         self.assertIn(21, self.conn.binding.mapping)
-        self.assertEqual(data["match"], "unmatched")
-        self.assertFalse(any(r["tap"] for r in data["rooms"]))
+        self.assertEqual((data["match"], data["bind"]), ("ok", self.rev()))
+        self.assertTrue(all(r["tap"] for r in data["rooms"] if r["seg"] != 20))
+        state = self.build()
+        self.assertTrue(state["rooms_ok"])
+        self.assertEqual(state["map"]["match"], "ok")
+        self.assertNotIn(21, {r["seg"] for r in state["rooms"]})
+        self.assertNotIn("Loft", [r["name"] for r in state["rooms"]])
+
+    def test_a_room_erased_after_the_map_was_drawn_is_hidden_and_the_map_tappable_again(self):
+        # #29 as it happened: a drawn map, then the room's whole area is marked
+        # removed in the Roborock app (block 17, bit 16). The next drawing matches.
+        self.rebind_and_fetch()
+        self.assertIn(19, {r["seg"] for r in self.build()["rooms"]})
+        self.robot.map_bytes = fakes.ten_r_like(removed=[(61, 32, 119, 59)])   # all of room 19
+        self.robot.add_time += 60                    # the robot saved the edited map
+        self.assertTrue(self.conn.call(self.conn.refresh_binding(), 5))
+        self.conn.touch()
+        fakes.wait_for(lambda: self.conn.map_snapshot().bind == self.rev(), what="a drawing under the new binding")
+        self.assertIn(19, self.conn.binding.mapping, "the robot still lists it")
+        data = ui.map_json(self.conn)
+        self.assertEqual(data["match"], "ok")
+        self.assertNotIn(19, {r["seg"] for r in data["rooms"]})
+        self.assertTrue(all(r["tap"] for r in data["rooms"] if r["seg"] != 20))
+        state = self.build()
+        self.assertEqual(state["map"]["match"], "ok")
+        self.assertNotIn(19, {r["seg"] for r in state["rooms"]})
+        self.assertNotIn("Atrium", [r["name"] for r in state["rooms"]])
+        self.assertEqual(len(state["rooms"]), 4)
+
+    def test_a_partly_removed_room_is_still_a_room(self):
+        self.robot.map_bytes = fakes.ten_r_like(removed=[(61, 32, 90, 59)])   # half of room 19
+        data = self.rebind_and_fetch()
+        self.assertEqual(data["match"], "ok")
+        room = next(r for r in data["rooms"] if r["seg"] == 19)
+        self.assertEqual((room["name"], room["tap"]), ("Atrium", True))
+        self.assertIn("Atrium", [r["name"] for r in self.build()["rooms"]])
+
+    def test_nothing_is_hidden_without_a_drawing_fetched_under_this_binding(self):
+        self.robot.map_bytes = fakes.ten_r_like(removed=[(61, 32, 119, 59)])
+        self.rebind_and_fetch()
+        self.robot.mapping.append([21, "9005", 14])   # split in the Roborock app: a new binding
+        self.listed(s21=("9005", "Loft"))
+        self.assertTrue(self.conn.call(self.conn.refresh_binding(), 5))
+        segs = {r["seg"] for r in self.build()["rooms"]}
+        self.assertTrue({19, 21} <= segs, "unproven drawing: every listed room shows")
 
     def test_a_drawn_segment_the_robot_does_not_list_is_unmatched(self):
         self.listed(s20=None)

@@ -303,7 +303,10 @@ class _Call:
             raise _Gone("unreachable") from None
         self.check()
         names = binding.names or {}
-        rooms = {seg: names[str(iot)] for seg, iot in binding.mapping.items() if names.get(str(iot))}
+        # Rooms the current map doesn't show aren't offered by voice either (#29).
+        snap = self.conn.map_snapshot()
+        mapping = ui.choosable(self.conn, snap, self.conn.map_view(snap), binding)
+        rooms = {seg: names[str(iot)] for seg, iot in mapping.items() if names.get(str(iot))}
         return binding, rooms
 
     def send(self, action, **kw):
