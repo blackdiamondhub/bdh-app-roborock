@@ -340,11 +340,11 @@ def match(conn, snap, view, binding, bound):
       robot/map layout isn't one checked against the robot's room list. The
       map is a picture; the list works as always.
     * ``unmatched``: the drawing was fetched under this binding but doesn't
-      agree with it: a drawn segment the robot doesn't list, listed with a
-      room id the mapping doesn't have, or a room that isn't drawn. The page
-      says so and leaves choosing to the list.
+      agree with it: a drawn segment the robot doesn't list, or listed with a
+      room id the mapping doesn't have. The page says so and leaves choosing
+      to the list.
     * ``ok``: every drawn segment is a bound room or one of the robot's
-      "not a room" areas, and every bound room is drawn.
+      "not a room" areas. A bound room that isn't drawn is hidden (#29).
 
     Decided from robot data and the segment ids drawn, every time it is
     asked: nothing decoded from the drawing feeds back into the binding.
@@ -356,22 +356,23 @@ def match(conn, snap, view, binding, bound):
         return "unproven"
     if snap.bind != binding.rev or snap.index != binding.flag:
         return "unproven"
-    model = ((conn.robot or {}).get("product") or {}).get("model")
-    if (model, view.version) not in masks.TESTED_LAYOUTS or view.boxes_only:
+    if not connection.tested_layout(conn, view):
         return "unproven"
-    listed = binding.listed
-    if not listed:
+    if not connection.drawn_agree(view, binding):
         return "unmatched"
-    drawn = set(view.rooms)
-    for seg in drawn:
-        if seg in binding.mapping:
-            if listed.get(seg) != str(binding.mapping[seg]):
-                return "unmatched"
-        elif listed.get(seg) != connection.PLACEHOLDER:
-            return "unmatched"
-    if set(binding.mapping) - drawn:
-        return "unmatched"
+    # A bound room that isn't drawn is hidden (#29, :func:`hidden`), not a mismatch.
     return "ok"
+
+
+def hidden(conn, snap, view, binding):
+    """Rooms the robot lists that this map doesn't show (:func:`connection.hidden_rooms`)."""
+    return connection.hidden_rooms(conn, snap, view, binding)
+
+
+def choosable(conn, snap, view, binding):
+    """``binding.mapping`` without the :func:`hidden` rooms."""
+    gone = hidden(conn, snap, view, binding)
+    return {seg: iot for seg, iot in binding.mapping.items() if seg not in gone}
 
 
 def build(conn, admin, now=None):
@@ -429,9 +430,9 @@ def build(conn, admin, now=None):
     # Chips that can be chosen are labelled from the very mapping their
     # revision is derived from (binding.mapping -> binding.rev), never from a
     # separately read conn.mapping, which may belong to another binding.
-    chips = dict(binding.mapping) if bound else mapping
-    room_names = names_for(room_names, binding if bound else None)
     view = conn.map_view(snap)
+    chips = choosable(conn, snap, view, binding) if bound else mapping
+    room_names = names_for(room_names, binding if bound else None)
     room_list = rooms(conn, view, chips, room_names)
     names = {r["seg"]: r["name"] for r in room_list}
     out["rooms"] = room_list
@@ -784,7 +785,7 @@ def map_json(conn, now=None):
         data = view.as_json(commandable=set())
     except masks.Unsupported:
         return {"off": "unsupported", "key": key}
-    chips = dict(binding.mapping) if bound else mapping
+    chips = choosable(conn, snap, view, binding) if bound else mapping
     names = {r["seg"]: r["name"] for r in rooms(conn, view, chips, room_names)}
     areas = binding.areas if binding is not None and bound else frozenset()
     for room in data["rooms"]:

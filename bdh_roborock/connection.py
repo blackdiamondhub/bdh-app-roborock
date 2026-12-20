@@ -1786,6 +1786,14 @@ class Connection:
             method, params = choose(request, status)
             if request["rev"] != binding.rev or any(s not in binding.mapping for s in request["segments"]):
                 raise Refused("map_changed")
+            # A room the latest drawing for this binding doesn't show is never
+            # started, even from a page or voice reply made before it was hidden (#29).
+            snap = self.map_snapshot()
+            # Parsed once per drawing; off the loop in case this one isn't yet.
+            view = await asyncio.to_thread(self.map_view, snap)
+            gone = hidden_rooms(self, snap, view, binding)
+            if any(s in gone for s in request["segments"]):
+                raise Refused("room_hidden")
         if left() < SEND_RESERVE:
             # Too little time left to hear the robot's answer: the caller would
             # have given up by then. Nothing is sent.
@@ -1991,6 +1999,54 @@ def eligible(action, status):
     if action == "home":
         return cleaning or state == PAUSED
     return False
+
+
+def tested_layout(conn, view):
+    """The robot model and map layout are ones checked against the robot's room list."""
+    model = ((conn.robot or {}).get("product") or {}).get("model")
+    return (model, view.version) in masks.TESTED_LAYOUTS and not view.boxes_only
+
+
+def drawn_agree(view, binding):
+    """Every drawn segment is a room the robot lists with the same id, or its "not a room" marker."""
+    listed = binding.listed
+    if not listed:
+        return False
+    for seg in view.rooms:
+        if seg in binding.mapping:
+            if listed.get(seg) != str(binding.mapping[seg]):
+                return False
+        elif listed.get(seg) != PLACEHOLDER:
+            return False
+    return True
+
+
+def hidden_rooms(conn, snap, view, binding):
+    """Rooms the robot lists that this map doesn't show: hidden everywhere rooms are chosen,
+    and refused if sent anyway (#29).
+
+    A room whose every pixel the robot marks removed (an area erased in the
+    Roborock app, e.g. "Outside" seen through an open door), or that has no
+    pixels at all, isn't drawn, and the Roborock app won't delete it. Judged
+    only on a drawing fetched under exactly ``binding`` (or the saved drawing
+    of this very map at start) whose drawn rooms all agree with the robot's
+    list; otherwise nothing is known to be hidden and nothing is. A partly
+    removed room is still drawn, so still a room. A newly split room isn't
+    hidden by a drawing fetched before it: the new binding revision has none
+    until the poll loop fetches one (at start the saved drawing may hide it
+    for the second or so before the first fetch).
+    """
+    if binding is None or view is None or snap.raw is None or not tested_layout(conn, view):
+        return frozenset()
+    if snap.index != binding.flag:
+        return frozenset()
+    if snap.bind != binding.rev and not (snap.restored and snap.made is not None and snap.made == binding.add_time):
+        # Fetched between two reads of exactly this binding, or the drawing saved for
+        # this very map shown at start (#19) until the first fetch replaces it.
+        return frozenset()
+    if not drawn_agree(view, binding):
+        return frozenset()
+    return frozenset(set(binding.mapping) - set(view.rooms))
 
 
 def stale_tap(action, status):

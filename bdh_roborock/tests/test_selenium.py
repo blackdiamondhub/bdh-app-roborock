@@ -1071,8 +1071,7 @@ class ScreenTests(StaticLiveServerTestCase):
 
     def test_an_unmatched_map_says_so_and_the_list_still_works(self):
         fakes.seed_account()
-        mapping = {**{seg: iot for seg, iot, _ in fakes.MAPPING}, 21: "9005"}   # 21 isn't drawn
-        conn = scene(mapping=mapping)
+        conn = scene(areas_listed={17: "9003"})   # the robot lists drawn 17 under another room id
         self.map_page(conn)
         self.assertIn("doesn't match the robot's rooms", self.css(".rr-mapcard").text)
         self.assertEqual(self.driver.execute_script("return document.querySelectorAll('svg.rr-map text').length"), 0)
@@ -1082,6 +1081,23 @@ class ScreenTests(StaticLiveServerTestCase):
         self.assertEqual(self.pressed(), set())
         self.tap('.rr-room[data-seg="17"]')
         self.assertEqual(self.pressed(), {17})
+
+    def test_a_room_erased_from_the_map_is_not_listed_and_the_map_taps(self):
+        # #29: the robot still lists "Outside" but every pixel of it is marked removed.
+        fakes.seed_account()
+        conn = scene(map_raw=fakes.ten_r_like(removed=[(61, 32, 119, 59)]),
+                     room_names={**fakes.ROOM_NAMES, "9004": "Outside"})
+        drawn = "return !!document.querySelector('svg.rr-map .rr-draw')"
+        connection.set_manager(conn)
+        self.screens("map-erased-room", reverse("roborock_index"), "#rr", "docked", ready=drawn)
+        self.map_page(conn)
+        names = [b.text for b in self.driver.find_elements("css selector", ".rr-core .rr-room")]
+        self.assertTrue(any("Studio" in n for n in names), names)
+        self.assertFalse(any("Outside" in n for n in names), names)
+        self.assertNotIn("doesn't match", self.css(".rr-mapcard").text)
+        x, y = self.centre_of(17)
+        self.click_at(x, y)
+        self.until(lambda d: self.pressed() == {17}, "a map tap selects the chip")
 
     # ---- replies that arrive late, and what is drawn ---------------------------
 
@@ -1577,7 +1593,7 @@ class ScreenTests(StaticLiveServerTestCase):
         mapping = {seg: iot for seg, iot, _ in fakes.MAPPING if seg != 20}
         connection.set_manager(scene(mapping=mapping, areas_listed={20: "-1"}))
         self.screens("map-area", url, "#rr", "not a room", ready=drawn, scroll=".rr-mapcard")
-        connection.set_manager(scene(mapping={**{seg: iot for seg, iot, _ in fakes.MAPPING}, 21: "9005"}))
+        connection.set_manager(scene(areas_listed={17: "9003"}))
         self.screens("map-unmatched", url, "#rr", "doesn't match", ready=drawn, scroll=".rr-mapcard")
         conn = scene()
         for width, height in SIZES:
@@ -2111,6 +2127,7 @@ class NotReadyScreenTests(ScreenTests):
     test_quick_turns_are_saved_in_order_when_the_first_save_is_slow = None
     test_unproven_map_is_not_tappable = test_a_map_reply_checked_against_another_binding_gives_no_taps = None
     test_an_unnamed_area_says_why_it_cannot_be_chosen = test_an_unmatched_map_says_so_and_the_list_still_works = None
+    test_a_room_erased_from_the_map_is_not_listed_and_the_map_taps = None
     test_map_screens = None
     test_a_state_that_unproves_the_drawing_stops_taps_before_the_new_map_arrives = None
     test_room_names_wrap_without_an_ellipsis_or_a_lone_number = test_map_labels_fit_their_room_or_yield = None
@@ -2323,6 +2340,7 @@ class SettingsScreenTests(ScreenTests):
     test_quick_turns_are_saved_in_order_when_the_first_save_is_slow = None
     test_unproven_map_is_not_tappable = test_a_map_reply_checked_against_another_binding_gives_no_taps = None
     test_an_unnamed_area_says_why_it_cannot_be_chosen = test_an_unmatched_map_says_so_and_the_list_still_works = None
+    test_a_room_erased_from_the_map_is_not_listed_and_the_map_taps = None
     test_map_screens = None
     test_a_state_that_unproves_the_drawing_stops_taps_before_the_new_map_arrives = None
     test_room_names_wrap_without_an_ellipsis_or_a_lone_number = test_map_labels_fit_their_room_or_yield = None

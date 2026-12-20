@@ -53,6 +53,7 @@ SAY = {
     "not_set_up": "The robot vacuum isn't set up on this hub yet.",
     "relinked": "The robot connection just restarted, so nothing was sent. Please ask again.",
     "pick": "I still can't tell which room you mean. You can choose it in the Roborock app.",
+    "room_hidden": "That room isn't on the robot's map, so I didn't start a clean.",
 }
 
 # Command refusal codes -> line. Anything not listed can't reach the robot.
@@ -61,6 +62,7 @@ _REASONS = {
     "already_home": "already_home", "robot_error": "robot_error", "map_changed": "map_changed",
     "map_unverified": "map_unverified", "floors": "map_unverified", "robot_refused": "robot_refused",
     "unsupported": "robot_refused", "busy": "busy", "notready": "not_set_up", "relinked": "relinked",
+    "room_hidden": "room_hidden",
 }
 
 _DESCRIBE_SAY = " Speak the reply's 'say' text as written."
@@ -287,7 +289,12 @@ class _Call:
             raise _Gone("relinked")
 
     def binding(self):
-        """The robot's room binding, read live: ``(Binding, {seg: robot name})``."""
+        """The robot's room binding, read live: ``(Binding, {seg: name} shown, {seg: name} hidden)``.
+
+        Hidden rooms are ones the current map doesn't show (#29): never
+        offered, but still matched, so a name that means one of them is
+        refused instead of falling through to a similar room.
+        """
         def left():
             remaining = self.deadline - time.monotonic() - connection.SEND_RESERVE
             if remaining <= 0.5:
@@ -303,8 +310,13 @@ class _Call:
             raise _Gone("unreachable") from None
         self.check()
         names = binding.names or {}
-        rooms = {seg: names[str(iot)] for seg, iot in binding.mapping.items() if names.get(str(iot))}
-        return binding, rooms
+        # Rooms the current map doesn't show aren't offered by voice either (#29).
+        snap = self.conn.map_snapshot()
+        gone = ui.hidden(self.conn, snap, self.conn.map_view(snap), binding)
+        named = {seg: names[str(iot)] for seg, iot in binding.mapping.items() if names.get(str(iot))}
+        rooms = {seg: name for seg, name in named.items() if seg not in gone}
+        hidden = {seg: name for seg, name in named.items() if seg in gone}
+        return binding, rooms, hidden
 
     def send(self, action, **kw):
         self.check()
@@ -346,6 +358,14 @@ def _start(result, what_said):
     return ToolResult(answer, show=reverse("roborock_index") + "?view=overlay")
 
 
+def _off_map(names):
+    """A named room the map doesn't show (#29): nothing is sent, nothing else is tried."""
+    names = list(names)
+    verb = "isn't" if len(names) == 1 else "aren't"
+    return {"result": "not_on_map", "rooms": names,
+            "say": f"{ui.join_names(names)} {verb} on the robot's map, so I didn't start a clean."}
+
+
 def _with(answer, extra):
     if extra:
         answer["say"] = f"{answer['say']} {extra}"
@@ -364,10 +384,20 @@ def clean_rooms(args):
     clarifying = bool(args.get("clarifying"))
     call = _Call()
     call.ready()
-    binding, rooms = call.binding()
+    binding, rooms, hidden = call.binding()
     if not rooms:
         return _say("map_unverified", result="not_sent")
-    found = match_rooms(text, rooms)
+    # Matched against every named room, hidden ones too: a name that means a
+    # room the map doesn't show must not start a similar one instead (#29).
+    found = match_rooms(text, {**rooms, **hidden})
+    off_map = [hidden[s] for s in found.get("segs", found.get("resolved", [])) if s in hidden]
+    if off_map:
+        return _off_map(off_map)
+    if "candidates" in found:
+        shown = [s for s in found["candidates"] if s not in hidden]
+        if not shown:
+            return _off_map(sorted({hidden[s] for s in found["candidates"]}, key=str.casefold))
+        found["candidates"] = shown
     if "segs" not in found:
         if clarifying:
             # One clarification already failed: pick it on the screen.

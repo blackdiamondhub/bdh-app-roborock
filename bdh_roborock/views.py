@@ -197,11 +197,14 @@ def _settings_state(now=None):
             age = now - conn.status_at
             link = ("local" if conn.status_via == "local" else "cloud") if age < connection.UNREACHABLE_AFTER \
                 else "unreachable"
+        snap = conn.map_snapshot()
+        gone = ui.hidden(conn, snap, conn.map_view(snap), conn.binding)   # not counted (#29)
         out.update(step="reauth" if account.get("revoked") else "checking" if account.get("checking")
                    else "signedin",
                    email=account.get("email"), robot=robot["device"].get("name"),
                    model=robot["product"].get("name"), link=link,
-                   rooms=sum(1 for iot in conn.mapping.values() if str(iot) != connection.PLACEHOLDER) or None,
+                   rooms=sum(1 for seg, iot in conn.mapping.items()
+                             if str(iot) != connection.PLACEHOLDER and seg not in gone) or None,
                    areas=ui.drawn_areas(conn, now),
                    map_at=ui.fmt_time(conn.map_at),
                    map_ok=conn.map_view() is not None, last_heard=ui.fmt_time(conn.status_at),
