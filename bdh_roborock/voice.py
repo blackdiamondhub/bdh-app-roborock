@@ -363,7 +363,7 @@ def _off_map(names):
     names = list(names)
     verb = "isn't" if len(names) == 1 else "aren't"
     return {"result": "not_on_map", "rooms": names,
-            "say": f"{ui.join_names(names)} {verb} on the robot's map, so nothing was sent."}
+            "say": f"{ui.join_names(names)} {verb} on the robot's map, so I didn't start a clean."}
 
 
 def _with(answer, extra):

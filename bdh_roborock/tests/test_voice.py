@@ -226,7 +226,7 @@ class VoiceTests(LiveBase, SimpleTestCase):
         self.assertTrue(self.conn.call(self.conn.refresh_map(), 5))
         out = self.run_tool("clean_rooms", {"rooms": "gallery 2"})
         self.assertEqual(out, {"result": "not_on_map", "rooms": ["Gallery 2"],
-                               "say": "Gallery 2 isn't on the robot's map, so nothing was sent."})
+                               "say": "Gallery 2 isn't on the robot's map, so I didn't start a clean."})
         self.nothing_sent()
         out = self.run_tool("clean_rooms", {"rooms": "garage"})
         self.assertEqual(out["say"], "I don't know a room called garage. The rooms are "
@@ -241,7 +241,7 @@ class VoiceTests(LiveBase, SimpleTestCase):
         for said in ("office", "the office", "office room", "studio and office"):
             out = self.run_tool("clean_rooms", {"rooms": said})
             self.assertEqual(out["result"], "not_on_map", said)
-            self.assertEqual(out["say"], "Office isn't on the robot's map, so nothing was sent.", said)
+            self.assertEqual(out["say"], "Office isn't on the robot's map, so I didn't start a clean.", said)
         self.nothing_sent()
         out = self.run_tool("clean_rooms", {"rooms": "office nook"})
         self.assertEqual(out.answer["say"], "Sent to the robot to clean Office Nook.")
