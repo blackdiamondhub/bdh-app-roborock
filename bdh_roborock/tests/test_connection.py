@@ -658,6 +658,40 @@ class MapTapTests(LiveBase, SimpleTestCase):
         self.assertEqual((room["name"], room["tap"]), ("Atrium", True))
         self.assertIn("Atrium", [r["name"] for r in self.build()["rooms"]])
 
+    def test_a_hidden_room_is_refused_at_dispatch(self):
+        # #29 review: hiding is enforced on the write path, not only in the pickers.
+        # A page opened before the room was erased still holds its chip and the current rev.
+        from django.test import RequestFactory
+
+        from bdh_roborock import views
+
+        self.robot.map_bytes = fakes.ten_r_like(removed=[(61, 32, 119, 59)])   # all of room 19
+        self.rebind_and_fetch()
+        self.assertIn(19, self.conn.binding.mapping)
+
+        def page_start(segs):
+            body = {"action": "rooms", "segments": segs, "rev": self.rev(), "gen": self.conn.gen}
+            request = RequestFactory().post("/", json.dumps(body), content_type="application/json")
+            request.user = SimpleNamespace(is_authenticated=True, is_active=True, is_staff=False)
+            request._dont_enforce_csrf_checks = True
+            return json.loads(views.command(request).content)
+        self.assertEqual(page_start([19]), {"result": "not_sent", "reason": "room_hidden"})
+        self.assertEqual(page_start([16, 19]), {"result": "not_sent", "reason": "room_hidden"})
+        self.assertEqual(self.conn.command("rooms", [19], self.rev()), {"result": "not_sent", "reason": "room_hidden"})
+        self.assertEqual(self.robot.writes, [])
+        self.assertEqual(page_start([16])["result"], "ok")
+
+    def test_a_partly_removed_room_still_starts(self):
+        self.robot.map_bytes = fakes.ten_r_like(removed=[(61, 32, 90, 59)])   # half of room 19
+        self.rebind_and_fetch()
+        self.assertEqual(self.conn.command("rooms", [19], self.rev())["result"], "ok")
+
+    def test_without_a_drawing_nothing_is_known_hidden_and_starts_as_before(self):
+        self.robot.map_bytes = fakes.ten_r_like(removed=[(61, 32, 119, 59)])
+        self.robot.cloud_down = True                  # no drawing can be fetched (it comes over the cloud)
+        self.conn.map_raw = None                      # never drawn
+        self.assertEqual(self.conn.command("rooms", [19], self.rev())["result"], "ok")
+
     def test_nothing_is_hidden_without_a_drawing_fetched_under_this_binding(self):
         self.robot.map_bytes = fakes.ten_r_like(removed=[(61, 32, 119, 59)])
         self.rebind_and_fetch()

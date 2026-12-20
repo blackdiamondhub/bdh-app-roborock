@@ -14,7 +14,7 @@ from bdh_sdk.tools import ToolError, ToolResult
 from django.test import SimpleTestCase
 from django.urls import reverse
 
-from bdh_roborock import connection, homepage, store, voice
+from bdh_roborock import connection, homepage, store, ui, voice
 from bdh_roborock.plugin import spec
 
 from . import fakes
@@ -225,9 +225,35 @@ class VoiceTests(LiveBase, SimpleTestCase):
         self.robot.map_bytes = fakes.ten_r_like(removed=[(61, 32, 119, 59)])   # all of 19, "Gallery 2"
         self.assertTrue(self.conn.call(self.conn.refresh_map(), 5))
         out = self.run_tool("clean_rooms", {"rooms": "gallery 2"})
-        self.assertEqual(out["result"], "unknown_room")
-        self.assertEqual(out["say"], "I don't know a room called gallery 2. The rooms are "
-                                     "Bed and bath, Gallery 1, Pantry and Studio.")
+        self.assertEqual(out, {"result": "not_on_map", "rooms": ["Gallery 2"],
+                               "say": "Gallery 2 isn't on the robot's map, so nothing was sent."})
+        self.nothing_sent()
+        out = self.run_tool("clean_rooms", {"rooms": "garage"})
+        self.assertEqual(out["say"], "I don't know a room called garage. The rooms are "
+                                     "Bed and bath, Gallery 1, Pantry and Studio.", "never offered")
+        self.nothing_sent()
+
+    def test_a_hidden_room_never_falls_through_to_a_similar_name(self):
+        # Reviewer's repro: "Office" erased from the map, "Office Nook" still drawn.
+        name_rooms(self.robot, {**NAMES, 18: "Office Nook", 19: "Office"})
+        self.robot.map_bytes = fakes.ten_r_like(removed=[(61, 32, 119, 59)])   # all of 19
+        self.assertTrue(self.conn.call(self.conn.refresh_map(), 5))
+        for said in ("office", "the office", "office room", "studio and office"):
+            out = self.run_tool("clean_rooms", {"rooms": said})
+            self.assertEqual(out["result"], "not_on_map", said)
+            self.assertEqual(out["say"], "Office isn't on the robot's map, so nothing was sent.", said)
+        self.nothing_sent()
+        out = self.run_tool("clean_rooms", {"rooms": "office nook"})
+        self.assertEqual(out.answer["say"], "Sent to the robot to clean Office Nook.")
+        self.assertEqual(self.robot.writes, [("app_segment_clean", [{"segments": [18]}])])
+
+    def test_a_hidden_room_is_refused_at_dispatch_too(self):
+        # A reply matched before the room was hidden: the write path refuses it itself.
+        self.robot.map_bytes = fakes.ten_r_like(removed=[(61, 32, 119, 59)])   # all of 19
+        self.assertTrue(self.conn.call(self.conn.refresh_map(), 5))
+        with patch.object(ui, "hidden", return_value=frozenset()):
+            out = self.run_tool("clean_rooms", {"rooms": "gallery 2"})
+        self.assertEqual(out, {"result": "not_sent", "say": voice.SAY["room_hidden"]})
         self.nothing_sent()
 
     def test_an_unnamed_area_is_not_a_voice_room(self):

@@ -738,6 +738,7 @@
   }
   var NOT_SENT = {
     map_changed: 'The map changed. Choose the rooms again.',
+    room_hidden: 'That room isn\'t on the map. Choose the rooms again.',
     map_unverified: 'The map can\'t be checked. Try again.',
     busy: 'Another command is running. Try again.',
     busy_robot: 'The robot is busy right now.',
